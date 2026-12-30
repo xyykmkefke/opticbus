@@ -86,7 +86,12 @@ variants measured badly on this CPU:
 - `MF_LOW_LATENCY = 1` is already set; `MF_MT_FRAME_RATE` is now read back from the current media
   type (`camera_mf::current_format`) instead of echoing the requested candidate — this device
   reports 60 fps; `--sla` prints the effective fps from the mean interval (60.6 fps measured).
-- Exposure cap at -6 is already active on the test camera.
+- Exposure: the manual `-6` (1/64 s) cap left this sensor at mean luma Y=20 in a lit room while
+  device auto exposure reaches Y=80 at the same 60.3 fps (and manual `-2` / `0` reach Y=99 / 173
+  with the frame rate still ~60 fps). The default is now auto exposure; `OPTIC_EXPOSURE_LOG2=<n>`
+  forces a manual cap. With auto exposure a tracked face gives 180/180 valid telemetry frames
+  (vs 110/120 at `-6`) and `--sla 120` passes with landmark frames included (e2e 7.2 ms mean,
+  p99 11.2 ms).
 
 - Contention: with the desktop at 90-100% CPU (browser + background apps) the landmark-frame e2e
   rises from ~6 ms to 13-23 ms (observed in the demo status line) and `--probe-models` latencies

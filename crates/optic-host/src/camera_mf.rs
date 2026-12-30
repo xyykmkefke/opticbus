@@ -5,7 +5,7 @@ use core::ptr;
 use optic_protocol::Modality;
 use windows::core::{GUID, Interface};
 use windows::Win32::Media::DirectShow::{
-    CameraControl_Exposure, CameraControl_Flags_Manual, IAMCameraControl,
+    CameraControl_Exposure, CameraControl_Flags_Auto, CameraControl_Flags_Manual, IAMCameraControl,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFSample, IMFSourceReader, MFCreateAttributes,
@@ -94,6 +94,8 @@ pub struct CameraFormat {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExposureCap {
+    /// Device auto exposure (default): the camera balances exposure time and gain for the scene.
+    Auto,
     /// Manual exposure locked at `value_log2` (2^value seconds), capped at `max_log2`.
     Manual { value_log2: i32, max_log2: i32 },
     /// Device did not accept `IAMCameraControl`; caller falls back to 60 fps negotiation.
@@ -200,7 +202,20 @@ impl CameraSession {
         };
         session.format = session.negotiate(1280, 720, 60)?;
         session.buf.resize(session.format.width * session.format.height * 3 / 2, 0);
-        session.exposure = session.cap_exposure(-6).unwrap_or(ExposureCap::Unsupported);
+        // Default: device auto exposure. At the 60 fps frame time a manual -6 (1/64 s) cap leaves
+        // this sensor at mean luma Y=20 in a lit room while auto exposure reaches Y=80 at the
+        // same 60 fps; `OPTIC_EXPOSURE_LOG2=<n>` forces a manual cap for reproducible runs.
+        session.exposure = match std::env::var("OPTIC_EXPOSURE_LOG2").ok().as_deref() {
+            Some("auto") | None => session
+                .set_exposure_auto()
+                .map(|_| ExposureCap::Auto)
+                .unwrap_or(ExposureCap::Unsupported),
+            Some(value) => value
+                .parse::<i32>()
+                .ok()
+                .and_then(|log2| session.cap_exposure(log2).ok())
+                .unwrap_or(ExposureCap::Unsupported),
+        };
         Ok(session)
     }
 
@@ -302,6 +317,30 @@ impl CameraSession {
             }
         }
         (w, h, fps)
+    }
+
+    /// Put the device's exposure control back into automatic mode.
+    pub fn set_exposure_auto(&self) -> Result<(), CameraError> {
+        unsafe {
+            let mut control: *mut c_void = ptr::null_mut();
+            let iid = IAMCameraControl::IID;
+            self.reader.GetServiceForStream(
+                MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                &GUID::zeroed(),
+                &iid,
+                &mut control,
+            )?;
+            if control.is_null() {
+                return Ok(());
+            }
+            let control = IAMCameraControl::from_raw(control);
+            control.Set(
+                CameraControl_Exposure.0,
+                0,
+                CameraControl_Flags_Auto.0,
+            )?;
+            Ok(())
+        }
     }
 
     /// Lock manual exposure at the largest supported value `<= max_log2` (2^value seconds).

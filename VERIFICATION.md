@@ -87,7 +87,10 @@ calibration selftest ok: 5 samples paired, committed, persisted and cleared
 
 - The capture loop now runs the real ONNX pipeline (YuNet detect on the full frame each time no
   face is tracked; Face Landmarker + blendshapes when a face is tracked). With nobody in front of
-  the camera every frame is a detect frame, so `valid face on 0/120` is the expected output.
+  the camera every frame is a detect frame, so `valid face on 0/120` is the expected output. The
+  command above was run before the auto-exposure default and before the multi-face change; the
+  current output shape is `pipeline (HeadEye): ... detect / ... landmark frames, valid telemetry on
+  N/M`.
 - With the face in view (same binary, `--frames 120`):
 
 ```
@@ -115,7 +118,19 @@ Telemetry semantics implemented in the pipeline (documented on the protocol fiel
 - Native NV12 1280x720 @ 60 fps was negotiated (no MJPG decode path needed on this device); the
   printed fps is now read back from `MF_MT_FRAME_RATE` on the current media type, so a device that
   silently downgrades to 30 would report 30.
-- `IAMCameraControl` accepted manual exposure at -6 (2^-6 s = 15.625 ms), matching the cap.
+- Exposure: `IAMCameraControl` reports range -8..0 step 1, default -6 (1/64 s). At a manual `-6`
+  cap the frame averages luma Y=20 (p95 34) in this room; device auto exposure
+  (`ExposureCap::Auto`, now the default) reaches Y=80 (p95 158) at the same 60.3 fps, and a manual
+  `-4` / `-2` / `0` gives Y=40 / 99 / 173. The default was switched to auto exposure; force a cap
+  with `OPTIC_EXPOSURE_LOG2=<n>`.
+- Live HeadEye with auto exposure and the operator in view: `--frames 180` ->
+  `6 detect / 174 landmark frames, valid telemetry on 180/180`, `conf 1.000`,
+  `eye_filtered_mm [-0.6, 19.5, 323.7]`, `euler_deg [19.2, -14.0, 10.4]`, `gaze_rad [0.009, -0.080]`
+  (was 110/120 at the manual -6 cap). `--sla 120` on the same setup: crop 206.9 us mean, e2e
+  7203.0 us mean / p99 11215 us / max 13262 us, 60.3 fps, verdict PASS — landmark frames included.
+- Live Hand with auto exposure and the operator's right hand in view: `--frames 180 --modality hand`
+  -> `178 detect / 2 landmark frames, valid telemetry on 2/180` (another run 97/180),
+  `last hand: right 1 conf 0.537 handedness_score 0.949`.
 - Crop of a 360x360 ROI into the 256x256 Face Landmarker tensor while streaming: 127.5-133.3 us
   mean over three 120-frame runs (was 395.9 us before the AVX2 kernel).
 - `--sla 120` report on the same stream:
@@ -181,7 +196,7 @@ Interactive run (host started hidden, demo launched, screen captured after 4 s):
 | Item | Status | Reason |
 | --- | --- | --- |
 | ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | measured; HeadEye **over** target | `--probe-models 60`: YuNet 1.91 ms, Face Landmarker 4.84 ms, blendshapes 0.75 ms, palm 4.73 ms, hand landmarker 1.66 ms. HeadEye ~5.6 ms > 4 ms; Hand 4.7 ms (detect frame) / 1.7 ms (landmark frame) < 8 ms. See section 5c |
-| Hand detection / landmarks on a real hand | verified offline on a real captured frame | a real camera frame of the operator's left hand holding a bottle, brightened 2.6x (the raw frame has mean luma Y=21.5 and the palm detector scores below 0.5 on it), runs palm detect -> hand landmarker in one pass: `conf 0.877`, `handedness_score 0.021`, `is_right_hand 0`; the 21-point overlay matches the hand in the picture (section 5c). Live hand detection in the dark room returned 0/90 frames |
+| Hand detection / landmarks on a real hand | verified live (right hand) and offline (left hand) | live with auto exposure: `--frames 180 --modality hand` -> 2/180 and 97/180 valid frames, `right 1 conf 0.537 handedness_score 0.949`; offline left hand holding a bottle: `conf 0.877`, `handedness_score 0.021`, `is_right_hand 0` with the 21-point overlay matching the picture (section 5c). Detection is intermittent when the hand moves or leaves the frame, which is expected from a 0.5 score gate |
 | 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry; real landmarks now produced | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe in `--selftest`; the host now publishes real `gaze_raw_rad` / `head_euler_deg` that the calibration session can fit, but a full 5-point on-screen calibration was not performed by a person |
 | Monitor identity in the calibration key | implemented, unverified on real hardware | `display::primary_monitor_hash()` hashes the primary display's interface path (`EnumDisplayDevicesW` + `EDD_GET_DEVICE_INTERFACE_NAME`); the probe returned `None` in this agent session, so the key stays `device_key(camera_name, 0)` here |
 | Total RSS `< 45 MB` | measured, **over** budget | HeadEye sessions + camera: 70.3 MB working set / 58.8 MB private; sessions only 55.3 MB / 56.4 MB (ORT runtime + per-session arenas). See `OPTIMIZATION.md` P2 |

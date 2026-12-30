@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.13 — 2026-12-30
+
+### Changed
+
+- `optic-host::camera_mf`：默认曝光改为设备自动曝光（`ExposureCap::Auto`，`CameraControl_Flags_Auto`），不再硬锁 `-6`（1/64 s）。实测同一房间同一 60 fps：手动 `-6` 时画面平均亮度 Y=20（p95=34），自动曝光 Y=80（p95=158）且有效帧率仍 60.3 fps；`OPTIC_EXPOSURE_LOG2=<n>` 可强制手动上限（复现实验用）。
+- `optic-host --frames`：除 `last face` 外新增 `last hand` 摘要（`is_right_hand`、置信度、原始 handedness 分数、腕相对位置）。
+
+### Verification
+
+- 自动曝光 + 人脸入镜，真实相机 `--frames 180`（HeadEye）：`6 detect / 174 landmark frames, valid telemetry on 180/180`（手动 `-6` 时同一场景为 110/120），`conf 1.000`、`eye_filtered_mm [-0.6, 19.5, 323.7]`。
+- 自动曝光 + 人脸入镜，真实相机 `--sla 120`：crop 均值 206.9 µs、e2e 均值 7203.0 µs（p99 11215 µs，max 13262 µs）、60.3 fps，verdict PASS——关键点帧（Face Landmarker + blendshapes）的真实端到端在预算内。
+- 自动曝光 + 右手入镜，真实相机 `--frames 180 --modality hand`：`178 detect / 2 landmark frames, valid telemetry on 2/180`（另一次 97/180），`last hand: right 1 conf 0.537 handedness_score 0.949`——右手判为右手；左手离线帧分数 0.021 判为左手，两个方向都验证了 handedness 约定。
+
+### Tests
+
+- 107 项通过：protocol 3、core 45、host 45、client 5、demo 3、audit 6。
+
 ## v0.1.12 — 2026-12-30
 
 ### Fixed

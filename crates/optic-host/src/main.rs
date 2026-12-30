@@ -455,6 +455,7 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
     let mut landmarks = 0usize;
     let mut valid_frames = 0usize;
     let mut last_face: Option<FaceTelemetry> = None;
+    let mut last_hand: Option<optic_protocol::HandTelemetry> = None;
 
     let mut seen = 0usize;
     while seen < frames {
@@ -486,6 +487,9 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
             }
             if frame.faces[0].valid != 0 {
                 last_face = Some(frame.faces[0]);
+            }
+            if frame.hands[0].valid != 0 {
+                last_hand = Some(frame.hands[0]);
             }
         } else {
             crop_us.push(0);
@@ -535,6 +539,17 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
             face.gaze_screen_uv[0],
             face.gaze_screen_uv[1],
             bs_max
+        );
+    }
+    if let Some(hand) = last_hand {
+        println!(
+            "last hand: right {} conf {:.3} handedness_score {:.3} wrist_rel_mm [{:.1}, {:.1}, {:.1}]",
+            hand.is_right_hand,
+            hand.confidence,
+            pipeline.last_hand_handedness(),
+            hand.joints_3d[0][0] * 1000.0,
+            hand.joints_3d[0][1] * 1000.0,
+            hand.joints_3d[0][2] * 1000.0
         );
     }
     if sla {

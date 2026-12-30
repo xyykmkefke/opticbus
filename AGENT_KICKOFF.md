@@ -33,7 +33,7 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 | --- | --- | --- |
 | A. Baseline + M1 core | done | 107 tests green; AVX2 crop 117 us mean for 256x256 NHWC (533 us scalar), bit-for-bit equal to scalar; HeadEye ~5.8 ms with real models (misses the 4 ms target, see E) |
 | B. Host IPC core | done | real shm + named pipe tests, 20k-frame torn-read test, preemption over the pipe, `read_by_timestamp` slot lookup |
-| C. Host camera + power | done | real UVC capture 1280x720@60 NV12, exposure manual -6, 16 B frame slack for the AVX2 windows; `PowerNotifier` registers S0ix + lid notifications in `main.rs` |
+| C. Host camera + power | done | real UVC capture 1280x720@60 NV12, device auto exposure (manual -6 left the frame at Y=20; auto reaches Y=80 at 60.3 fps, `OPTIC_EXPOSURE_LOG2` forces a cap), 16 B frame slack for the AVX2 windows; `PowerNotifier` registers S0ix + lid notifications in `main.rs` |
 | D. Host orchestration | done | `--selftest` (lease + calibration round-trip over the real pipe), `--frames N`, `--sla N` report with gate verdicts, crash-watch thread, tray icon + menu (`tray.rs`), lazy `MfGuard` |
 | E. ORT integration | done with real models (ORT 1.20.24) | `optic-core::vision` decoders (YuNet, Face Landmarker, blendshapes, palm, hand) + `optic-host::pipeline` wired into the tray loop, `--frames`, `--sla`, `--nv12`, `--probe-models`; measured YuNet 1.91 ms / Face Landmarker 4.84 ms / blendshapes 0.75 ms / palm 4.73 ms / hand 1.66 ms; HeadEye ~5.8 ms (over the 4 ms target), Hand 4.7 / 1.7 ms (under 8 ms); real face frames publish valid telemetry (110/120), mesh overlay verified |
 | F. Calibration store | done (synthetic telemetry; real gaze angles now published) | `gaze_calib.rs` session + 4 pipe ops (pair by timestamp, index slots, ridge fit, `OGST` persistence, clear); keyed by camera name (EDID hash deferred); host publishes real `gaze_raw_rad` / `head_euler_deg` for the fit |
@@ -47,8 +47,9 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 2. (done) `optic-core::ort_backend` wired through `optic-host::pipeline`; layout probing, decoders, geometry, telemetry.
 3. (done) HeadEye / Hand single-frame latency measured: HeadEye ~5.8 ms (over 4 ms), Hand 4.7 / 1.7 ms (under 8 ms).
 4. (done) Demo window re-captured with live parallax: `layer0 (-16.7,-17.5) -> (7.7,21.1) px` from real landmarks; crash-reclaim watcher now wakes on process handles (8 us-1.07 ms).
-5. (done) Hand path verified on a real captured frame (left hand holding a bottle): palm -> hand landmarker, 21-point overlay matches, handedness score 0.021 -> `is_right_hand 0` after removing the mirror flip.
-6. Next: full 5-point gaze calibration by a person; memory reduction (shared ORT thread pool / fewer sessions); HeadEye 4 ms gap (lite landmarker).
+5. (done) Hand path verified live on the right hand (`right 1 conf 0.537 handedness_score 0.949`) and offline on the left hand (score 0.021 -> `is_right_hand 0`, 21-point overlay matches).
+6. (done) Camera exposure default switched to auto: live HeadEye 180/180 valid frames, `--sla 120` PASS with landmark frames (e2e 7.2 ms mean / p99 11.2 ms).
+7. Next: full 5-point gaze calibration by a person; memory reduction (shared ORT thread pool / fewer sessions); HeadEye 4 ms gap (lite landmarker).
 4. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
    (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
 5. Launch `optic-parallax-demo` against the running host and verify parallax direction on screen.

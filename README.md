@@ -118,7 +118,7 @@ bash scripts/check.sh
 - `cargo test --workspace`：**107 项通过**（protocol 3、core 45、host 45、client 5、demo 3、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 45 项，不带 feature 44 项）。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实模型推理（ORT 1.20.24 + 5 个 ONNX，`--probe-models 60`）：YuNet 512×288 1.91 ms、Face Landmarker 256×256 4.84 ms、blendshape 0.75 ms、palm 192×192 4.73 ms、hand landmarker 224×224 1.66 ms；HeadEye 单帧约 5.8 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。
-- 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms）；`--sla 120` 判定 PASS（crop 290.2 µs / e2e 2037.3 µs 均值，含 YuNet 推理）；人脸入镜的 120 帧里 110 帧产出有效遥测（`eye_filtered_mm [-114.8, -34.7, 897.2]`、`euler_deg [-0.6, -7.6, 5.4]`、`gaze_rad [-0.053, 0.031]`）。
+- 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`；默认设备自动曝光（手动 `-6` 时画面平均亮度 Y=20，自动曝光 Y=80 且仍 60.3 fps）；人脸入镜 `--frames 180` 180/180 帧有效遥测；`--sla 120`（含关键点帧）crop 206.9 µs / e2e 7203 µs 均值（p99 11215 µs）/ 60.3 fps，verdict PASS。
 - 托盘宿主：空闲工作集 12.8 MB / 私有 3.5 MB；加载 HeadEye 三会话 + 相机时 70.3 MB / 58.8 MB / 34 线程；`OpticBusTrayWindow` 存在，`WM_COMMAND` 退出命令使宿主干净退出。
 - PE 门禁：`target/release/optic-host.exe` 导入表无 `WS2_32.DLL` / `WINHTTP.DLL` / `WININET.DLL` / `WSOCK32.DLL`。
 - 详见 `VERIFICATION.md`。
@@ -141,7 +141,7 @@ bash scripts/check.sh
 - 模型与运行时**不入库**：`models/*.onnx` 与 `onnxruntime.dll` 1.20.x 需按 `models/README.md` 自备（缺失时宿主仍能跑，只发布空遥测）。
 - 推理性能：HeadEye 单帧约 5.8 ms（Face Landmarker 4.84 ms + blendshape 0.75 ms + 裁剪），**超出 4 ms 目标**；Hand 检测帧 4.7 ms、关键点帧 1.7 ms（< 8 ms）。Guard（YuNet）1.9 ms。
 - 内存：HeadEye 三会话 + 相机时工作集 70.3 MB / 私有 58.8 MB，超出 45 MB 草图预算（ORT 运行时 + 每会话约 9–13 MB arena，优化等级 1/2/3 无差别）；空闲托盘宿主仍是 12.8 MB / 3.5 MB。
-- 手部链路（palm → hand landmarker）在真实相机帧（左手握瓶，提亮后离线回放）上验证：`conf 0.877`、`handedness_score 0.021`、`is_right_hand 0`，21 点骨架与画面吻合；但暗室原始帧（平均亮度 Y≈21）palm 检出为 0，实时手部检出依赖光照。
+- 手部链路（palm → hand landmarker）：实景右手 `right 1 conf 0.537 handedness_score 0.949`；离线左手握瓶帧 `conf 0.877`、`handedness_score 0.021`、`is_right_hand 0`，21 点骨架与画面吻合。检出是间歇性的（手在画面内且静止时 2–97/180 帧），阈值 0.5 未调低。
 - 推理时延在桌面 CPU 占用 90–100% 时会涨到 2–3 倍（演示窗状态行实测关键点帧 e2e 13–23 ms），14 ms p99 预算只在机器空闲时成立。
 - 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
 - 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除）；宿主现在会发布真实的 `gaze_raw_rad` / `head_euler_deg`，但完整的 5 点屏幕标定未由人工走一遍。标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
@@ -152,6 +152,7 @@ bash scripts/check.sh
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.13 | 2026-12-30 | 相机默认自动曝光（手动 -6 时 Y=20，自动 Y=80 且 60 fps）；实景 HeadEye 180/180 帧有效、`--sla 120`（含关键点帧）PASS；实景右手 `right 1 score 0.949` |
 | v0.1.12 | 2026-12-30 | 修正左右手（非镜像帧不翻转，真实左手分数 0.021 → `is_right_hand 0`）；真实手部帧离线验证（palm → hand landmarker，21 点叠加吻合） |
 | v0.1.11 | 2026-12-30 | 多脸与 Guard 防窥语义（`faces[0..4]`、`intruder_alert`）；模型目录优先取 exe 同级 `models/`；`--frames`/`--sla` 支持 `--modality` |
 | v0.1.10 | 2026-12-30 | 崩溃回收改为按 PID 句柄阻塞等待（退出即唤醒，实测 8 µs–1.07 ms）；演示窗接入真实关键点后截图验证层偏移随头部移动（-16.7,-17.5 → 7.7,21.1 px） |

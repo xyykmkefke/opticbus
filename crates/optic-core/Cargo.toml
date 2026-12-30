@@ -17,3 +17,7 @@ ort-sys = { workspace = true, optional = true }
 [[bench]]
 name = "pixel_pipeline"
 harness = false
+
+[[bench]]
+name = "geometry_pipeline"
+harness = false

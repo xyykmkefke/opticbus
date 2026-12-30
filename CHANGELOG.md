@@ -2,6 +2,26 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.33 — 2026-12-31
+
+### Added
+
+- `crates/optic-core/benches/geometry_pipeline.rs`（`harness = false`，无 criterion）：纯计算几何链路基准
+  —— PnP 头姿、`head_euler_deg`、`gaze_angles`、`world_gaze_rad`、`GazeCalibration::predict`、一欧元滤波与通道组、
+  `RoiTracker::next_action`、`Engine::set_modality`、合成每帧合计与最坏情况；断言每帧合计 p99 < 20 µs。
+  实测：PnP 1.3 µs、每帧合计 2.34 µs 均值 / 2.4 µs p99、最坏情况（PnP 被拒 → 2D 回退）9.1 µs。
+  数字记入 `VERIFICATION.md` §2b 与 `README.md` 性能基准。
+
+### Fixed
+
+- `solve_head_pose` 的 LM 收敛判据：`if rel < 1e-9 { // converged }` 原本是空分支，收敛后仍会继续迭代到
+  迭代上限；现在真正退出循环。
+
+### Verification
+
+- `cargo bench -p optic-core --bench geometry_pipeline` 退出 0（预算断言 PASS）；`cargo test --workspace` 149 项通过；
+  `cargo clippy --workspace --all-targets -- -D warnings` 退出 0。
+
 ## v0.1.32 — 2026-12-31
 
 ### Fixed

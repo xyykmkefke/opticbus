@@ -36,7 +36,7 @@
 | 路径 | 说明 |
 | --- | --- |
 | `crates/optic-protocol` | `#![no_std]` 零依赖冻结 ABI：`TelemetryMailbox`（原子头 + 4 槽 Seqlock）、`VisionTelemetry`、`FaceTelemetry`、`HandTelemetry`、管道控制请求/响应、SDDL 常量；`const` 尺寸断言 + 布局测试锁定偏移 |
-| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 与 YUY2 的 NCHW/NHWC 路径都有运行时分派的 AVX2 8 像素内核，与标量逐位一致，YUY2 内核支持到 2.666× 下采样；`FrameRef` 统一两种像素格式供管线调用）、`models.rs` 模型资产表与布局探测、`vision.rs` 五个模型输出的纯函数解码器（含 `blendshape_gaze`：eyeLook* 通道合成的注视代理，`blendshape_calib_features`：+ blink/squint/brow 共 5 维标定特征）、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 布局探测 + 4 intra 线程）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影 / 6-DoF PnP 头姿（MediaPipe canonical face 16 点 + LM 迭代）/ 视线角 / 8 特征列归一化岭回归校准（世界注视 = 眼内角 + 0.5×头姿，136 B `OGCL` v6 记录，含特征限幅范围）、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
+| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 与 YUY2 的 NCHW/NHWC 路径都有运行时分派的 AVX2 8 像素内核，与标量逐位一致，YUY2 内核支持到 2.666× 下采样；`FrameRef` 统一两种像素格式供管线调用）、`models.rs` 模型资产表与布局探测、`vision.rs` 五个模型输出的纯函数解码器（含 `blendshape_gaze`：eyeLook* 通道合成的注视代理，`blendshape_calib_features`：+ blink/squint/brow 共 5 维标定特征）、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 布局探测 + 4 intra 线程）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影 / 6-DoF PnP 头姿（MediaPipe canonical face 16 点 + LM 迭代）/ 视线角 / 8 特征列归一化岭回归校准（世界注视 = 眼内角 + 0.5×头姿，136 B `OGCL` v6 记录，含特征限幅范围）、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 与 `benches/geometry_pipeline.rs` 无 criterion 基准 |
 | `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 句柄等待式崩溃回收、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（NV12 优先，YUY2 回退也走通全链路；帧缓冲带 32 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`pipeline.rs` 推理管线（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes；palm → hand landmarker；多脸与 `intruder_alert`）、`main.rs`（`--selftest` / `--status` / `--frames N` / `--sla N` / `--check-models` / `--probe-models` / `--nv12` / `--yuy2` / 常驻托盘） |
 | `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器；`examples/minimal_client.rs` 是最小接入示例（acquire → 读遥测 → 心跳 → 释放） |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--region` 用 `gaze_screen_uv` 高亮 3×3 屏幕区域（6 帧驻留滞回，防边界抖动）；`--selftest` 无头校验视差方向、抖动统计与区域映射/滞回 |
@@ -140,7 +140,7 @@ lease.release();                                       // 也可等 Drop
 ## 快速开始
 
 ```bash
-# 1. 全量测试（136 项）
+# 1. 全量测试（149 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -224,6 +224,21 @@ bash scripts/check.sh
 
 YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV12 内核相差约 15% 以内；下采样上限 2.666×
 （色度窗口只覆盖到 `cx+5` 对，再大就回退标量），本机 1280×720 相机的 YuNet 全帧裁剪（2.5×）在 AVX2 路径内。
+
+`cargo bench -p optic-core --bench geometry_pipeline`（纯计算几何链路，600 次迭代，60 次预热）：
+
+| 阶段 | 均值 | p50 | p99 |
+| --- | --- | --- | --- |
+| PnP 头姿（`solve_head_pose`，16 点） | 1.3 µs | 1.3 µs | 1.6 µs |
+| `head_euler_deg`（PnP + 2D 回退） | 1.9 µs | 1.9 µs | 2.0 µs |
+| `gaze_angles` / `world_gaze_rad` | 0.05 / 0.03 µs | 0.1 / 0.0 µs | 0.1 / 0.1 µs |
+| `GazeCalibration::predict`（8 特征） | 0.04 µs | 0.0 µs | 0.1 µs |
+| 一欧元滤波（单通道 / 3 通道眼心 / 2 通道 uv） | 0.03 / 0.05 / 0.05 µs | 0.0–0.1 µs | 0.1 µs |
+| `RoiTracker::next_action` / `Engine::set_modality` | 0.03 µs | 0.0 µs | 0.1 µs |
+| **每帧几何阶段合计** | **2.34 µs** | **2.3 µs** | **2.4 µs** |
+| 最坏情况：地标与模型不一致（PnP 被拒，走2D回退） | 9.1 µs | 9.2 µs | 10.6 µs |
+
+每帧几何阶段 p99 2.4 µs，远低于 20 µs 预算（基准内断言）；除头姿外各步都在 0.1 µs 以下。
 
 ## 已知限制
 

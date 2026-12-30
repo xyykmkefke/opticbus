@@ -60,6 +60,41 @@ Command: `cargo bench -p optic-core` (release, 600 iterations, 60 warm-up)
 (Run-to-run noise on this laptop is ±10%; the earlier table recorded 117/261/71/100 us for the
 NV12 rows, the same kernel on a quieter machine moment.)
 
+## 2b. Geometry pipeline benchmark (round 3)
+
+Command: `cargo bench -p optic-core --bench geometry_pipeline` (release, 600 iterations,
+60 warm-up; `harness = false`, no criterion). The synthetic face is the 16 `POSE_MODEL_MM` points
+projected through the 1280x720 camera at yaw 3 deg / pitch 8 deg / roll 1.5 deg and 600 mm, so
+the PnP solve converges (asserted in the bench); the calibration is fitted from 54 synthetic
+samples. The bench asserts the combined per-frame stage stays under the 20 us budget.
+
+| Stage | mean | p50 | p99 |
+| --- | --- | --- | --- |
+| PnP head pose (`solve_head_pose`, 16 pts) | 1.3 us | 1.3 us | 1.6 us |
+| `head_euler_deg` (PnP + 2D fallback) | 1.9 us | 1.9 us | 2.0 us |
+| `gaze_angles` (iris offsets -> rad) | 0.05 us | 0.1 us | 0.1 us |
+| `world_gaze_rad` (head compensation) | 0.03 us | 0.0 us | 0.1 us |
+| `GazeCalibration::predict` (8 features) | 0.04 us | 0.0 us | 0.1 us |
+| `OneEuroFilter::filter` (1 channel) | 0.03 us | 0.0 us | 0.1 us |
+| `OneEuroBank::<3>::update` (eye centre mm) | 0.05 us | 0.1 us | 0.1 us |
+| `OneEuroBank::<2>::update` (screen uv) | 0.05 us | 0.0 us | 0.1 us |
+| `RoiTracker::next_action` (30-frame cycle) | 0.03 us | 0.0 us | 0.1 us |
+| `Engine::set_modality` (drop + create) | 0.03 us | 0.0 us | 0.1 us |
+| **Combined per-frame geometry stage** | **2.34 us** | **2.3 us** | **2.4 us** |
+| Worst case: `head_euler_deg` with inconsistent landmarks (PnP rejected, 2D fallback) | 9.1 us | 9.2 us | 10.6 us |
+
+Findings from the bench:
+
+- Everything except the head pose is well under 0.1 us; the geometry stage is 2.3 us mean /
+  2.4 us p99 against the 20 us budget, i.e. ~0.007% of a 33 ms frame.
+- The worst case is a face whose landmarks are inconsistent with `POSE_MODEL_MM` (partial or
+  noisy landmark set): Levenberg-Marquardt stalls until the iteration cap (23 iterations, 186
+  residual evaluations, ~9-18 us), the solve is rejected and `head_euler_deg` falls back to the
+  2D heuristic. Still inside the 20 us budget.
+- The LM loop now actually breaks when the relative cost improvement drops below 1e-9 (the
+  original `if rel < 1e-9 { // converged }` had an empty body and kept iterating to the cap).
+
+
 Iteration history: naive f32 scalar 1920 us -> row-hoisted 1467 us -> branchless clamps 1225 us ->
 16.16 fixed-point coordinates + 8-bit fixed-point bilinear weights 533 us -> AVX2 8-pixel kernel
 with 16-byte window loads + `vpshufb` byte-select 120 us (4.4x over scalar, 16x over naive).

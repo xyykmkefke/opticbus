@@ -35,8 +35,8 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 
 ## 轨道 4 — 纯计算路径的离线基准
 
-- [ ] 4.1 `crates/optic-core/benches/geometry_pipeline.rs`（`harness = false`，无 criterion）：PnP 头姿、视线角、校准 `predict`、一欧元滤波、engine 状态机 → 每帧 µs（预算 < 20 µs）。
-- [ ] 4.2 数字记入 VERIFICATION / README 基准表。
+- [x] 4.1 `crates/optic-core/benches/geometry_pipeline.rs`（`harness = false`，无 criterion）：PnP 头姿 1.3 µs、`head_euler_deg` 1.9 µs、视线角/世界注视/校准 `predict`/一欧元滤波/`RoiTracker`/`Engine::set_modality` 均 ≤ 0.05 µs，每帧合计 2.34 µs 均值 / 2.4 µs p99（基准内断言 < 20 µs，PASS）；最坏情况（地标与模型不一致 → PnP 被拒走2D回退）9.1 µs。顺带修正 LM 收敛判据（`rel < 1e-9` 原本是空分支，会跑到迭代上限）。
+- [x] 4.2 数字记入 VERIFICATION §2b 与 README 性能基准；CI 的 `cargo bench -p optic-core` 会同时跑两个基准（含预算断言）。
 
 ## 轨道 5 — 产品面小件
 
@@ -75,3 +75,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 1 完成（v0.1.30）——YUY2 相机端到端（`FrameRef` + 管线 + 托盘循环 + `--yuy2` 回放 + `FRAME_SLACK` 32），发现并补上第二轮留下的真缺口。下一步轨道 2（clippy 清零）。
 - 2026-12-31：轨道 2 完成（v0.1.31）——clippy 28 → 0 并进 CI（Linux 可编译三包 + Windows 全 workspace）。下一步轨道 3（几何/解码/滤波/引擎/客户端边界测试）。
 - 2026-12-31：轨道 3 完成（v0.1.32）——解码器/滤波器 NaN 加固 + 管道停止断开，新增 12 项边界与随机化测试（137 → 149）。下一步轨道 4（几何管线基准）。
+- 2026-12-31：轨道 4 完成（v0.1.33）——`geometry_pipeline` 基准：每帧几何阶段 2.34 µs 均值 / 2.4 µs p99（预算 20 µs），PnP 主导；发现并修正 LM 收敛判据空分支；最坏情况 9.1 µs。下一步轨道 5（`--status --json`、区域命中统计、`eval_gaze` 区域列、`wait_for_frame`）。

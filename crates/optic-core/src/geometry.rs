@@ -272,6 +272,7 @@ pub fn solve_head_pose(
             }
         }
         let mut accepted = false;
+        let mut converged = false;
         for _ in 0..12 {
             let mut a = h;
             for d in 0..6 {
@@ -299,13 +300,13 @@ pub fn solve_head_pose(
                 lambda = (lambda * 0.3).max(1e-9);
                 accepted = true;
                 if rel < 1e-9 {
-                    // converged
+                    converged = true;
                 }
                 break;
             }
             lambda *= 10.0;
         }
-        if !accepted {
+        if !accepted || converged {
             break;
         }
         let rms = (cost / 16.0).sqrt();

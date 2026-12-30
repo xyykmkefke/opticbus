@@ -217,6 +217,15 @@ pub fn decode_blendshapes(outputs: &[ModelOutput]) -> [f32; BLENDSHAPE_COUNT] {
     scores
 }
 
+/// Brow / eyelid blendshape channels (MediaPipe / ARKit order).
+pub const BS_BROW_INNER_UP: usize = 3;
+pub const BS_BROW_OUTER_UP_LEFT: usize = 4;
+pub const BS_BROW_OUTER_UP_RIGHT: usize = 5;
+pub const BS_EYE_BLINK_LEFT: usize = 9;
+pub const BS_EYE_BLINK_RIGHT: usize = 10;
+pub const BS_EYE_SQUINT_LEFT: usize = 19;
+pub const BS_EYE_SQUINT_RIGHT: usize = 20;
+
 /// Eye-look blendshape channels (MediaPipe / ARKit order).
 pub const BS_EYE_LOOK_DOWN_LEFT: usize = 11;
 pub const BS_EYE_LOOK_DOWN_RIGHT: usize = 12;
@@ -238,6 +247,24 @@ pub fn blendshape_gaze(blendshapes: &[f32; BLENDSHAPE_COUNT]) -> [f32; 2] {
             - (blendshapes[BS_EYE_LOOK_IN_RIGHT] + blendshapes[BS_EYE_LOOK_OUT_LEFT]),
         (blendshapes[BS_EYE_LOOK_UP_LEFT] + blendshapes[BS_EYE_LOOK_UP_RIGHT])
             - (blendshapes[BS_EYE_LOOK_DOWN_LEFT] + blendshapes[BS_EYE_LOOK_DOWN_RIGHT]),
+    ]
+}
+
+/// Calibration blend features `[look_x, look_y, blink, squint, brow]`.
+///
+/// The eyelids follow the iris, so the lid aperture (`blink`, `squint`) and brow lift carry
+/// vertical information that the iris landmarks lose.
+pub fn blendshape_calib_features(blendshapes: &[f32; BLENDSHAPE_COUNT]) -> [f32; 5] {
+    let gaze = blendshape_gaze(blendshapes);
+    [
+        gaze[0],
+        gaze[1],
+        0.5 * (blendshapes[BS_EYE_BLINK_LEFT] + blendshapes[BS_EYE_BLINK_RIGHT]),
+        0.5 * (blendshapes[BS_EYE_SQUINT_LEFT] + blendshapes[BS_EYE_SQUINT_RIGHT]),
+        (blendshapes[BS_BROW_INNER_UP]
+            + blendshapes[BS_BROW_OUTER_UP_LEFT]
+            + blendshapes[BS_BROW_OUTER_UP_RIGHT])
+            / 3.0,
     ]
 }
 
@@ -607,5 +634,27 @@ mod tests {
         assert_eq!(box_iou([0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]), 0.0);
         assert!((box_iou([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]) - 1.0).abs() < 1e-6);
         assert_eq!(box_iou([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn calib_features_combine_look_lids_and_brows() {
+        let mut bs = [0.0f32; BLENDSHAPE_COUNT];
+        assert_eq!(blendshape_calib_features(&bs), [0.0; 5]);
+        bs[BS_EYE_LOOK_IN_LEFT] = 0.6;
+        bs[BS_EYE_LOOK_OUT_RIGHT] = 0.2;
+        bs[BS_EYE_LOOK_DOWN_LEFT] = 0.5;
+        bs[BS_EYE_BLINK_LEFT] = 0.4;
+        bs[BS_EYE_BLINK_RIGHT] = 0.2;
+        bs[BS_EYE_SQUINT_LEFT] = 0.3;
+        bs[BS_EYE_SQUINT_RIGHT] = 0.1;
+        bs[BS_BROW_INNER_UP] = 0.3;
+        bs[BS_BROW_OUTER_UP_LEFT] = 0.6;
+        bs[BS_BROW_OUTER_UP_RIGHT] = 0.0;
+        let f = blendshape_calib_features(&bs);
+        assert!((f[0] - 0.8).abs() < 1e-6, "{f:?}");
+        assert!((f[1] + 0.5).abs() < 1e-6, "{f:?}");
+        assert!((f[2] - 0.3).abs() < 1e-6, "{f:?}");
+        assert!((f[3] - 0.2).abs() < 1e-6, "{f:?}");
+        assert!((f[4] - 0.3).abs() < 1e-6, "{f:?}");
     }
 }

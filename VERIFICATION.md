@@ -332,6 +332,7 @@ sampled only after the PnP head yaw/pitch stayed within 1.5 deg peak-to-peak for
 | Stage | Result |
 | --- | --- |
 | Fit (7 features `[1, gx, gy, blend_x, blend_y, yaw, pitch]`, column-normalised ridge) | `COMMIT ok`, RMS 0.121 (earlier runs: 0.33 with the un-normalised ridge, 0.256 with head terms unclamped) |
+| Offline leave-one-target-out CV on the 54 calibration samples | 7 features: mean 13.7% / worst target 24.7%; 10 features (+blink, squint, brow): **12.1% / 19.4%** (vertical abs error 11.4% → 9.6%); leave-one-sample-out 11.3% → 9.7% |
 | `--verify` (same 9 targets, calibration NOT rewritten) | mean error **13.7%** of screen, max **22.8%** |
 | Horizontal errors (u) | +0.03 .. +0.12 (left column 0.19-0.22 vs 0.1, centre 0.56 vs 0.5, right 0.89-0.93 vs 0.9) |
 | Vertical errors (v) | -0.13 .. -0.19 on middle/bottom rows (0.33-0.46 vs 0.5, 0.71-0.77 vs 0.9) |
@@ -346,8 +347,10 @@ Feature measurements on the same recordings (offline, onnxruntime on the dumped 
   why the linear gain learned in calibration under-predicts the bottom row.
 
 Verdict: usable as a coarse "which part of the screen" attention signal (horizontal ~1/8 screen,
-vertical ~1/5 screen); not pointer-grade. Next lever: add eyeBlink/eyeSquint as an independent
-vertical channel (requires one more calibration pass).
+vertical ~1/5 screen); not pointer-grade. The model now uses 10 features
+(`[1, gx, gy, look_x, look_y, blink, squint, brow, yaw, pitch]`, `OGCL` v4 168 B); the live
+`--verify` number for the 10-feature model is pending one more calibration pass (the stored v3
+calibration is ignored by v4).
 
 ## 6. Tray host
 

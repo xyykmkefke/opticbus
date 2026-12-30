@@ -16,7 +16,7 @@ use optic_core::models::ModelOutput;
 use optic_core::ort_backend::{OrtBackend, OrtConfig};
 use optic_core::pixel::{crop_affine_nv12, Nv12Frame, TensorBuffer, TensorSpec};
 use optic_core::vision::{
-    blendshape_gaze, blendshape_input, decode_blendshapes, decode_face_landmarker,
+    blendshape_calib_features, blendshape_input, decode_blendshapes, decode_face_landmarker,
     decode_hand_landmarker, decode_palm, decode_yunet, is_right_hand, wrist_relative,
     FaceDetection, FaceMesh, PalmDetection, BLENDSHAPE_COUNT, FACE_LANDMARK_COUNT,
     HAND_LANDMARK_COUNT, PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD, YUNET_NMS_THRESHOLD,
@@ -350,7 +350,7 @@ impl VisionPipeline {
             .run_tensor(2, &[1, 146, 2], &bs_input)
             .map(|o| decode_blendshapes(&o))
             .unwrap_or([0.0; BLENDSHAPE_COUNT]);
-        let blend = blendshape_gaze(&blendshapes);
+        let blend = blendshape_calib_features(&blendshapes);
 
         let dt = match self.last_ts_us {
             Some(prev) if timestamp_us > prev => ((timestamp_us - prev) as f32 / 1_000_000.0).clamp(0.001, 0.1),

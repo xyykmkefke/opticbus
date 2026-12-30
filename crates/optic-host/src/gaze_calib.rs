@@ -8,7 +8,7 @@
 
 use crate::calibration_store::{device_key, CalibrationStore};
 use optic_core::geometry::{CalibError, CalibrationSample, GazeCalibration};
-use optic_core::vision::blendshape_gaze;
+use optic_core::vision::blendshape_calib_features;
 use optic_protocol::VisionTelemetry;
 use std::path::PathBuf;
 
@@ -137,7 +137,7 @@ impl GazeCalibrationSession {
         let sample = CalibrationSample {
             gaze_raw_rad: face.gaze_raw_rad,
             head_euler_deg: face.head_euler_deg,
-            blend_gaze: blendshape_gaze(&face.blendshapes),
+            blend_gaze: blendshape_calib_features(&face.blendshapes),
             target_uv,
             confidence,
         };
@@ -252,7 +252,7 @@ mod tests {
             s.submit(i, &f, [0.5 + gx, 0.52]).unwrap();
         }
         let calib = s.commit().expect("fit");
-        assert_eq!(calib.n_features(), 7);
+        assert_eq!(calib.n_features(), 10);
         assert!(s.active().is_some());
         let loaded = CalibrationStore::load(&path).unwrap();
         assert!(loaded.get(key).is_some());

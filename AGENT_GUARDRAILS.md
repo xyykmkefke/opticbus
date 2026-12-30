@@ -75,7 +75,9 @@ Origin at the bound display centre, millimetres:
 
 ## 7. Calibration
 
-- 5–6 confident samples → 5-feature affine model; 7+ samples → 7-feature model with head-pose
-  terms. Never fit 7 features from 5 samples.
-- Persist as the fixed 72-byte `OGCL` binary record (magic + version + weights + residual + CRC32),
+- Fixed 10-feature affine model `[1, gx, gy, look_x, look_y, blink, squint, brow, yaw, pitch]`
+  fitted once there are ≥ 5 confident samples (column-normalised ridge, λ = 1e-3); every raw
+  feature is clamped to its calibrated range before prediction.
+- Persist as the fixed 168-byte `OGCL` v4 binary record (magic + version + feature count + weights +
+  residual + feature/head ranges + CRC32),
   not JSON.

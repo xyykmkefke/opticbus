@@ -1,7 +1,7 @@
 //! On-disk calibration store: `%LOCALAPPDATA%\OpticBus\calibration.bin`.
 //!
 //! Container layout (little-endian):
-//! magic "OGST" | version u16 | count u32 | { key u64, OGCL record (72 B) } * count | crc32 u32
+//! magic "OGST" | version u16 | count u32 | { key u64, OGCL record (168 B) } * count | crc32 u32
 
 use optic_core::geometry::{CalibError, GazeCalibration, CALIB_BYTES};
 use std::fs;
@@ -190,7 +190,7 @@ mod tests {
                 CalibrationSample {
                     gaze_raw_rad: gaze,
                     head_euler_deg: [0.0, 0.0, 0.0],
-                    blend_gaze: [gaze[0], gaze[1]],
+                    blend_gaze: [gaze[0], gaze[1], 0.2, 0.3, 0.4],
                     target_uv: [0.5 + gaze[0] + offset, 0.5 + gaze[1]],
                     confidence: 1.0,
                 }

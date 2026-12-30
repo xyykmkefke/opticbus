@@ -2,6 +2,33 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.16 — 2026-12-30
+
+### Changed
+
+- 标定特征 7 → 10：`[1, 虹膜gx, 虹膜gy, look_x, look_y, blink, squint, brow, yaw, pitch]`。
+  `vision::blendshape_calib_features` 在 `blendshape_gaze` 之外再合成 `blink = (eyeBlinkL+eyeBlinkR)/2`、
+  `squint = (eyeSquintL+eyeSquintR)/2`、`brow = (browInnerUp+browOuterUpL+browOuterUpR)/3`。
+  动机：垂直注视的虹膜信号被眼睑跟随压扁，而眼睑开合（blink/squint）与抬眉是独立的垂直通道。
+- `CalibrationSample.blend_gaze` `[f32; 2]` → `[f32; 5]`；`OGCL` 记录 v3 → v4（168 B：10 行权重 +
+  RMS + 7 个原始特征上下限 + 头姿 yaw/pitch 上下限），所有原始特征按标定范围限幅；
+  `gaze_calib::submit` / `pipeline` 改取 5 维 blend 特征。旧 v3 记录按版本不符忽略，需重新标定。
+
+### Verification (offline)
+
+- 在 9 点标定存档（54 样本、真实关键点 + onnxruntime 跑 blendshape 模型）上做留一目标交叉验证
+  （每个目标整组留出、按同一列归一化岭回归拟合、预测后再限幅）：
+  - 7 特征：样本平均误差 13.7%、目标均值误差 11.5%、最差目标 24.7%、|dv| 11.4%
+  - 10 特征（+blink/squint/brow）：样本 12.1%、目标均值 9.8%、最差目标 19.4%、|dv| 9.6%
+  - 留一样本交叉验证：11.3% → 9.7%（|dv| 9.5% → 7.8%）
+  - 仅加 blink 或仅加 blink+squint 基本无改善（14.3% / 13.6%）；眼睑开合（EAR）类关键点特征
+    不如 blendshape 的 blink 通道（13.8–14.2%），未采用。
+- 实景 `--verify` 需在重新标定后再跑一轮确认（v4 格式旧标定不可用）。
+
+### Tests
+
+- 117 项通过（新增 `calib_features_combine_look_lids_and_brows`；标定测试改为 10 特征 / 168 B）。
+
 ## v0.1.15 — 2026-12-30
 
 ### Added

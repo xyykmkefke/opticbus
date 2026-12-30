@@ -28,10 +28,10 @@
 
 ## 轨道 3 — 鲁棒性测试（纯离线）
 
-- [ ] 3.1 `ipc_pipe`：畸形/截断/超长消息、未知 op、错误长度头、零长度 payload 的健壮性测试（宿主不得 panic，返回错误响应）。
-- [ ] 3.2 `lease`：同优先级抢占、快速 acquire/release 抖动（1000 次）、三客户端竞争、崩溃回收竞态。
-- [ ] 3.3 `calibration_store`：损坏/截断/超长/重复键/版本不符文件的行为测试；原子写（临时文件 + rename）确认。
-- [ ] 3.4 `scripts/soak.ps1`：把浸泡脚本入库（参数化帧数/输出 CSV），文档化用法与判读方法。
+- [x] 3.1 `ipc_pipe`：畸形/截断/超长消息、未知 op、错误长度头、零长度 payload 的健壮性测试（宿主不得 panic，返回错误响应）。**顺带修了一个真 bug**：管道字节原先直接 `ptr::read` 成 `ControlRequest`，越界的 `op`/`modality` 会构造非法枚举判别值（UB）；现在先读进纯原始字段的 `RawRequest` 再 `decode_request` 校验，非法消息回 `INVALID_REQUEST`，截断/零长度回错误响应后断开，超长（`ERROR_MORE_DATA`）直接断开。3 个测试（单元级恶意字段、真实管道 6 种坏消息后仍能正常租约、6 客户端 × 80 轮并发抖动）。
+- [x] 3.2 `lease`：同优先级他人持有为 `Busy` 且不打扰持有者；1000 轮 acquire/release 抖动（id 严格递增、重复释放/过期心跳安全失败）；三客户端 Guard→HeadEye→Hand 抢占链（被抢占不恢复、过期后 Guard 接管）；进程退出与过期独立且幂等（恰好等于超时不回收）。
+- [x] 3.3 `calibration_store`：任意前缀截断/追加、坏 magic/版本/CRC/超大 count（`checked_mul`）、内层 OGCL 字段损坏、重复键折叠为最后一条、原子写（无 `.bin.tmp` 残留、覆盖写、残留 tmp 不影响读取、目录/空文件报错）。
+- [x] 3.4 `scripts/soak.ps1` 入库（`-Exe -Frames -IntervalSec -Modality -WorkDir -Csv -KeepHost -RequirePass`，CSV 列 `t_s,ws_mb,priv_mb,threads`），用桩程序验证了采样/漂移/verdict/退出码；用法与判读写入 VERIFICATION 5e 与 README 脚本表。真机 3 分钟复测仍等 `[live]` 8.3。
 
 ## 轨道 4 — 注视标定模型离线评估（纯离线，模型改动需 `[live]` 确认）
 
@@ -82,3 +82,4 @@
 - 2026-12-30：计划创建；`onnx 1.24.0` 已装好，从轨道 1.1 开始。
 - 2026-12-30：轨道 1 关闭（量化负面结果，已提交 `c9cb5fd`）。
 - 2026-12-30：轨道 2 完成（v0.1.24）——YUY2 AVX2 内核 + 3 个新测试（全量 122 通过）+ 基准；随机测试抓到一个真实的色度窗口回绕 bug（`m[0] > 2.666` 时 `dc = 5` 越界），上限收到 2.666。下一步轨道 3。
+- 2026-12-30：轨道 3 完成（v0.1.25）——`ipc_pipe` 畸形消息 UB 修复 + 12 个鲁棒性测试（host 45 → 57）+ `scripts/soak.ps1` 入库。下一步轨道 4（离线注视模型评估）。

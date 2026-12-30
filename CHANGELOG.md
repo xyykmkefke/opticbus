@@ -2,6 +2,40 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.25 — 2026-12-30
+
+### Fixed
+
+- `ipc_pipe`：管道消息现在先读进只含原始字段的 `RawRequest` 再校验（`decode_request`），不再把对端字节
+  直接当 `ControlRequest` 读——此前一个 `op` 或 `modality` 越界的畸形消息会构造出非法枚举判别值（UB）。
+  非法 magic/op/modality 返回 `INVALID_REQUEST` 响应；截断或零长度消息回一条 `INVALID_REQUEST` 后断开；
+  超长消息（`ERROR_MORE_DATA`）直接断开客户端。新增 `ControlOp::from_u8`（`optic-protocol`）。
+- `calibration_store`：`from_bytes` 用 `checked_mul` 计算条目长度（超大 count 不会溢出），重复键按
+  `insert` 语义折叠为最后一条。
+
+### Added
+
+- `scripts/soak.ps1` 入库：跑 `optic-host --sla N`，按 `-IntervalSec` 采样工作集/私有内存/线程数写 CSV
+  （`t_s,ws_mb,priv_mb,threads`），结束时打印最大内存、首末漂移、SLA 报告尾部与 verdict；
+  `-Modality`、`-KeepHost`、`-RequirePass`（FAIL → 退出码 2）。纯 ASCII，已用桩程序验证采样/漂移/verdict/退出码。
+- 鲁棒性测试 12 个（`cargo test -p optic-host` 45 → 57）：
+  - `ipc_pipe`：`malformed_wire_requests_decode_to_none_and_never_lease`（错 magic/未知 op/越界 modality、
+    恶意字段 u64::MAX/NaN/Inf/sample_index 255 全部被拒且不产生租约）、
+    `pipe_survives_truncated_oversized_and_garbage_messages`（真实管道上截断 5 字节、零长度、超长、
+    全零、未知 op、越界 modality 各一次，之后正常客户端仍能拿到并释放租约）、
+    `concurrent_clients_churn_leases_without_corrupting_state`（6 客户端 × 80 轮抢占/心跳/查询/释放，
+    结束后 Idle 且租约表为空）。
+  - `lease`：同优先级他人持有为 `Busy` 且不打扰持有者、1000 轮 acquire/release 抖动（租约号严格递增、
+    重复释放/过期心跳安全失败）、三客户端竞争（Guard→HeadEye→Hand 抢占链，被抢占租约不恢复，过期后
+    Guard 可接管）、进程退出与过期互不干扰且幂等（恰好等于超时不回收，超过 1 µs 才回收）。
+  - `calibration_store`：任意前缀截断与追加字节都被拒、坏 magic/版本（0/1/旧/新/u16::MAX）/CRC 翻转/
+    超大 count 的错误分类、内层 OGCL magic/版本/特征数字段损坏报 `Calib`、重复键折叠、原子写
+    （无 `.bin.tmp` 残留、覆盖写、残留 tmp 不影响读取、目录/空文件报错）。
+
+### Verification
+
+- `cargo test --workspace` 全绿（optic-host 57 个测试）；`scripts/check.sh` 全绿。
+
 ## v0.1.24 — 2026-12-30
 
 ### Added

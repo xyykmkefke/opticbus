@@ -98,6 +98,18 @@ impl HostState {
         self.leases.lock().unwrap().active_modality()
     }
 
+    /// Rejection response for a pipe message that could not be decoded into a valid request.
+    pub fn invalid_response(&self) -> ControlResponse {
+        ControlResponse {
+            magic: OPTIC_MAGIC,
+            status: control_status::INVALID_REQUEST,
+            active_modality: self.active_modality(),
+            _pad: [0; 2],
+            lease_id: 0,
+            frame_timestamp_us: 0,
+        }
+    }
+
     /// Apply a request from a client whose PID was obtained from the pipe handle.
     pub fn handle(&self, pid: u32, req: &ControlRequest) -> ControlResponse {
         let now = self.now_us();
@@ -280,21 +292,65 @@ fn create_pipe_instance(pipe_name: &str) -> Result<HANDLE, PipeError> {
     Ok(handle)
 }
 
+/// Wire image of `ControlRequest` with primitive fields only, so bytes from the pipe never
+/// become an invalid `ControlOp`/`Modality` discriminant before they are validated.
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct RawRequest {
+    magic: u32,
+    op: u8,
+    modality: u8,
+    sample_index: u8,
+    _pad: u8,
+    client_pid: u32,
+    lease_id: u64,
+    target_uv: [f32; 2],
+    frame_timestamp_us: u64,
+}
+const _: () = assert!(size_of::<RawRequest>() == REQ_SIZE);
+
+/// Validate a wire request; `None` means magic, op or modality is out of contract.
+fn decode_request(raw: &RawRequest) -> Option<ControlRequest> {
+    if raw.magic != OPTIC_MAGIC {
+        return None;
+    }
+    Some(ControlRequest {
+        magic: raw.magic,
+        op: ControlOp::from_u8(raw.op)?,
+        modality: Modality::from_u8(raw.modality)?,
+        sample_index: raw.sample_index,
+        _pad: 0,
+        client_pid: raw.client_pid,
+        lease_id: raw.lease_id,
+        target_uv: raw.target_uv,
+        frame_timestamp_us: raw.frame_timestamp_us,
+    })
+}
+
 fn handle_client(handle: HANDLE, pid: u32, state: Arc<HostState>) {
     loop {
         let mut buf = [0u8; REQ_SIZE];
         let mut read = 0u32;
         let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) };
-        if ok.is_err() || read as usize != REQ_SIZE {
+        if ok.is_err() {
+            // Broken pipe or ERROR_MORE_DATA (message larger than a request): drop the client.
             break;
         }
-        let req = unsafe { ptr::read_unaligned(buf.as_ptr() as *const ControlRequest) };
-        let resp = state.handle(pid, &req);
-        let bytes = unsafe {
-            core::slice::from_raw_parts(&resp as *const ControlResponse as *const u8, RESP_SIZE)
+        let resp = if read as usize == REQ_SIZE {
+            // SAFETY: `buf` is REQ_SIZE bytes and `RawRequest` is a plain-data struct of the
+            // same size.
+            let raw = unsafe { ptr::read_unaligned(buf.as_ptr() as *const RawRequest) };
+            match decode_request(&raw) {
+                Some(req) => state.handle(pid, &req),
+                None => state.invalid_response(),
+            }
+        } else {
+            // Truncated or zero-length message: answer with a rejection, then hang up.
+            let resp = state.invalid_response();
+            write_response(handle, &resp);
+            break;
         };
-        let mut written = 0u32;
-        if unsafe { WriteFile(handle, Some(bytes), Some(&mut written), None) }.is_err() {
+        if !write_response(handle, &resp) {
             break;
         }
     }
@@ -302,6 +358,13 @@ fn handle_client(handle: HANDLE, pid: u32, state: Arc<HostState>) {
         let _ = DisconnectNamedPipe(handle);
         let _ = CloseHandle(handle);
     }
+}
+
+fn write_response(handle: HANDLE, resp: &ControlResponse) -> bool {
+    let bytes =
+        unsafe { core::slice::from_raw_parts(resp as *const ControlResponse as *const u8, RESP_SIZE) };
+    let mut written = 0u32;
+    unsafe { WriteFile(handle, Some(bytes), Some(&mut written), None) }.is_ok()
 }
 
 /// Accept loop: one thread per connected client, a fresh instance per connection.
@@ -812,6 +875,279 @@ mod tests {
             .unwrap();
         assert_eq!(rq.active_modality, Modality::Hand);
         assert_eq!(rq.lease_id, rb.lease_id);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = PipeClient::connect(&pipe_name);
+        let _ = server.join();
+    }
+
+    fn raw_bytes(magic: u32, op: u8, modality: u8) -> [u8; REQ_SIZE] {
+        let mut b = [0u8; REQ_SIZE];
+        b[0..4].copy_from_slice(&magic.to_le_bytes());
+        b[4] = op;
+        b[5] = modality;
+        b
+    }
+
+    fn raw_decode(bytes: &[u8; REQ_SIZE]) -> Option<ControlRequest> {
+        let raw = unsafe { ptr::read_unaligned(bytes.as_ptr() as *const RawRequest) };
+        decode_request(&raw)
+    }
+
+    /// Raw pipe client that can send arbitrary byte strings (not just a `ControlRequest`).
+    struct RawClient(HANDLE);
+
+    impl RawClient {
+        fn connect(pipe_name: &str) -> Self {
+            use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+            let w = wide(pipe_name);
+            for _ in 0..100 {
+                if let Ok(h) = unsafe {
+                    CreateFileW(
+                        PCWSTR(w.as_ptr()),
+                        (GENERIC_READ | GENERIC_WRITE).0,
+                        FILE_SHARE_MODE(0),
+                        None,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        None,
+                    )
+                } {
+                    return Self(h);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("raw pipe connect failed");
+        }
+
+        fn send(&self, bytes: &[u8]) -> Result<(), WinError> {
+            let mut written = 0u32;
+            unsafe { WriteFile(self.0, Some(bytes), Some(&mut written), None) }
+        }
+
+        fn recv(&self) -> Result<Vec<u8>, WinError> {
+            let mut buf = [0u8; 64];
+            let mut read = 0u32;
+            unsafe { ReadFile(self.0, Some(&mut buf), Some(&mut read), None) }?;
+            Ok(buf[..read as usize].to_vec())
+        }
+    }
+
+    impl Drop for RawClient {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_wire_requests_decode_to_none_and_never_lease() {
+        // Wrong magic, unknown op, out-of-range modality: rejected before any enum is formed.
+        for bytes in [
+            raw_bytes(0, ControlOp::AcquireLease as u8, Modality::Hand as u8),
+            raw_bytes(OPTIC_MAGIC, 0, Modality::Hand as u8),
+            raw_bytes(OPTIC_MAGIC, 9, Modality::Hand as u8),
+            raw_bytes(OPTIC_MAGIC, 0xFF, Modality::Hand as u8),
+            raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 4),
+            raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 0xFF),
+        ] {
+            assert!(
+                raw_decode(&bytes).is_none(),
+                "bytes {bytes:?} must be rejected"
+            );
+        }
+
+        let st = state("hostile_fields");
+        // Structurally valid Idle acquire with garbage pid/lease fields is a no-op grant.
+        let mut bytes = raw_bytes(
+            OPTIC_MAGIC,
+            ControlOp::AcquireLease as u8,
+            Modality::Idle as u8,
+        );
+        bytes[8..12].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        bytes[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        let req = raw_decode(&bytes).expect("structurally valid");
+        let resp = st.handle(0, &req);
+        assert_eq!(resp.status, control_status::OK);
+        assert_eq!(resp.lease_id, 0);
+        assert_eq!(st.active_modality(), Modality::Idle);
+
+        // Ops that need a lease, with bogus lease ids / NaN targets / huge timestamps.
+        for op in [
+            ControlOp::ReleaseLease,
+            ControlOp::Heartbeat,
+            ControlOp::StartGazeCalibration,
+            ControlOp::SubmitGazeSample,
+            ControlOp::CommitGazeCalibration,
+            ControlOp::ClearGazeCalibration,
+        ] {
+            let mut bytes = raw_bytes(OPTIC_MAGIC, op as u8, Modality::HeadEye as u8);
+            bytes[6] = 0xFF; // sample_index far past MAX_SAMPLES
+            bytes[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+            bytes[24..28].copy_from_slice(&f32::NAN.to_le_bytes());
+            bytes[28..32].copy_from_slice(&f32::INFINITY.to_le_bytes());
+            bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+            let req = raw_decode(&bytes).expect("structurally valid");
+            let resp = st.handle(4242, &req);
+            assert_eq!(resp.status, control_status::INVALID_REQUEST, "{op:?}");
+            assert_eq!(st.active_modality(), Modality::Idle);
+        }
+    }
+
+    #[test]
+    fn pipe_survives_truncated_oversized_and_garbage_messages() {
+        let pipe_name = unique_pipe("malformed");
+        let st = state("pipe_malformed");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let st = Arc::clone(&st);
+            let stop = Arc::clone(&stop);
+            let name = pipe_name.clone();
+            std::thread::spawn(move || {
+                let _ = serve_pipe(&name, st, stop);
+            })
+        };
+
+        // Truncated message: the server answers INVALID_REQUEST, then hangs up.
+        let c = RawClient::connect(&pipe_name);
+        c.send(&[1, 2, 3, 4, 5]).unwrap();
+        let resp = c.recv().expect("truncated message gets a response");
+        assert_eq!(resp.len(), RESP_SIZE);
+        assert_eq!(resp[4], control_status::INVALID_REQUEST);
+        drop(c);
+
+        // Zero-length message: same rejection.
+        let c = RawClient::connect(&pipe_name);
+        if c.send(&[]).is_ok() {
+            if let Ok(resp) = c.recv() {
+                assert_eq!(resp.len(), RESP_SIZE);
+                assert_eq!(resp[4], control_status::INVALID_REQUEST);
+            }
+        }
+        drop(c);
+
+        // Oversized message: the server drops the client without panicking.
+        let c = RawClient::connect(&pipe_name);
+        let big = vec![0xABu8; REQ_SIZE + 64];
+        let _ = c.send(&big);
+        let _ = c.recv();
+        drop(c);
+
+        // Garbage magic.
+        let c = RawClient::connect(&pipe_name);
+        c.send(&[0u8; REQ_SIZE]).unwrap();
+        let resp = c.recv().expect("garbage magic gets a response");
+        assert_eq!(resp.len(), RESP_SIZE);
+        assert_eq!(resp[4], control_status::INVALID_REQUEST);
+        drop(c);
+
+        // Valid magic, unknown op.
+        let c = RawClient::connect(&pipe_name);
+        let bytes = raw_bytes(OPTIC_MAGIC, 0xEE, Modality::Hand as u8);
+        c.send(&bytes).unwrap();
+        let resp = c.recv().expect("unknown op gets a response");
+        assert_eq!(resp.len(), RESP_SIZE);
+        assert_eq!(resp[4], control_status::INVALID_REQUEST);
+        drop(c);
+
+        // Valid magic and op, modality outside 0..=3.
+        let c = RawClient::connect(&pipe_name);
+        let bytes = raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 7);
+        c.send(&bytes).unwrap();
+        let resp = c.recv().expect("bad modality gets a response");
+        assert_eq!(resp.len(), RESP_SIZE);
+        assert_eq!(resp[4], control_status::INVALID_REQUEST);
+        drop(c);
+
+        // The server is still healthy: a legitimate client gets a lease and releases it.
+        let good = PipeClient::connect(&pipe_name).expect("legit client");
+        let r = good
+            .call(&request(ControlOp::AcquireLease, Modality::HeadEye, 0))
+            .expect("acquire after hostile traffic");
+        assert_eq!(r.status, control_status::OK);
+        let rel = good
+            .call(&request(
+                ControlOp::ReleaseLease,
+                Modality::HeadEye,
+                r.lease_id,
+            ))
+            .expect("release");
+        assert_eq!(rel.status, control_status::OK);
+        drop(good);
+        assert_eq!(st.active_modality(), Modality::Idle);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = PipeClient::connect(&pipe_name);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn concurrent_clients_churn_leases_without_corrupting_state() {
+        let pipe_name = unique_pipe("churn");
+        let st = state("pipe_churn");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let st = Arc::clone(&st);
+            let stop = Arc::clone(&stop);
+            let name = pipe_name.clone();
+            std::thread::spawn(move || {
+                let _ = serve_pipe(&name, st, stop);
+            })
+        };
+        let modalities = [Modality::Guard, Modality::HeadEye, Modality::Hand];
+        let workers: Vec<_> = (0..6)
+            .map(|i| {
+                let name = pipe_name.clone();
+                std::thread::spawn(move || {
+                    let client = PipeClient::connect(&name).expect("connect");
+                    let modality = modalities[i % 3];
+                    let mut granted = 0usize;
+                    for _ in 0..80 {
+                        let r = client
+                            .call(&request(ControlOp::AcquireLease, modality, 0))
+                            .expect("acquire");
+                        assert_eq!(r.magic, OPTIC_MAGIC);
+                        if r.status == control_status::OK && r.lease_id != 0 {
+                            granted += 1;
+                            let hb = client
+                                .call(&request(ControlOp::Heartbeat, modality, r.lease_id))
+                                .expect("heartbeat");
+                            assert!(
+                                hb.status == control_status::OK
+                                    || hb.status == control_status::INVALID_REQUEST
+                            );
+                            let q = client
+                                .call(&request(ControlOp::QueryStatus, Modality::Idle, 0))
+                                .expect("query");
+                            assert_eq!(q.magic, OPTIC_MAGIC);
+                            let rel = client
+                                .call(&request(ControlOp::ReleaseLease, modality, r.lease_id))
+                                .expect("release");
+                            assert!(
+                                rel.status == control_status::OK
+                                    || rel.status == control_status::INVALID_REQUEST
+                            );
+                        } else {
+                            assert!(
+                                r.status == control_status::BUSY
+                                    || r.status == control_status::YIELDED_TO_HIGHER_PRIORITY,
+                                "unexpected status {}",
+                                r.status
+                            );
+                        }
+                    }
+                    granted
+                })
+            })
+            .collect();
+        let mut total_granted = 0usize;
+        for w in workers {
+            total_granted += w.join().expect("worker thread");
+        }
+        assert!(total_granted >= 6, "at least one grant per client");
+        assert_eq!(st.active_modality(), Modality::Idle);
+        assert!(st.leased_pids().is_empty());
 
         stop.store(true, Ordering::Relaxed);
         let _ = PipeClient::connect(&pipe_name);

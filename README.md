@@ -44,6 +44,7 @@
 | `tests/audit_static.rs` | 静态门禁：`cargo tree -e normal` 正常依赖图黑名单、清单依赖、源码禁用 API、PE 导入表与延迟导入扫描（对真实 `optic-host.exe` 生效） |
 | `models/README.md` | 离线模型资产清单（权重与 `onnxruntime.dll` 不入库，见 `.gitignore`） |
 | `scripts/check.sh` | 一键检查：全量测试、像素基准、release 宿主构建与 PE 门禁、宿主/演示/标定 `--selftest` |
+| `scripts/soak.ps1` | 浸泡测试：跑 `optic-host --sla N` 并按间隔采样工作集/私有内存/线程数写 CSV，结束时打印漂移与 SLA verdict（`-Frames -IntervalSec -Modality -Csv -RequirePass`，会打开真实相机） |
 | `scripts/install.ps1` / `uninstall.ps1` | 安装到 `%LOCALAPPDATA%\OpticBus\app`（exe + ORT DLL + 5 个模型）、开始菜单快捷方式、可选 `-Autostart`；卸载保留标定（`-All` 全删） |
 | `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁与基准；Windows 任务跑全量测试、release 构建、PE 门禁与宿主自检 |
 

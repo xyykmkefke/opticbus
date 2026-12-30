@@ -140,7 +140,10 @@ impl CalibrationStore {
             return Err(StoreError::Corrupt("version"));
         }
         let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
-        let expected = HEADER_LEN + count * ENTRY_LEN + 4;
+        let expected = count
+            .checked_mul(ENTRY_LEN)
+            .and_then(|n| n.checked_add(HEADER_LEN + 4))
+            .ok_or(StoreError::Corrupt("length"))?;
         if bytes.len() != expected {
             return Err(StoreError::Corrupt("length"));
         }
@@ -153,16 +156,17 @@ impl CalibrationStore {
         if crc32(&bytes[..expected - 4]) != stored_crc {
             return Err(StoreError::Corrupt("checksum"));
         }
-        let mut entries = Vec::with_capacity(count);
+        // Duplicate keys collapse to the last entry, matching `insert` semantics.
+        let mut store = Self::new();
         let mut off = HEADER_LEN;
         for _ in 0..count {
             let key = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
             off += 8;
             let calib = GazeCalibration::from_bytes(&bytes[off..off + CALIB_BYTES])?;
             off += CALIB_BYTES;
-            entries.push((key, calib));
+            store.insert(key, calib);
         }
-        Ok(Self { entries })
+        Ok(store)
     }
 }
 
@@ -256,5 +260,182 @@ mod tests {
             CalibrationStore::from_bytes(&bytes[..6]),
             Err(StoreError::Corrupt(_))
         ));
+    }
+
+    fn two_entry_store() -> (CalibrationStore, u64, u64) {
+        let mut store = CalibrationStore::new();
+        let k1 = device_key("cam-a", 1);
+        let k2 = device_key("cam-b", 2);
+        store.insert(k1, sample_calib(0.0));
+        store.insert(k2, sample_calib(0.1));
+        (store, k1, k2)
+    }
+
+    fn with_crc(mut bytes: Vec<u8>) -> Vec<u8> {
+        let body = bytes.len() - 4;
+        let crc = crc32(&bytes[..body]);
+        bytes[body..].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn every_truncation_and_extension_is_rejected_without_panicking() {
+        let (store, _, _) = two_entry_store();
+        let bytes = store.to_bytes();
+        for len in 0..bytes.len() {
+            assert!(
+                matches!(
+                    CalibrationStore::from_bytes(&bytes[..len]),
+                    Err(StoreError::Corrupt(_))
+                ),
+                "prefix of {len} bytes must be rejected"
+            );
+        }
+        for extra in [1usize, 4, 16, 4096] {
+            let mut extended = bytes.clone();
+            extended.extend(std::iter::repeat(0xA5).take(extra));
+            assert!(matches!(
+                CalibrationStore::from_bytes(&extended),
+                Err(StoreError::Corrupt(_))
+            ));
+        }
+        assert!(CalibrationStore::from_bytes(&[]).is_err());
+    }
+
+    #[test]
+    fn bad_magic_version_checksum_and_count_are_rejected() {
+        let (store, _, _) = two_entry_store();
+        let bytes = store.to_bytes();
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            CalibrationStore::from_bytes(&with_crc(bad_magic)),
+            Err(StoreError::Corrupt("magic"))
+        ));
+
+        for version in [0u16, 1, STORE_VERSION - 1, STORE_VERSION + 1, u16::MAX] {
+            let mut bad_version = bytes.clone();
+            bad_version[4..6].copy_from_slice(&version.to_le_bytes());
+            assert!(
+                matches!(
+                    CalibrationStore::from_bytes(&with_crc(bad_version)),
+                    Err(StoreError::Corrupt("version"))
+                ),
+                "version {version} must be rejected"
+            );
+        }
+
+        // Flip a bit anywhere in the body (not the count field): the CRC must catch it.
+        for pos in [10usize, 12, HEADER_LEN, HEADER_LEN + 9, bytes.len() - 6] {
+            let mut flipped = bytes.clone();
+            flipped[pos] ^= 0x01;
+            assert!(
+                matches!(
+                    CalibrationStore::from_bytes(&flipped),
+                    Err(StoreError::Corrupt("checksum")) | Err(StoreError::Calib(_))
+                ),
+                "bit flip at {pos} must be rejected"
+            );
+        }
+
+        // Huge counts never allocate: the length check fails first.
+        for count in [3u32, 0xFFFF, u32::MAX] {
+            let mut bad_count = bytes.clone();
+            bad_count[6..10].copy_from_slice(&count.to_le_bytes());
+            assert!(matches!(
+                CalibrationStore::from_bytes(&with_crc(bad_count)),
+                Err(StoreError::Corrupt("length"))
+            ));
+        }
+    }
+
+    #[test]
+    fn corrupt_inner_record_reports_calib_error() {
+        let (store, _, _) = two_entry_store();
+        let mut bytes = store.to_bytes();
+        // Entry 0 starts at HEADER_LEN: 8-byte key then the OGCL record.
+        bytes[HEADER_LEN + 8] = b'Z'; // inner magic
+        assert!(matches!(
+            CalibrationStore::from_bytes(&with_crc(bytes.clone())),
+            Err(StoreError::Calib(CalibError::BadFormat("magic")))
+        ));
+        // Inner format version mismatch (bytes 4..6 of the record).
+        let mut version = store.to_bytes();
+        version[HEADER_LEN + 8 + 4] = 0xEE;
+        assert!(matches!(
+            CalibrationStore::from_bytes(&with_crc(version)),
+            Err(StoreError::Calib(CalibError::BadFormat("version")))
+        ));
+        // Feature-count field mismatch (bytes 6..8 of the record).
+        let mut features = store.to_bytes();
+        features[HEADER_LEN + 8 + 6] = 3;
+        assert!(matches!(
+            CalibrationStore::from_bytes(&with_crc(features)),
+            Err(StoreError::Calib(CalibError::BadFormat(_)))
+        ));
+    }
+
+    #[test]
+    fn duplicate_keys_collapse_to_the_last_entry() {
+        let mut first = CalibrationStore::new();
+        first.insert(7, sample_calib(0.0));
+        first.insert(8, sample_calib(0.1));
+        let mut bytes = first.to_bytes();
+        // Rewrite entry 1's key to 7 and fix the CRC: a hand-edited file with duplicate keys.
+        let entry1 = HEADER_LEN + ENTRY_LEN;
+        bytes[entry1..entry1 + 8].copy_from_slice(&7u64.to_le_bytes());
+        let bytes = with_crc(bytes);
+        let loaded = CalibrationStore::from_bytes(&bytes).expect("duplicate keys load");
+        assert_eq!(loaded.len(), 1);
+        let got = loaded.get(7).expect("key 7 present");
+        let last = sample_calib(0.1);
+        assert_eq!(got.weights(), last.weights());
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("opticbus_calib_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("calibration.bin");
+        let (store, k1, _) = two_entry_store();
+
+        // Parent directories are created and no `.bin.tmp` survives a save.
+        store.save(&path).unwrap();
+        assert!(path.is_file());
+        assert!(!path.with_extension("bin.tmp").exists());
+        let loaded = CalibrationStore::load(&path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.get(k1).is_some());
+
+        // Overwriting keeps the store parseable and replaces the old contents.
+        let mut updated = CalibrationStore::new();
+        updated.insert(k1, sample_calib(0.2));
+        updated.save(&path).unwrap();
+        assert!(!path.with_extension("bin.tmp").exists());
+        let reloaded = CalibrationStore::load(&path).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(
+            reloaded.get(k1).unwrap().weights(),
+            updated.get(k1).unwrap().weights()
+        );
+
+        // A leftover temp file from a crashed save does not affect loading.
+        fs::write(path.with_extension("bin.tmp"), b"partial").unwrap();
+        assert_eq!(CalibrationStore::load(&path).unwrap().len(), 1);
+
+        // Loading a directory or a zero-length file fails cleanly.
+        assert!(matches!(
+            CalibrationStore::load(&dir),
+            Err(StoreError::Io(_)) | Err(StoreError::Corrupt(_))
+        ));
+        let empty = dir.join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            CalibrationStore::load(&empty),
+            Err(StoreError::Corrupt("short header"))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,21 +10,28 @@ Command: `cargo test --workspace`
 | Crate / target | Tests | Result |
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine, models, vision; +1 `ort_backend` with `--features ort-backend`; 47 without the feature) | 48 | pass |
+| `optic-core` (pixel, filter, geometry, engine, models, vision; 54 without the feature, +1 `ort_backend` with `--features ort-backend`) | 55 | pass |
 | `optic-core` integration: PnP head pose vs. 5 real 1280x720 landmark recordings | 1 | pass |
-| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 45 | pass |
+| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 57 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers) | 5 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
 | `optic-gaze-calibrate` (calibration flow state machine) | 5 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **116** | **pass** |
+| **Total** | **135** (134 in a default-features run) | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
 - `ipc_shm`: `CreateFileMappingW` + `MapViewOfFile` with `IPC_SDDL_FULL`, a 20,000-frame concurrent
   writer/reader test asserting no torn fields, four-slot rotation.
 - `ipc_pipe`: real named pipe (`PIPE_TYPE_MESSAGE`), `GetNamedPipeClientProcessId` identity, two
-  clients where `Hand` preempts `HeadEye`, lease release on guard drop.
+  clients where `Hand` preempts `HeadEye`, lease release on guard drop. Robustness (v0.1.25): raw
+  byte clients send truncated (5 B), zero-length, oversized, all-zero, unknown-op and bad-modality
+  messages over the real pipe and the server answers `INVALID_REQUEST` (or hangs up) without
+  panicking, after which a normal client still acquires and releases; 6 concurrent clients churn
+  80 acquire/heartbeat/query/release rounds each and leave the table Idle and empty.
+- `calibration_store`: every prefix truncation and extension of a valid file is rejected, bad
+  magic/version/CRC/count are classified, corrupt inner `OGCL` fields surface as `Calib`, duplicate
+  keys collapse to the last entry, and `save` leaves no `.bin.tmp` behind.
 - `camera_mf`: `MFStartup` + `MFEnumDeviceSources` smoke test.
 - `audit_static`: PE import-table parser self-test plus a scan of the real
   `target/release/optic-host.exe` (no `WS2_32.DLL` / `WINHTTP.DLL` / `WININET.DLL` / `WSOCK32.DLL`).
@@ -449,6 +456,23 @@ Command: `optic-host.exe --sla 10800` with a 5 s sampler on the process (`soak_h
 The gate is a load-sensitive budget: on an idle machine HeadEye e2e is 5.6 ms mean, while with the
 desktop busy (browser + Capy UI + the sampler) the same binary measures 10.0 ms mean and trips the
 gate. Recorded as-is; the soak's purpose was leak/stability evidence, which is clean.
+
+Harness (`scripts/soak.ps1`, v0.1.25):
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\soak.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\soak.ps1 -Frames 1800 -IntervalSec 2 -Modality head
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\soak.ps1 -Csv D:\tmp\soak.csv -RequirePass
+```
+
+Parameters: `-Exe` (default `target\release\optic-host.exe`), `-Frames` (default 10800 = ~3 min at
+60 fps), `-IntervalSec` (default 5), `-Modality head|guard|hand`, `-WorkDir`, `-Csv` (default
+`%TEMP%\optic_soak.csv`, columns `t_s,ws_mb,priv_mb,threads`), `-KeepHost` (do not stop a running
+host first) and `-RequirePass` (exit code 2 when the host prints `verdict: FAIL`). The script prints
+elapsed time, exit code, max working set / private bytes / threads, the first-to-last memory drift
+and the host's SLA report tail. It opens the real camera, so close other camera apps first.
+Mechanics were verified against a stub binary (4 samples, drift line, verdict parse, exit code);
+the script has not yet been run against the camera in this round (`[live]` item 8.3).
 
 ## 6. Tray host
 

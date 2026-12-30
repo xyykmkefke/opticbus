@@ -287,4 +287,166 @@ mod tests {
         table.acquire(100, Modality::HeadEye, 30);
         assert_eq!(table.active_modality(), Modality::HeadEye);
     }
+
+    #[test]
+    fn same_priority_other_process_is_busy_without_disturbing_the_holder() {
+        let mut table = LeaseTable::new(1_000_000);
+        let id = match table.acquire(100, Modality::HeadEye, 10) {
+            AcquireOutcome::Granted { lease_id, .. } => lease_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        for _ in 0..5 {
+            match table.acquire(200, Modality::HeadEye, 20) {
+                AcquireOutcome::Busy {
+                    active_modality,
+                    active_lease_id,
+                } => {
+                    assert_eq!(active_modality, Modality::HeadEye);
+                    assert_eq!(active_lease_id, id);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(table.leases().len(), 1);
+        assert!(table.owns_active(100, id));
+        assert!(!table.owns_active(200, id));
+        // The loser gets the lease as soon as the holder releases it.
+        assert!(table.release(100, id));
+        match table.acquire(200, Modality::HeadEye, 30) {
+            AcquireOutcome::Granted { lease_id, .. } => assert_ne!(lease_id, id),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(table.active_modality(), Modality::HeadEye);
+    }
+
+    #[test]
+    fn rapid_acquire_release_jitter_keeps_the_table_consistent() {
+        let mut table = LeaseTable::new(1_000_000);
+        let mut last_id = 0u64;
+        for round in 0..1000u64 {
+            let now = round * 10;
+            let id = match table.acquire(100, Modality::Hand, now) {
+                AcquireOutcome::Granted { lease_id, .. } => lease_id,
+                other => panic!("round {round}: unexpected {other:?}"),
+            };
+            assert!(id > last_id, "lease ids must be strictly increasing");
+            last_id = id;
+            assert_eq!(table.leases().len(), 1);
+            assert_eq!(table.active_lease_id(), id);
+            assert_eq!(table.active_modality(), Modality::Hand);
+            assert!(table.heartbeat(100, id, now + 5));
+            assert!(table.release(100, id));
+            assert!(table.leases().is_empty());
+            assert_eq!(table.active_modality(), Modality::Idle);
+            assert_eq!(table.active_lease_id(), 0);
+            // Releasing twice or heartbeating a stale id fails cleanly.
+            assert!(!table.release(100, id));
+            assert!(!table.heartbeat(100, id, now + 6));
+        }
+    }
+
+    #[test]
+    fn three_clients_contend_and_preempted_leases_are_not_restored() {
+        let mut table = LeaseTable::new(1_000);
+        // Guard -> preempted by HeadEye -> preempted by Hand.
+        let g = match table.acquire(100, Modality::Guard, 10) {
+            AcquireOutcome::Granted { lease_id, preempted } => {
+                assert!(preempted.is_empty());
+                lease_id
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        let h = match table.acquire(200, Modality::HeadEye, 20) {
+            AcquireOutcome::Granted { lease_id, preempted } => {
+                assert_eq!(preempted.len(), 1);
+                assert_eq!(preempted[0].id, g);
+                lease_id
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        let m = match table.acquire(300, Modality::Hand, 30) {
+            AcquireOutcome::Granted { lease_id, preempted } => {
+                assert_eq!(preempted.len(), 1);
+                assert_eq!(preempted[0].id, h);
+                lease_id
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(table.leases().len(), 1);
+
+        // The two losers cannot get a lease while Hand is active, and retrying creates nothing.
+        for (pid, modality) in [(100, Modality::Guard), (200, Modality::HeadEye)] {
+            for _ in 0..3 {
+                match table.acquire(pid, modality, 40) {
+                    AcquireOutcome::Yielded {
+                        active_modality,
+                        active_lease_id,
+                    } => {
+                        assert_eq!(active_modality, Modality::Hand);
+                        assert_eq!(active_lease_id, m);
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        assert_eq!(table.leases().len(), 1);
+        assert!(table.owns_active(300, m));
+        assert!(!table.owns_active(200, m));
+
+        // Hand releases: the preempted leases stay gone, so the camera goes Idle.
+        assert!(table.release(300, m));
+        assert_eq!(table.active_modality(), Modality::Idle);
+
+        // Now HeadEye wins again and Guard yields to it; expiry frees it for Guard.
+        let h2 = match table.acquire(200, Modality::HeadEye, 50) {
+            AcquireOutcome::Granted { lease_id, .. } => lease_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(matches!(
+            table.acquire(100, Modality::Guard, 60),
+            AcquireOutcome::Yielded { .. }
+        ));
+        // 1200 - 50 = 1150 > 1000, so the HeadEye lease has expired and Guard can take over.
+        let expired = table.expire(1_200);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, h2);
+        assert_eq!(table.active_modality(), Modality::Idle);
+        assert!(matches!(
+            table.acquire(100, Modality::Guard, 1_300),
+            AcquireOutcome::Granted { .. }
+        ));
+        assert_eq!(table.active_modality(), Modality::Guard);
+    }
+
+    #[test]
+    fn process_exit_and_expiry_are_independent_and_idempotent() {
+        let mut table = LeaseTable::new(1_000);
+        let a = match table.acquire(100, Modality::HeadEye, 0) {
+            AcquireOutcome::Granted { lease_id, .. } => lease_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        // Exactly at the timeout the lease is still alive; one microsecond past it expires.
+        assert!(table.expire(1_000).is_empty());
+        let expired = table.expire(1_001);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, a);
+        assert_eq!(table.active_modality(), Modality::Idle);
+        // A crash event for a process whose lease already expired removes nothing.
+        assert!(table.on_process_exit(100).is_empty());
+        assert!(table.expire(5_000).is_empty());
+
+        // Crash reclaim removes the lease, and repeating the event (or expiry) is a no-op.
+        let b = match table.acquire(200, Modality::Hand, 6_000) {
+            AcquireOutcome::Granted { lease_id, .. } => lease_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        let removed = table.on_process_exit(200);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, b);
+        assert!(table.on_process_exit(200).is_empty());
+        assert!(table.on_process_exit(999).is_empty());
+        assert!(table.leases().is_empty());
+        assert_eq!(table.active_modality(), Modality::Idle);
+        assert!(table.expire(99_999).is_empty());
+    }
 }

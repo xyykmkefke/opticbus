@@ -164,6 +164,24 @@ pub enum ControlOp {
     QueryStatus = 8,
 }
 
+impl ControlOp {
+    /// Decode a wire op byte; `None` for any value outside the frozen set (malformed input
+    /// must never form an invalid enum discriminant).
+    pub const fn from_u8(v: u8) -> Option<ControlOp> {
+        match v {
+            1 => Some(ControlOp::AcquireLease),
+            2 => Some(ControlOp::ReleaseLease),
+            3 => Some(ControlOp::Heartbeat),
+            4 => Some(ControlOp::StartGazeCalibration),
+            5 => Some(ControlOp::SubmitGazeSample),
+            6 => Some(ControlOp::CommitGazeCalibration),
+            7 => Some(ControlOp::ClearGazeCalibration),
+            8 => Some(ControlOp::QueryStatus),
+            _ => None,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ControlRequest {

@@ -98,7 +98,7 @@ SLA report: 120 frames
   at 135 us mean. Draining the reader cannot fix this without dropping the burst to 20 fps, so the
   device pattern is documented rather than worked around.
 
-## 4. Demo headless check
+## 4. Demo: headless check and live window
 
 Command: `target/debug/optic-parallax-demo.exe --selftest`
 
@@ -107,6 +107,17 @@ parallax selftest ok: offsets right=[-30.0, 0.0] up=[-0.0, 20.0] jitter=0.0443px
 ```
 
 Foreground layer shifts left when the head moves right and down when the head moves up, as required.
+
+Interactive run (host started hidden, demo launched, screen captured after 4 s):
+
+- First capture showed the window with an **opaque magenta background** and `frames 0`: the window
+  lacked `WS_EX_LAYERED`, so `SetLayeredWindowAttributes` failed and the colour key was not
+  transparent, and the demo held no lease so the host stayed `Idle` and published nothing.
+- After the fixes (`WS_EX_LAYERED` added and the attribute call checked; the demo now acquires a
+  `HeadEye` lease and heartbeats it every ~0.5 s): the second capture shows the desktop through
+  the transparent window, the 3-layer card drawn, and the status line reading
+  `OpticParallax e2e 128 us frames 79 layer0 (0.0,0.0) px` — live telemetry from the host at
+  ~60 fps. Parallax offset is zero because no face landmarks are produced without ORT.
 
 ## 5. Not verified (and why)
 
@@ -119,6 +130,7 @@ Foreground layer shifts left when the head moves right and down when the head mo
 | Tray icon and layered demo window rendering | compile-verified only | not launched interactively in this session |
 | Crash-reclaim `< 2 ms` end-to-end | watcher wired into `main.rs`, tested with a real child process | poll interval is 20 ms, so detection is bounded by the poll, not yet sub-2 ms |
 | Tray icon rendering and click interaction | window + icon registration + exit path verified on this machine | `OpticBusTrayWindow` exists while the host runs, `Shell_NotifyIconW(NIM_ADD)` succeeded, posting `WM_COMMAND` exit shuts the host down; visual appearance and right-click menu were not clicked through by a person |
+| Demo window parallax movement on screen | window, layering and live frame counter verified by screen capture | offsets stay at 0 until ORT produces face landmarks, so the parallax shift itself is still covered only by the headless math test |
 | S0ix / lid-switch notifications | registered on a hidden window in `main.rs`; message classification tested | actual lid switch / sleep not toggled in this session |
 
 ## 6. Tray host

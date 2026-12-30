@@ -5,7 +5,8 @@
 //!   optic-parallax-demo              run the transparent window
 //!   optic-parallax-demo --selftest   print parallax math + jitter stats and exit
 
-use optic_client::TelemetryReader;
+use optic_client::{LeaseGuard, OpticClient, TelemetryReader};
+use optic_protocol::Modality;
 
 use std::time::Instant;
 use windows::core::PCWSTR;
@@ -19,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostQuitMessage,
     RegisterClassW, SetLayeredWindowAttributes, SetTimer, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, LWA_COLORKEY, MSG, SetWindowLongPtrW, WINDOW_EX_STYLE,
-    WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_VISIBLE,
+    WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 
 const WIN_W: i32 = 520;
@@ -68,16 +69,26 @@ pub fn rms_offset(values: &[[f32; 2]]) -> f32 {
 
 struct AppState {
     reader: Option<TelemetryReader>,
+    /// HeadEye lease held while the demo runs, so the host keeps publishing frames.
+    lease: Option<LeaseGuard<'static>>,
     model: ParallaxModel,
     offsets: [[f32; 2]; 3],
     last_e2e_us: u32,
     last_ts_us: u64,
     frames: u64,
     dropped: u64,
+    ticks: u32,
 }
 
 impl AppState {
     fn update(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1);
+        // The host expires leases after 2 s without a heartbeat; refresh every ~0.5 s.
+        if self.ticks % 30 == 0 {
+            if let Some(lease) = self.lease.as_mut() {
+                let _ = lease.heartbeat();
+            }
+        }
         let Some(reader) = self.reader.as_ref() else {
             return;
         };
@@ -195,7 +206,7 @@ fn run_window() -> Result<(), String> {
     let title: Vec<u16> = "OpticParallax Demo\0".encode_utf16().collect();
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0),
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_POPUP | WS_VISIBLE,
@@ -212,17 +223,31 @@ fn run_window() -> Result<(), String> {
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
     unsafe {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(COLOR_KEY), 255, LWA_COLORKEY);
+        // WS_EX_LAYERED is required for SetLayeredWindowAttributes; without it the magenta
+        // colour key stays opaque.
+        SetLayeredWindowAttributes(hwnd, COLORREF(COLOR_KEY), 255, LWA_COLORKEY)
+            .map_err(|e| format!("SetLayeredWindowAttributes: {e}"))?;
     }
+
+    // Hold a HeadEye lease so the host keeps the camera running and publishing telemetry.
+    let lease = match OpticClient::connect() {
+        Ok(client) => {
+            let client: &'static OpticClient = Box::leak(Box::new(client));
+            client.acquire(Modality::HeadEye).ok()
+        }
+        Err(_) => None,
+    };
 
     let mut state = Box::new(AppState {
         reader: TelemetryReader::open().ok(),
+        lease,
         model: ParallaxModel::default(),
         offsets: [[0.0; 2]; 3],
         last_e2e_us: 0,
         last_ts_us: 0,
         frames: 0,
         dropped: 0,
+        ticks: 0,
     });
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut AppState as isize);

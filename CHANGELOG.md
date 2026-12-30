@@ -2,6 +2,18 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.6 — 2026-12-30
+
+### Fixed
+
+- `optic-parallax-demo`：窗口缺少 `WS_EX_LAYERED`，`SetLayeredWindowAttributes` 实际失败，洋红色色键显示为不透明背景；现补上扩展样式并检查调用结果（失败即报错退出）。
+- `optic-parallax-demo`：演示窗原先不持有租约，宿主停在 `Idle` 从不发布帧（界面恒为 `frames 0`）；现在启动时获取 `HeadEye` 租约、每 ~0.5 s 心跳一次、退出时随 `AppState` 释放，界面实时显示宿主发布的 `e2e` 与帧计数。
+- `optic-host`：托盘常驻循环的 `e2e_latency_us` 改为按帧测量（出队 → 裁剪 → 发布），不再是自进程启动以来的累计时间。
+
+### Verification
+
+- 真实桌面截图验证：透明窗口（桌面透过色键可见）、3 层卡片绘制、状态行 `OpticParallax e2e 128 us frames 79 layer0 (0.0,0.0) px`。
+
 ## v0.1.5 — 2026-12-30
 
 ### Added

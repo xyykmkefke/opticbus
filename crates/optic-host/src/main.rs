@@ -454,6 +454,7 @@ fn main() {
         let fmt = s.format();
         match s.read_frame() {
             Ok(Some(captured)) => {
+                let dequeue = Instant::now();
                 if captured.format == FrameFormat::Nv12
                     && captured.data.len() >= fmt.width * fmt.height * 3 / 2
                 {
@@ -464,7 +465,7 @@ fn main() {
                 }
                 let mut frame = empty_telemetry();
                 frame.timestamp_us = started.elapsed().as_micros() as u64;
-                frame.e2e_latency_us = started.elapsed().as_micros() as u32;
+                frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
                 state.publish(&frame, modality, 0);
             }
             Ok(None) => {}

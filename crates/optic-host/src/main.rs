@@ -8,12 +8,13 @@
 //!   optic-host --check-models  list the ONNX files and onnxruntime.dll the ORT backend needs
 //!   optic-host --probe-models [N]  load every model through ORT and time N single-frame runs
 //!   optic-host --nv12 PATH W H [N] run the pipeline on a raw NV12 file (no camera)
+//!   optic-host --yuy2 PATH W H [N] same on a packed YUY2 file (no camera)
 //!   optic-host --status        query the running host (pipe QueryStatus + shared mailbox)
 //!
 //! Tray mode shows an icon whose tooltip tracks the active modality; right-click gives a menu
 //! with "显示状态" (balloon) and "退出 OpticBus" (sets the stop flag).
 
-use optic_core::pixel::Nv12Frame;
+use optic_core::pixel::{FrameRef, Nv12Frame, Yuy2Frame};
 use optic_host::camera_mf::{enumerate_devices, CameraSession, CapturedFrame, FrameFormat, MfGuard};
 use optic_host::ipc_pipe::{serve_pipe, HostState, PipeClient};
 use optic_host::ipc_shm::SharedMailbox;
@@ -30,15 +31,37 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
 
-fn nv12_frame<'a>(captured: &'a CapturedFrame<'a>, fmt: &optic_host::camera_mf::CameraFormat) -> Nv12Frame<'a> {
-    let y_plane = fmt.width * fmt.height;
-    Nv12Frame {
-        y: captured.data,
-        uv: &captured.data[y_plane..],
-        width: fmt.width,
-        height: fmt.height,
-        y_stride: fmt.width,
-        uv_stride: fmt.width,
+fn captured_frame<'a>(
+    captured: &'a CapturedFrame<'a>,
+    fmt: &optic_host::camera_mf::CameraFormat,
+) -> Option<FrameRef<'a>> {
+    match captured.format {
+        FrameFormat::Nv12 => {
+            let y_plane = fmt.width * fmt.height;
+            if captured.data.len() < y_plane + y_plane / 2 {
+                return None;
+            }
+            Some(FrameRef::Nv12(Nv12Frame {
+                y: captured.data,
+                uv: &captured.data[y_plane..],
+                width: fmt.width,
+                height: fmt.height,
+                y_stride: fmt.width,
+                uv_stride: fmt.width,
+            }))
+        }
+        FrameFormat::Yuy2 => {
+            let stride = fmt.width * 2;
+            if captured.data.len() < stride * fmt.height {
+                return None;
+            }
+            Some(FrameRef::Yuy2(Yuy2Frame {
+                data: captured.data,
+                width: fmt.width,
+                height: fmt.height,
+                stride,
+            }))
+        }
     }
 }
 
@@ -471,12 +494,9 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
 
         let ts_us = started.elapsed().as_micros() as u64;
         let mut frame = zero_telemetry(ts_us);
-        if captured.format == FrameFormat::Nv12
-            && captured.data.len() >= fmt.width * fmt.height * 3 / 2
-        {
-            let nv12 = nv12_frame(&captured, &fmt);
+        if let Some(pix) = captured_frame(&captured, &fmt) {
             let calib = state.active_calibration();
-            frame = pipeline.process(&nv12, modality, ts_us, calib.as_ref());
+            frame = pipeline.process(&pix, modality, ts_us, calib.as_ref());
             crop_us.push(pipeline.last_crop_us);
             match pipeline.last_action {
                 "detect" => detects += 1,
@@ -703,21 +723,61 @@ fn modality_name(m: Modality) -> &'static str {
     }
 }
 
-/// Run the pipeline on a raw NV12 frame file `N` times (offline, no camera or services).
-fn run_nv12(path: &str, width: usize, height: usize, iterations: usize, modality: Modality) -> Result<(), String> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ReplayFormat {
+    Nv12,
+    Yuy2,
+}
+
+/// Run the pipeline on a raw frame file `N` times (offline, no camera or services).
+///
+/// The replay buffers carry the same tail slack as the Media Foundation capture buffers
+/// (`FRAME_SLACK`), so the AVX2 crop kernels are the ones under test.
+fn run_replay(
+    path: &str,
+    width: usize,
+    height: usize,
+    iterations: usize,
+    modality: Modality,
+    format: ReplayFormat,
+) -> Result<(), String> {
     let data = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-    let y_len = width * height;
-    let uv_len = y_len / 2;
-    if data.len() < y_len + uv_len {
-        return Err(format!("{path}: need {} bytes, got {}", y_len + uv_len, data.len()));
-    }
-    let frame = Nv12Frame {
-        y: &data[..y_len],
-        uv: &data[y_len..y_len + uv_len],
-        width,
-        height,
-        y_stride: width,
-        uv_stride: width,
+    let mut plane_a = Vec::new();
+    let mut plane_b = Vec::new();
+    let frame = match format {
+        ReplayFormat::Nv12 => {
+            let y_len = width * height;
+            let uv_len = y_len / 2;
+            if data.len() < y_len + uv_len {
+                return Err(format!("{path}: need {} bytes, got {}", y_len + uv_len, data.len()));
+            }
+            plane_a.extend_from_slice(&data[..y_len]);
+            plane_a.resize(y_len + 16, 0);
+            plane_b.extend_from_slice(&data[y_len..y_len + uv_len]);
+            plane_b.resize(uv_len + 16, 0);
+            FrameRef::Nv12(Nv12Frame {
+                y: &plane_a,
+                uv: &plane_b,
+                width,
+                height,
+                y_stride: width,
+                uv_stride: width,
+            })
+        }
+        ReplayFormat::Yuy2 => {
+            let need = width * 2 * height;
+            if data.len() < need {
+                return Err(format!("{path}: need {} bytes, got {}", need, data.len()));
+            }
+            plane_a.extend_from_slice(&data[..need]);
+            plane_a.resize(need + 32, 0);
+            FrameRef::Yuy2(Yuy2Frame {
+                data: &plane_a,
+                width,
+                height,
+                stride: width * 2,
+            })
+        }
     };
     let mut pipeline = VisionPipeline::new(camera_model(width, height));
     if !pipeline.set_modality(modality) {
@@ -822,17 +882,19 @@ fn run_nv12(path: &str, width: usize, height: usize, iterations: usize, modality
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--nv12") {
-        let path = args.get(pos + 1).cloned().unwrap_or_default();
-        let width = args.get(pos + 2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(1280);
-        let height = args.get(pos + 3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(720);
-        let iterations = args.get(pos + 4).and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
-        let modality = parse_modality(&args);
-        match run_nv12(&path, width, height, iterations, modality) {
-            Ok(()) => std::process::exit(0),
-            Err(e) => {
-                eprintln!("nv12 run failed: {e}");
-                std::process::exit(1);
+    for (flag, format) in [("--nv12", ReplayFormat::Nv12), ("--yuy2", ReplayFormat::Yuy2)] {
+        if let Some(pos) = args.iter().position(|a| a == flag) {
+            let path = args.get(pos + 1).cloned().unwrap_or_default();
+            let width = args.get(pos + 2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(1280);
+            let height = args.get(pos + 3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(720);
+            let iterations = args.get(pos + 4).and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
+            let modality = parse_modality(&args);
+            match run_replay(&path, width, height, iterations, modality, format) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("{flag} run failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
     }
@@ -963,15 +1025,12 @@ fn main() {
                 let dequeue = Instant::now();
                 let ts_us = started.elapsed().as_micros() as u64;
                 let mut frame = zero_telemetry(ts_us);
-                if captured.format == FrameFormat::Nv12
-                    && captured.data.len() >= fmt.width * fmt.height * 3 / 2
-                {
+                if let Some(pix) = captured_frame(&captured, &fmt) {
                     if let Some(p) = pipeline.as_mut() {
                         if p.set_modality(modality) {
                             model_error_logged = false;
-                            let nv12 = nv12_frame(&captured, &fmt);
                             let calib = state.active_calibration();
-                            frame = p.process(&nv12, modality, ts_us, calib.as_ref());
+                            frame = p.process(&pix, modality, ts_us, calib.as_ref());
                         } else if !model_error_logged {
                             model_error_logged = true;
                             eprintln!(

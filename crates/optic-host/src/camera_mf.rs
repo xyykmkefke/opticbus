@@ -102,9 +102,10 @@ pub enum ExposureCap {
     Unsupported,
 }
 
-/// Trailing padding kept past the last frame byte so the AVX2 crop kernel can use 16-byte
-/// window loads without reading outside the slice.
-pub const FRAME_SLACK: usize = 16;
+/// Trailing padding kept past the last frame byte so the AVX2 crop kernels can use 16-byte
+/// window loads without reading outside the slice: NV12 needs 15 bytes of luma slack and 14 of
+/// chroma slack, packed YUY2 needs 24 (its two luma windows reach 2 * (x + 4) + 16 bytes).
+pub const FRAME_SLACK: usize = 32;
 
 pub struct CapturedFrame<'a> {
     /// Frame bytes in `format` layout followed by `FRAME_SLACK` bytes of padding.

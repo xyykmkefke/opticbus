@@ -2,6 +2,33 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.30 — 2026-12-31
+
+### Fixed
+
+- **YUY2 相机端到端**：宿主此前只在 `captured.format == FrameFormat::Nv12` 时喂管线，YUY2-only 的 UVC 相机
+  （`camera_mf` 协商顺序 NV12 → YUY2 → MJPG）会一直发布空遥测，第二轮做的 YUY2 AVX2 内核也没被宿主用到。
+  - `optic-core::pixel::FrameRef { Nv12 | Yuy2 }` + `crop_affine()` / `width()` / `height()`，统一两种像素格式。
+  - `optic-host::pipeline` 全链路（检测 / 关键点 / 手部 / ROI）改收 `&FrameRef`。
+  - `main.rs`：`--frames` / `--sla` / 托盘循环通过 `captured_frame()` 接受 NV12 与 YUY2（长度校验不过才丢帧）；
+    `camera_mf::FRAME_SLACK` 16 → 32（YUY2 AVX2 需要 24 B 行尾余量，16 B 会静默回退标量）。
+  - 新增离线回放 `--yuy2 PATH W H [N] [--modality head|guard|hand]`（与 `--nv12` 对称，不碰相机）；回放缓冲带
+    与采集缓冲相同的尾部余量，两种格式都走 AVX2 内核。
+
+### Added
+
+- 测试 `nv12_and_yuy2_crops_match_for_vertically_constant_chroma`：同一帧的两种打包在列方向色度恒定时逐位一致
+  （说明：NV12 是 4:2:0 半高色度、YUY2 是 4:2:2 全高色度，真实帧垂直色度不同时两者按各自网格插值，差异在 0.1° 量级）。
+
+### Verification
+
+- `exp_auto.nv12`（1280×720 含人脸）转成 `exp_auto.yuy2` 后离线回放 6 帧，对比同一帧两种格式的遥测：
+  NV12 `conf 1.000 eye_raw [36.2, 27.4, 383.5] euler [5.4, -7.5, -5.5] gaze [-0.037, -0.063] uv [0.478, 0.526] bs_max 0.732`；
+  YUY2 `conf 1.000 eye_raw [36.4, 27.1, 384.8] euler [5.3, -7.6, -5.5] gaze [-0.033, -0.062] uv [0.477, 0.524] bs_max 0.731`
+  （差异来自 4:2:0 与 4:2:2 的垂直色度网格，属预期）；`--yuy2 ... --modality guard` 检出人脸并置 `intruder_alert=1`；
+  `--modality hand` 正常跑完（画面无手，hand_valid 0）。
+- `cargo test --workspace` 137 项通过。
+
 ## v1.0.0 — 2026-12-30
 
 首个正式版，汇总 v0.1.0–v0.1.29 的全部内容；发布说明（交付内容、实测数据、已知限制、校验方法）见

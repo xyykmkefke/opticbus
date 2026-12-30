@@ -14,7 +14,7 @@ use optic_core::geometry::{
 };
 use optic_core::models::ModelOutput;
 use optic_core::ort_backend::{OrtBackend, OrtConfig};
-use optic_core::pixel::{crop_affine_nv12, Nv12Frame, TensorBuffer, TensorSpec};
+use optic_core::pixel::{FrameRef, TensorBuffer, TensorSpec};
 use optic_core::vision::{
     blendshape_calib_features, blendshape_input, decode_blendshapes, decode_face_landmarker,
     decode_hand_landmarker, decode_palm, decode_yunet, is_right_hand, wrist_relative,
@@ -225,12 +225,12 @@ impl VisionPipeline {
     }
 
     /// Run YuNet on the full frame and return every NMS'd face in image pixels, best first.
-    fn detect_faces(&mut self, frame: &Nv12Frame) -> Vec<FaceDetection> {
+    fn detect_faces(&mut self, frame: &FrameRef) -> Vec<FaceDetection> {
         let roi = Roi::new(
-            frame.width as f32 * 0.5,
-            frame.height as f32 * 0.5,
-            frame.width as f32,
-            frame.height as f32,
+            frame.width() as f32 * 0.5,
+            frame.height() as f32 * 0.5,
+            frame.width() as f32,
+            frame.height() as f32,
         );
         let spec = self.yunet_spec;
         if !crop_frame(
@@ -274,8 +274,8 @@ impl VisionPipeline {
             .collect()
     }
 
-    fn detect_palm(&mut self, frame: &Nv12Frame) -> Option<PalmDetection> {
-        let (w, h) = (frame.width as f32, frame.height as f32);
+    fn detect_palm(&mut self, frame: &FrameRef) -> Option<PalmDetection> {
+        let (w, h) = (frame.width() as f32, frame.height() as f32);
         let side = w.max(h);
         let roi = Roi::new(w * 0.5, h * 0.5, side, side);
         let spec = self.palm_spec;
@@ -311,7 +311,7 @@ impl VisionPipeline {
 
     fn landmark_face(
         &mut self,
-        frame: &Nv12Frame,
+        frame: &FrameRef,
         roi: Roi,
         calibration: Option<&GazeCalibration>,
         timestamp_us: u64,
@@ -408,7 +408,7 @@ impl VisionPipeline {
         })
     }
 
-    fn landmark_hand(&mut self, frame: &Nv12Frame, roi: Roi) -> Option<HandOutcome> {
+    fn landmark_hand(&mut self, frame: &FrameRef, roi: Roi) -> Option<HandOutcome> {
         let spec = self.hand_spec;
         if !crop_frame(
             frame,
@@ -459,7 +459,7 @@ impl VisionPipeline {
     /// Run one captured frame through the pipeline and return the telemetry to publish.
     pub fn process(
         &mut self,
-        frame: &Nv12Frame,
+        frame: &FrameRef,
         modality: Modality,
         timestamp_us: u64,
         calibration: Option<&GazeCalibration>,
@@ -597,7 +597,7 @@ impl VisionPipeline {
 
 /// Crop one ROI into a model input tensor, accumulating the kernel time in `crop_us`.
 fn crop_frame(
-    frame: &Nv12Frame,
+    frame: &FrameRef,
     roi: &Roi,
     spec: &TensorSpec,
     dst: &mut [f32],
@@ -605,7 +605,7 @@ fn crop_frame(
 ) -> bool {
     let inv = roi.inverse_affine(spec.width, spec.height);
     let t0 = std::time::Instant::now();
-    let ok = crop_affine_nv12(frame, &inv, spec, dst).is_ok();
+    let ok = frame.crop_affine(&inv, spec, dst).is_ok();
     *crop_us += t0.elapsed().as_micros() as u64;
     ok
 }

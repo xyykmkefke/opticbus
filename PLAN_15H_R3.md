@@ -1,0 +1,75 @@
+# OpticBus 自主工作计划 — 15 小时（第三轮）
+
+起点：`main` = `875d83f`，标签 `v1.0.0`，CI 两平台全绿，136 个测试。第二轮把"规格补齐 + 工程硬化 + 产品面"
+做完了；这一轮针对第一/二轮留下的**真实缺口**和"可验证的工程余量"，全部可离线完成，需要相机的项目标 `[live]`。
+
+状态标记：`[ ]` 待做 · `[~]` 进行中 · `[x]` 完成 · `[!]` 受阻/放弃（记录原因）。
+
+## 轨道 1 — YUY2 相机端到端（第二轮留下的真缺口，最高优先级）
+
+第二轮做了 YUY2 的 AVX2 裁剪内核，但宿主实际**丢弃** YUY2 帧：`main.rs` 两个循环都只在
+`captured.format == FrameFormat::Nv12` 时喂管线（`camera_mf` 协商顺序 NV12 → YUY2 → MJPG，MJPG 由 MF 解码成
+NV12，只有 YUY2-only 的 UVC 相机会走到 YUY2）。结果：这类相机上宿主只发布空遥测，内核也没被宿主用到。
+
+- [x] 1.1 `optic-core::pixel`：`FrameRef<'a> { Nv12(Nv12Frame<'a>), Yuy2(Yuy2Frame<'a>) }` + `crop_affine()` / `width()` / `height()`。
+- [x] 1.2 `optic-host::pipeline` 全链路改 `&FrameRef`；`camera_mf::FRAME_SLACK` 16 → 32（YUY2 AVX2 需要 24 B 尾余量）。
+- [x] 1.3 `main.rs`：`captured_frame()` 统一 NV12/YUY2 喂管线（`--frames`/`--sla`/托盘循环）；新增 `--yuy2 PATH W H [N] [--modality]` 离线回放（缓冲带 32 B 余量走 AVX2）。
+- [x] 1.4 验证：`exp_auto.nv12` → `exp_auto.yuy2` 回放对比（两种格式 face valid=1、gaze 差 0.004 rad、euler 差 0.1°、bs_max 0.732 vs 0.731，差异来自 4:2:0/4:2:2 垂直色度网格）；`--modality guard` 置 `intruder_alert=1`；新增跨格式逐位测试（列向色度恒定时 8 组全等）；`cargo test --workspace` 137 项通过；README/CHANGELOG v0.1.30 已更新。
+
+## 轨道 2 — clippy 清零 + 进 CI
+
+`cargo clippy --workspace --all-targets` 当前 28 条警告（`is_multiple_of`、`clamp`、needless range loop、
+too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、unneeded `Ok(?`、同型转换）。
+
+- [ ] 2.1 修掉全部警告（不改变行为；`too_many_arguments` 用 `#[allow]` 或小结构体，按最小改动选）。
+- [ ] 2.2 CI Linux job 加 `cargo clippy --workspace --all-targets -- -D warnings`。
+- [ ] 2.3 文档 + 提交。
+
+## 轨道 3 — 几何 / 解码 / 滤波 / 引擎 / 客户端的边界与随机化测试
+
+- [ ] 3.1 `geometry.rs`：`GazeCalibration::from_bytes` 随机字节 fuzz（≥1000 组：任意长度/魔数/版本/CRC/NaN 权重 → 只返回错误、不 panic）；`fit` 边界（NaN 特征、常量特征、全零目标、样本 < 5、置信度低、奇异）；`predict` 限幅；`solve_head_pose` 退化输入（全零/NaN/镜像/极端坐标 → 不 panic，必要时走 2D 回退）。
+- [ ] 3.2 `vision.rs`：五个解码器对错误输出数量、过短张量、NaN/Inf/极大值、越界 anchor/stride 的健壮性。
+- [ ] 3.3 `filter.rs`（一欧元滤波）：dt=0、负 dt、极大值、reset。
+- [ ] 3.4 `engine.rs`：快速模态切换、ROI 接力过期、抢占序列。
+- [ ] 3.5 `optic-client` 错误路径：不存在的管道、宿主消失后的调用、被抢占后的心跳/释放、双重释放。
+
+## 轨道 4 — 纯计算路径的离线基准
+
+- [ ] 4.1 `crates/optic-core/benches/geometry_pipeline.rs`（`harness = false`，无 criterion）：PnP 头姿、视线角、校准 `predict`、一欧元滤波、engine 状态机 → 每帧 µs（预算 < 20 µs）。
+- [ ] 4.2 数字记入 VERIFICATION / README 基准表。
+
+## 轨道 5 — 产品面小件
+
+- [ ] 5.1 `optic-host --status --json`：单行 JSON（手写，无 serde）供脚本/托盘读取。
+- [ ] 5.2 `optic-gaze-calibrate --verify` 增加**区域级命中统计**：9 个目标里预测落进正确 3×3 区域的个数（+ 平均/最大误差），输出到 `VERIFY` 行与完成消息；状态机测试覆盖。
+- [ ] 5.3 `scripts/eval_gaze.py` 增加区域命中率（每轮/跨轮的 `region hits x/9`），把"区域级可用"量化。
+- [ ] 5.4 `TelemetryReader::wait_for_frame(timeout)` 便捷方法 + 测试（用 `spawn_test_host`）。
+
+## 轨道 6 — 文档与发布
+
+- [ ] 6.1 `AGENT_GUARDRAILS.md` 补第三轮结论（YUY2 2.666 上限、管道原始字节解码规则、模型采纳规则、宿主 YUY2 端到端）。
+- [ ] 6.2 `VERIFICATION.md` 第三轮章节（clippy 0、几何基准、YUY2 端到端、区域命中率、测试数）。
+- [ ] 6.3 `CHANGELOG`（v0.1.30 → v1.1.0）、`RELEASE_NOTES.md`、`scripts/package.ps1` 出包、标签 `v1.1.0`、本文件状态日志。
+
+## 轨道 7 — `[live]`（等用户在场）
+
+- [ ] 7.1 新构建 3 分钟浸泡复测（`scripts/soak.ps1`）。
+- [ ] 7.2 `--verify` 复测（带区域命中统计）。
+- [ ] 7.3 YUY2 实景（本机相机协商 NV12，用 `--yuy2` 回放代替；若有 YUY2-only 相机再做实景）。
+
+## 执行顺序与时间预算（累计 ~15 h）
+
+| 时段 | 任务 |
+| --- | --- |
+| 0.0–3.5 h | 轨道 1（YUY2 端到端 + 离线回放 + 对比验证） |
+| 3.5–5.0 h | 轨道 2（clippy 清零 + CI） |
+| 5.0–8.5 h | 轨道 3（几何/解码/滤波/引擎/客户端边界测试） |
+| 8.5–9.5 h | 轨道 4（几何管线基准） |
+| 9.5–12.0 h | 轨道 5（--status --json、区域命中统计、eval_gaze 区域列、wait_for_frame） |
+| 12.0–13.5 h | 轨道 6（文档、CHANGELOG、打包、v1.1.0 标签） |
+| 13.5–15.0 h | 缓冲 / 回归修复 / 轨道 7（用户在场时） |
+
+## 状态日志
+
+- 2026-12-31：计划创建；从轨道 1.1 开始。
+- 2026-12-31：轨道 1 完成（v0.1.30）——YUY2 相机端到端（`FrameRef` + 管线 + 托盘循环 + `--yuy2` 回放 + `FRAME_SLACK` 32），发现并补上第二轮留下的真缺口。下一步轨道 2（clippy 清零）。

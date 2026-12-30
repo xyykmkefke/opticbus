@@ -71,6 +71,42 @@ pub struct Yuy2Frame<'a> {
     pub stride: usize,
 }
 
+/// A camera frame in either pixel format the host negotiates.
+#[derive(Copy, Clone, Debug)]
+pub enum FrameRef<'a> {
+    Nv12(Nv12Frame<'a>),
+    Yuy2(Yuy2Frame<'a>),
+}
+
+impl<'a> FrameRef<'a> {
+    pub fn width(&self) -> usize {
+        match self {
+            FrameRef::Nv12(f) => f.width,
+            FrameRef::Yuy2(f) => f.width,
+        }
+    }
+
+    pub fn height(&self) -> usize {
+        match self {
+            FrameRef::Nv12(f) => f.height,
+            FrameRef::Yuy2(f) => f.height,
+        }
+    }
+
+    /// Crop + scale + colour-convert into `dst` with the kernel for this pixel format.
+    pub fn crop_affine(
+        &self,
+        inv: &Affine2x3,
+        spec: &TensorSpec,
+        dst: &mut [f32],
+    ) -> Result<(), PixelError> {
+        match self {
+            FrameRef::Nv12(f) => crop_affine_nv12(f, inv, spec, dst),
+            FrameRef::Yuy2(f) => crop_affine_yuy2(f, inv, spec, dst),
+        }
+    }
+}
+
 /// Maps destination pixel index `(x, y)` to source pixel index `(u, v)`:
 /// `u = m0*x + m1*y + m2`, `v = m3*x + m4*y + m5`. Integer coordinates are pixel centres.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1959,5 +1995,98 @@ mod tests {
         }
         assert!(avx2_cases >= 160, "expected AVX2 coverage, got {avx2_cases}");
         assert!(scalar_cases >= 160, "expected fallback coverage, got {scalar_cases}");
+    }
+
+    /// Both kernels interpolate chroma on their own format's grid: NV12 is 4:2:0 (half height),
+    /// YUY2 is 4:2:2 (full height). When the chroma is constant down each column both grids see
+    /// the same samples, so the two crops must be bit-for-bit equal.
+    #[test]
+    fn nv12_and_yuy2_crops_match_for_vertically_constant_chroma() {
+        let (w, h) = (96usize, 48usize);
+        let mut y = vec![0u8; w * h + 32];
+        let mut uv = vec![0u8; w * (h / 2) + 32];
+        for i in 0..w * h {
+            y[i] = (16 + ((i * 37 + (i / w) * 11) % 220)) as u8;
+        }
+        for row in 0..h / 2 {
+            for col in 0..w {
+                uv[row * w + col] = (60 + ((col * 7 + 3) % 140)) as u8;
+            }
+        }
+        // Pack YUY2 [Y0, U, Y1, V] per pair; every row carries the same column chroma (4:2:2).
+        let stride = w * 2;
+        let mut packed = vec![0u8; stride * h + 32];
+        for row in 0..h {
+            for p in 0..w / 2 {
+                let o = row * stride + p * 4;
+                packed[o] = y[row * w + 2 * p];
+                packed[o + 1] = uv[2 * p];
+                packed[o + 2] = y[row * w + 2 * p + 1];
+                packed[o + 3] = uv[2 * p + 1];
+            }
+        }
+        let nv12 = Nv12Frame {
+            y: &y,
+            uv: &uv,
+            width: w,
+            height: h,
+            y_stride: w,
+            uv_stride: w,
+        };
+        let yuy2 = Yuy2Frame {
+            data: &packed,
+            width: w,
+            height: h,
+            stride,
+        };
+        let specs = [
+            TensorSpec {
+                width: 32,
+                height: 32,
+                layout: TensorLayout::Nchw,
+                order: ColorOrder::Rgb,
+                unit_range: true,
+            },
+            TensorSpec {
+                width: 48,
+                height: 24,
+                layout: TensorLayout::Nhwc,
+                order: ColorOrder::Bgr,
+                unit_range: false,
+            },
+        ];
+        let affines = [
+            Affine2x3 {
+                m: [1.4, 0.0, 8.0, 0.0, 1.4, 6.0],
+            },
+            Affine2x3 {
+                m: [2.5, 0.0, 0.0, 0.0, 2.5, 0.0],
+            },
+            Affine2x3 {
+                m: [0.8, -0.6, 30.0, 0.6, 0.8, 6.0],
+            },
+            Affine2x3::IDENTITY,
+        ];
+        let mut compared = 0usize;
+        for inv in &affines {
+            for spec in &specs {
+                let mut a = vec![0.0f32; spec.len()];
+                let mut b = vec![0.0f32; spec.len()];
+                FrameRef::Nv12(nv12).crop_affine(inv, spec, &mut a).unwrap();
+                FrameRef::Yuy2(yuy2).crop_affine(inv, spec, &mut b).unwrap();
+                for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "lane {i} m0={} spec {}x{}: nv12={x} yuy2={y}",
+                        inv.m[0],
+                        spec.width,
+                        spec.height
+                    );
+                }
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 8);
     }
 }

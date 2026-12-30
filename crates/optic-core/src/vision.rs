@@ -217,6 +217,30 @@ pub fn decode_blendshapes(outputs: &[ModelOutput]) -> [f32; BLENDSHAPE_COUNT] {
     scores
 }
 
+/// Eye-look blendshape channels (MediaPipe / ARKit order).
+pub const BS_EYE_LOOK_DOWN_LEFT: usize = 11;
+pub const BS_EYE_LOOK_DOWN_RIGHT: usize = 12;
+pub const BS_EYE_LOOK_IN_LEFT: usize = 13;
+pub const BS_EYE_LOOK_IN_RIGHT: usize = 14;
+pub const BS_EYE_LOOK_OUT_LEFT: usize = 15;
+pub const BS_EYE_LOOK_OUT_RIGHT: usize = 16;
+pub const BS_EYE_LOOK_UP_LEFT: usize = 17;
+pub const BS_EYE_LOOK_UP_RIGHT: usize = 18;
+
+/// Eye-in-head gaze proxy from the blendshape eye-look channels:
+/// `[horizontal (+ = subject's right), vertical (+ = up)]`.
+///
+/// The iris landmarks under-report vertical gaze because the eyelids follow the iris; the
+/// blendshape regressors are trained on gaze and keep a usable vertical signal.
+pub fn blendshape_gaze(blendshapes: &[f32; BLENDSHAPE_COUNT]) -> [f32; 2] {
+    [
+        (blendshapes[BS_EYE_LOOK_IN_LEFT] + blendshapes[BS_EYE_LOOK_OUT_RIGHT])
+            - (blendshapes[BS_EYE_LOOK_IN_RIGHT] + blendshapes[BS_EYE_LOOK_OUT_LEFT]),
+        (blendshapes[BS_EYE_LOOK_UP_LEFT] + blendshapes[BS_EYE_LOOK_UP_RIGHT])
+            - (blendshapes[BS_EYE_LOOK_DOWN_LEFT] + blendshapes[BS_EYE_LOOK_DOWN_RIGHT]),
+    ]
+}
+
 // ================= Palm detector =================
 
 /// One decoded palm box with its 7 keypoints, in detector input pixels.

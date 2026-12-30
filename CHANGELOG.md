@@ -2,6 +2,36 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.15 — 2026-12-30
+
+### Added
+
+- `apps/optic-gaze-calibrate`（新 workspace 成员）：全屏 9 点（3×3）注视标定窗。每点先 1.3 s 稳定期，然后必须头姿（PnP yaw/pitch）在 450 ms 内峰峰值 ≤1.5° 才采样，每 80 ms 提交一帧、每点 6 帧、共 54 个样本（`MAX_SAMPLES` 32 → 64）；2.5 s 未稳定则兜底采样，单点无样本只重试一次，不会卡死。`--verify` 只记录标定后的 `gaze_screen_uv` 与目标偏差并输出平均/最大误差百分比（不写标定），`--check` 只显示实时十字准星，`--selftest` 跑状态机；`OPTIC_CALIB_LOG` / `OPTIC_CALIB_LANDMARKS` 导出逐帧轨迹与 478 关键点。
+- `optic-core::vision::blendshape_gaze`：用 blendshape 的 eyeLookIn/Out/Up/Down 通道合成 `[水平, 垂直]` 眼内注视代理，作为标定特征（戴眼镜时虹膜关键点抖动大，blendshape 回归更稳；离线验证其垂直通道与目标相关 0.81，虹膜垂直只有 0.25）。
+- `optic-core::geometry::solve_head_pose` / `POSE_MODEL_MM`：6-DoF PnP 头姿（MediaPipe canonical_face_model 的 16 个 3D 点 + Levenberg-Marquardt，纯 Rust），`head_euler_deg` 改为优先 PnP、不可信时回退原 2D 启发式。真实 1280×720 关键点回归测试（`tests/pnp_fixtures.rs`）与独立 Python 实现差 < 0.5°。
+- `optic-host::pipeline`：`gaze_screen_uv` 增加 One Euro 滤波（`OneEuroParams::GAZE_UV`，此前定义但未接入）。
+
+### Changed
+
+- 标定模型改为固定 7 特征 `[1, 虹膜gx, 虹膜gy, blendshape_x, blendshape_y, yaw, pitch]`（原来按样本数在 5/7 特征间切换）；`OGCL` 记录格式 v3（120 B：权重 + RMS + 4 个特征的标定范围 + 头姿 yaw/pitch 范围），预测时所有特征先按标定范围限幅，防止外推；`CalibrationStore` 版本 1 → 2（旧文件按损坏忽略）。
+- 岭回归改为**列归一化**后再加 λ（偏置列量级 5、注视列 0.05，原来未归一化的 `λI` 会把小方差列压掉，5 点拟合残差 0.33、权重失控）。
+- `gaze_calib::submit` 从帧里取 `blendshape_gaze(&face.blendshapes)` 存入样本；`CalibrationSample` 增加 `blend_gaze`。
+- 协议 `FaceTelemetry` 文档：`head_euler_deg` 为 PnP 解、`gaze_screen_uv` 为滤波后且未标定时为占位公式（布局不变）。
+
+### Verification
+
+- 9 点标定（戴眼镜、真实相机）：54 样本、`COMMIT ok`，拟合 RMS 0.121（前几轮 0.33 / 0.256 / 0.257，对应岭回归 bug 与采样中途转头）。
+- `--verify` 9 点实测：**平均误差 13.7% 屏幕、最大 22.8%**；水平 3–12%（左 −0.10…−0.16、中 0.00、右 +0.14…+0.19 rad 分得很开），垂直系统性偏短 13–19%（顶排 0.09/0.10、中排 0.33–0.46、底排 0.71–0.77，目标 0.1/0.5/0.9）。
+- 离线对比（同一批 30 帧真实关键点 + onnxruntime 跑 blendshape 模型）：垂直特征与目标相关系数 blendshape `by` −0.81 / eyeBlink +0.90 / 虹膜 gy −0.79 / PnP pitch −0.67；水平 PnP yaw +0.94 / 虹膜 gx +0.88 / blendshape bx +0.79。
+
+### Known limits
+
+- 普通 RGB 摄像头（1280×720，单眼约 55 px）下，虹膜垂直偏移从顶排到底排只动约 1 px（眼睑跟随虹膜），垂直注视本质上欠定；当前精度是“屏幕区域级”（水平 1/8 屏、垂直 1/5 屏），不是鼠标指针级。下一步可加 eyeBlink/eyeSquint 作为垂直独立通道（需重新标定）。
+
+### Tests
+
+- 116 项通过：protocol 3、core 48 + PnP 真实关键点回归 1、host 45、client 5、demo 3、gaze-calibrate 5、audit 6。
+
 ## v0.1.14 — 2026-12-30
 
 ### Verification

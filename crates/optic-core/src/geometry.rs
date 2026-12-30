@@ -81,12 +81,289 @@ fn eye_centre(landmarks: &[[f32; 3]; 478], a: usize, b: usize) -> [f32; 2] {
     ]
 }
 
-/// Approximate `[Yaw, Pitch, Roll]` in degrees from 478 image-pixel landmarks.
+/// Landmarks used by the PnP head-pose solve (eye corners, nose, mouth, chin, cheeks).
+pub const POSE_LANDMARKS: [usize; 16] = [
+    33, 133, 362, 263, 1, 168, 152, 61, 291, 10, 234, 454, 6, 197, 195, 5,
+];
+
+/// Canonical 3D positions (mm) of [`POSE_LANDMARKS`] in camera axes (x right, y down,
+/// z forward), taken from MediaPipe's `canonical_face_model.obj` (Apache-2.0,
+/// google-ai-edge/mediapipe), converted cm -> mm and y/z negated.
+pub const POSE_MODEL_MM: [[f32; 3]; 16] = [
+    [-44.46, -26.64, -31.73],
+    [-18.56, -25.85, -37.58],
+    [18.56, -25.85, -37.58],
+    [44.46, -26.64, -31.73],
+    [0.00, 11.27, -74.76],
+    [0.00, -32.71, -52.36],
+    [0.00, 94.03, -42.64],
+    [-24.56, 43.43, -42.84],
+    [24.56, 43.43, -42.84],
+    [0.00, -82.62, -44.82],
+    [-76.64, -6.73, 24.36],
+    [76.64, -6.73, 24.36],
+    [0.00, -24.73, -57.89],
+    [0.00, -17.28, -63.17],
+    [0.00, -10.59, -67.75],
+    [0.00, -3.66, -72.43],
+];
+
+/// Maximum accepted RMS reprojection error (pixels) for the PnP pose.
+pub const POSE_MAX_RMS_PX: f32 = 12.0;
+
+#[inline]
+fn rodrigues(r: [f32; 3]) -> [[f32; 3]; 3] {
+    let th = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+    if th < 1e-9 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let (s, c) = th.sin_cos();
+    let k = [r[0] / th, r[1] / th, r[2] / th];
+    let v = 1.0 - c;
+    [
+        [
+            c + k[0] * k[0] * v,
+            k[0] * k[1] * v - k[2] * s,
+            k[0] * k[2] * v + k[1] * s,
+        ],
+        [
+            k[1] * k[0] * v + k[2] * s,
+            c + k[1] * k[1] * v,
+            k[1] * k[2] * v - k[0] * s,
+        ],
+        [
+            k[2] * k[0] * v - k[1] * s,
+            k[2] * k[1] * v + k[0] * s,
+            c + k[2] * k[2] * v,
+        ],
+    ]
+}
+
+#[inline]
+fn apply3(m: &[[f32; 3]; 3], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
+    ]
+}
+
+fn project_pose(
+    m: &[[f32; 3]; 3],
+    t: [f32; 3],
+    p: [f32; 3],
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+) -> [f32; 2] {
+    let q = apply3(m, p);
+    let z = (q[2] + t[2]).max(1e-3);
+    [
+        fx * (q[0] + t[0]) / z + cx,
+        fy * (q[1] + t[1]) / z + cy,
+    ]
+}
+
+fn solve6(mut a: [[f32; 6]; 6], mut b: [f32; 6]) -> Option<[f32; 6]> {
+    for col in 0..6 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for r in (col + 1)..6 {
+            if a[r][col].abs() > best {
+                best = a[r][col].abs();
+                pivot = r;
+            }
+        }
+        if best < 1e-12 || !best.is_finite() {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let inv = 1.0 / a[col][col];
+        for c in col..6 {
+            a[col][c] *= inv;
+        }
+        b[col] *= inv;
+        for r in 0..6 {
+            if r == col {
+                continue;
+            }
+            let f = a[r][col];
+            if f == 0.0 {
+                continue;
+            }
+            for c in col..6 {
+                a[r][c] -= f * a[col][c];
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    Some(b)
+}
+
+/// Levenberg-Marquardt PnP: solve the head pose `(rvec, tvec)` of [`POSE_MODEL_MM`] against
+/// the observed 2D landmarks. Returns `([yaw, pitch, roll]` in degrees, translation mm).
+pub fn solve_head_pose(
+    landmarks: &[[f32; 3]; 478],
+    cam: &CameraModel,
+    z0_mm: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    let fx = cam.fx();
+    let fy = cam.fy();
+    let cx = cam.width as f32 * 0.5;
+    let cy = cam.height as f32 * 0.5;
+    let mut obs = [[0.0f32; 2]; 16];
+    for (k, &i) in POSE_LANDMARKS.iter().enumerate() {
+        let p = [landmarks[i][0], landmarks[i][1]];
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return None;
+        }
+        obs[k] = p;
+    }
+
+    let residuals = |r: [f32; 3], t: [f32; 3]| -> [f32; 32] {
+        let m = rodrigues(r);
+        let mut out = [0.0f32; 32];
+        for (k, &p) in POSE_MODEL_MM.iter().enumerate() {
+            let q = project_pose(&m, t, p, fx, fy, cx, cy);
+            out[2 * k] = q[0] - obs[k][0];
+            out[2 * k + 1] = q[1] - obs[k][1];
+        }
+        out
+    };
+    let cost_of = |res: &[f32; 32]| -> f32 { res.iter().map(|v| v * v).sum() };
+
+    let mut r = [0.0f32; 3];
+    let mut t = [0.0f32, 0.0f32, z0_mm.clamp(150.0, 2000.0)];
+    let mut lambda = 1e-2f32;
+    let mut res = residuals(r, t);
+    let mut cost = cost_of(&res);
+    if !cost.is_finite() {
+        return None;
+    }
+    for _ in 0..40 {
+        let eps = 1e-3f32;
+        let mut j = [[0.0f32; 6]; 32];
+        for k in 0..6 {
+            let mut r2 = r;
+            let mut t2 = t;
+            if k < 3 {
+                r2[k] += eps;
+            } else {
+                t2[k - 3] += eps;
+            }
+            let res2 = residuals(r2, t2);
+            for i in 0..32 {
+                j[i][k] = (res2[i] - res[i]) / eps;
+            }
+        }
+        let mut h = [[0.0f32; 6]; 6];
+        let mut g = [0.0f32; 6];
+        for i in 0..32 {
+            for a in 0..6 {
+                g[a] += j[i][a] * res[i];
+                for b in 0..6 {
+                    h[a][b] += j[i][a] * j[i][b];
+                }
+            }
+        }
+        let mut accepted = false;
+        for _ in 0..12 {
+            let mut a = h;
+            for d in 0..6 {
+                a[d][d] += lambda * h[d][d].max(1e-6);
+            }
+            let b = [-g[0], -g[1], -g[2], -g[3], -g[4], -g[5]];
+            let Some(step) = solve6(a, b) else {
+                lambda *= 10.0;
+                continue;
+            };
+            let r_try = [r[0] + step[0], r[1] + step[1], r[2] + step[2]];
+            let t_try = [t[0] + step[3], t[1] + step[4], t[2] + step[5]];
+            if t_try[2] < 50.0 {
+                lambda *= 10.0;
+                continue;
+            }
+            let res_try = residuals(r_try, t_try);
+            let cost_try = cost_of(&res_try);
+            if cost_try.is_finite() && cost_try < cost {
+                let rel = (cost - cost_try) / cost.max(1e-12);
+                r = r_try;
+                t = t_try;
+                res = res_try;
+                cost = cost_try;
+                lambda = (lambda * 0.3).max(1e-9);
+                accepted = true;
+                if rel < 1e-9 {
+                    // converged
+                }
+                break;
+            }
+            lambda *= 10.0;
+        }
+        if !accepted {
+            break;
+        }
+        let rms = (cost / 16.0).sqrt();
+        if rms < 0.05 {
+            break;
+        }
+    }
+    let rms = (cost / 16.0).sqrt();
+    if !rms.is_finite() || rms > POSE_MAX_RMS_PX {
+        return None;
+    }
+
+    let m = rodrigues(r);
+    // Face forward = R * (0, 0, -1) (toward the camera at identity).
+    let fwd = [-m[0][2], -m[1][2], -m[2][2]];
+    let yaw = (-fwd[0]).atan2(-fwd[2]).to_degrees();
+    let pitch = (-fwd[1]).clamp(-1.0, 1.0).asin().to_degrees();
+    // Eye line in the head frame: roll positive = tilt toward the subject's right shoulder.
+    let le = [
+        (POSE_MODEL_MM[2][0] + POSE_MODEL_MM[3][0]) * 0.5,
+        (POSE_MODEL_MM[2][1] + POSE_MODEL_MM[3][1]) * 0.5,
+        (POSE_MODEL_MM[2][2] + POSE_MODEL_MM[3][2]) * 0.5,
+    ];
+    let re = [
+        (POSE_MODEL_MM[0][0] + POSE_MODEL_MM[1][0]) * 0.5,
+        (POSE_MODEL_MM[0][1] + POSE_MODEL_MM[1][1]) * 0.5,
+        (POSE_MODEL_MM[0][2] + POSE_MODEL_MM[1][2]) * 0.5,
+    ];
+    let d = [le[0] - re[0], le[1] - re[1], le[2] - re[2]];
+    // Observed eye line (right eye -> left eye) in camera axes.
+    let e = apply3(&m, d);
+    let roll = (-e[1]).atan2(e[0]).to_degrees();
+    Some(([yaw, pitch, roll], t))
+}
+
+/// `[Yaw, Pitch, Roll]` in degrees from 478 image-pixel landmarks.
 ///
 /// Signs: yaw positive = subject turns to their right; pitch positive = looks up;
 /// roll positive = head tilts toward the subject's right shoulder.
-/// This is a 2D heuristic placeholder until a PnP solve is wired in.
-pub fn head_euler_deg(landmarks: &[[f32; 3]; 478]) -> [f32; 3] {
+///
+/// Uses the 6-DoF PnP solve ([`solve_head_pose`]) and falls back to a 2D nose/eye
+/// heuristic when the pose solve is not trustworthy (bad landmark set).
+pub fn head_euler_deg(landmarks: &[[f32; 3]; 478], cam: &CameraModel) -> [f32; 3] {
+    let dx = landmarks[LM_LEFT_IRIS][0] - landmarks[LM_RIGHT_IRIS][0];
+    let dy = landmarks[LM_LEFT_IRIS][1] - landmarks[LM_RIGHT_IRIS][1];
+    let ipd_px = (dx * dx + dy * dy).sqrt();
+    let z0 = if ipd_px > 1.0 && ipd_px.is_finite() {
+        cam.fx() * cam.ipd_mm / ipd_px
+    } else {
+        450.0
+    };
+    if let Some((angles, _t)) = solve_head_pose(landmarks, cam, z0) {
+        return angles;
+    }
+    head_euler_deg_2d(landmarks)
+}
+
+/// 2D fallback used when the PnP solve is rejected.
+fn head_euler_deg_2d(landmarks: &[[f32; 3]; 478]) -> [f32; 3] {
     let right_eye = eye_centre(landmarks, LM_RIGHT_EYE_OUTER, LM_RIGHT_EYE_INNER);
     let left_eye = eye_centre(landmarks, LM_LEFT_EYE_INNER, LM_LEFT_EYE_OUTER);
     let eye_mid = [
@@ -142,21 +419,23 @@ pub fn gaze_angles(
     Some([sx.asin(), sy.asin()])
 }
 
-// ================= 5/7-feature ridge-regression screen calibration =================
+// ================= 7-feature ridge-regression screen calibration =================
 
 pub const CALIB_MIN_CONFIDENCE: f32 = 0.5;
-pub const CALIB_MIN_SAMPLES_AFFINE: usize = 5;
-pub const CALIB_MIN_SAMPLES_WITH_HEAD: usize = 7;
+pub const CALIB_MIN_SAMPLES: usize = 5;
 pub const CALIB_RIDGE_LAMBDA: f32 = 1e-3;
 
 const CALIB_MAGIC: [u8; 4] = *b"OGCL";
-const CALIB_FORMAT_VERSION: u16 = 1;
-pub const CALIB_BYTES: usize = 4 + 2 + 2 + 7 * 2 * 4 + 4 + 4;
+const CALIB_FORMAT_VERSION: u16 = 3;
+pub const CALIB_BYTES: usize = 4 + 2 + 2 + 7 * 2 * 4 + 4 + 12 * 4 + 4;
+const CALIB_FEATURES: usize = 7;
 
 #[derive(Copy, Clone, Debug)]
 pub struct CalibrationSample {
     pub gaze_raw_rad: [f32; 2],
     pub head_euler_deg: [f32; 3],
+    /// Blendshape eye-look gaze `[horizontal (+ = subject's right), vertical (+ = up)]`.
+    pub blend_gaze: [f32; 2],
     pub target_uv: [f32; 2],
     pub confidence: f32,
 }
@@ -184,30 +463,35 @@ impl std::error::Error for CalibError {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GazeCalibration {
-    n_features: usize,
-    weights: [[f32; 2]; 7],
+    weights: [[f32; 2]; CALIB_FEATURES],
     rms_residual: f32,
+    /// Clamp range for the `[gx, gy, bx, by]` features; keeps the affine map from extrapolating.
+    feat_min: [f32; 4],
+    feat_max: [f32; 4],
+    /// Head `[yaw, pitch]` range in radians seen during calibration.
+    head_min: [f32; 2],
+    head_max: [f32; 2],
 }
 
-fn feature_row(gaze: [f32; 2], head_deg: [f32; 3], p: usize) -> [f32; 7] {
-    let [gx, gy] = gaze;
-    let yaw = head_deg[0].to_radians();
-    let pitch = head_deg[1].to_radians();
-    let mut f = [0.0f32; 7];
-    f[0] = 1.0;
-    f[1] = gx;
-    f[2] = gy;
-    f[3] = yaw;
-    f[4] = pitch;
-    if p == 7 {
-        f[5] = gx * yaw;
-        f[6] = gy * pitch;
-    }
-    f
+/// Feature vector `[1, gx, gy, blend_x, blend_y, yaw, pitch]`; `yaw`/`pitch` in radians.
+fn feature_row(gaze: [f32; 2], yaw_pitch: [f32; 2], blend: [f32; 2]) -> [f32; CALIB_FEATURES] {
+    [
+        1.0,
+        gaze[0],
+        gaze[1],
+        blend[0],
+        blend[1],
+        yaw_pitch[0],
+        yaw_pitch[1],
+    ]
 }
 
 /// Gauss-Jordan elimination with partial pivoting on `[a | b]`, `p` unknowns, 2 outputs.
-fn solve_ridge(mut a: [[f32; 7]; 7], mut b: [[f32; 2]; 7], p: usize) -> Option<[[f32; 2]; 7]> {
+fn solve_ridge(
+    mut a: [[f32; CALIB_FEATURES]; CALIB_FEATURES],
+    mut b: [[f32; 2]; CALIB_FEATURES],
+    p: usize,
+) -> Option<[[f32; 2]; CALIB_FEATURES]> {
     for col in 0..p {
         let mut pivot = col;
         let mut best = a[col][col].abs();
@@ -246,17 +530,18 @@ fn solve_ridge(mut a: [[f32; 7]; 7], mut b: [[f32; 2]; 7], p: usize) -> Option<[
             b[r][1] -= factor * b[col][1];
         }
     }
-    let mut out = [[0.0f32; 2]; 7];
+    let mut out = [[0.0f32; 2]; CALIB_FEATURES];
     out[..p].copy_from_slice(&b[..p]);
     Some(out)
 }
 
 impl GazeCalibration {
-    /// Fit `W = (X^T X + lambda I)^-1 X^T Y`.
+    /// Fit `W = (X^T X + lambda I)^-1 X^T Y` in column-normalised coordinates over the
+    /// 7 features `[1, gx, gy, blend_x, blend_y, yaw, pitch]`.
     ///
-    /// With 5–6 confident samples the 5-feature affine model is used (exactly determined,
-    /// no interaction terms). With 7+ samples the 7-feature model with head-pose terms is
-    /// used, which is what avoids the underdetermined 5-sample / 7-feature case.
+    /// Ridge is applied to the unit-diagonal Gram matrix: the raw columns differ by orders of
+    /// magnitude (bias 1, gaze ~0.1 rad, head ~0.1 rad), so an unscaled `lambda I` would
+    /// shrink the small-variance columns toward zero and throw the fit away.
     pub fn fit(samples: &[CalibrationSample]) -> Result<Self, CalibError> {
         let good: Vec<&CalibrationSample> = samples
             .iter()
@@ -264,26 +549,46 @@ impl GazeCalibration {
                 s.confidence >= CALIB_MIN_CONFIDENCE
                     && s.gaze_raw_rad.iter().all(|v| v.is_finite())
                     && s.head_euler_deg.iter().all(|v| v.is_finite())
+                    && s.blend_gaze.iter().all(|v| v.is_finite())
                     && s.target_uv.iter().all(|v| v.is_finite())
             })
             .collect();
 
         let n = good.len();
-        let p = if n >= CALIB_MIN_SAMPLES_WITH_HEAD {
-            7
-        } else if n >= CALIB_MIN_SAMPLES_AFFINE {
-            5
-        } else {
+        if n < CALIB_MIN_SAMPLES {
             return Err(CalibError::TooFewSamples {
                 got: n,
-                need: CALIB_MIN_SAMPLES_AFFINE,
+                need: CALIB_MIN_SAMPLES,
             });
-        };
+        }
+        let p = CALIB_FEATURES;
 
-        let mut xtx = [[0.0f32; 7]; 7];
-        let mut xty = [[0.0f32; 2]; 7];
+        let mut feat_min = [f32::INFINITY; 4];
+        let mut feat_max = [f32::NEG_INFINITY; 4];
+        let mut head_min = [f32::INFINITY; 2];
+        let mut head_max = [f32::NEG_INFINITY; 2];
+        let mut xtx = [[0.0f32; CALIB_FEATURES]; CALIB_FEATURES];
+        let mut xty = [[0.0f32; 2]; CALIB_FEATURES];
         for s in &good {
-            let f = feature_row(s.gaze_raw_rad, s.head_euler_deg, p);
+            let yaw_pitch = [
+                s.head_euler_deg[0].to_radians(),
+                s.head_euler_deg[1].to_radians(),
+            ];
+            let raw = [
+                s.gaze_raw_rad[0],
+                s.gaze_raw_rad[1],
+                s.blend_gaze[0],
+                s.blend_gaze[1],
+            ];
+            for k in 0..4 {
+                feat_min[k] = feat_min[k].min(raw[k]);
+                feat_max[k] = feat_max[k].max(raw[k]);
+            }
+            for k in 0..2 {
+                head_min[k] = head_min[k].min(yaw_pitch[k]);
+                head_max[k] = head_max[k].max(yaw_pitch[k]);
+            }
+            let f = feature_row(s.gaze_raw_rad, yaw_pitch, s.blend_gaze);
             for i in 0..p {
                 for j in 0..p {
                     xtx[i][j] += f[i] * f[j];
@@ -292,20 +597,40 @@ impl GazeCalibration {
                 xty[i][1] += f[i] * s.target_uv[1];
             }
         }
+
+        let mut scale = [1.0f32; CALIB_FEATURES];
+        for j in 0..p {
+            let norm = xtx[j][j].sqrt();
+            if norm > 1e-6 {
+                scale[j] = norm;
+            }
+        }
         for i in 0..p {
+            for j in 0..p {
+                xtx[i][j] /= scale[i] * scale[j];
+            }
+            xty[i][0] /= scale[i];
+            xty[i][1] /= scale[i];
             xtx[i][i] += CALIB_RIDGE_LAMBDA;
         }
 
-        let weights = solve_ridge(xtx, xty, p).ok_or(CalibError::Singular)?;
+        let scaled = solve_ridge(xtx, xty, p).ok_or(CalibError::Singular)?;
+        let mut weights = [[0.0f32; 2]; CALIB_FEATURES];
+        for i in 0..p {
+            weights[i] = [scaled[i][0] / scale[i], scaled[i][1] / scale[i]];
+        }
         let mut calib = Self {
-            n_features: p,
             weights,
             rms_residual: 0.0,
+            feat_min,
+            feat_max,
+            head_min,
+            head_max,
         };
 
         let mut sum = 0.0f64;
         for s in &good {
-            let pred = calib.predict_unclamped(s.gaze_raw_rad, s.head_euler_deg);
+            let pred = calib.predict_unclamped(s.gaze_raw_rad, s.head_euler_deg, s.blend_gaze);
             let dx = (pred[0] - s.target_uv[0]) as f64;
             let dy = (pred[1] - s.target_uv[1]) as f64;
             sum += dx * dx + dy * dy;
@@ -315,21 +640,47 @@ impl GazeCalibration {
     }
 
     pub fn n_features(&self) -> usize {
-        self.n_features
+        CALIB_FEATURES
     }
 
     pub fn rms_residual(&self) -> f32 {
         self.rms_residual
     }
 
-    pub fn weights(&self) -> &[[f32; 2]; 7] {
+    pub fn weights(&self) -> &[[f32; 2]; CALIB_FEATURES] {
         &self.weights
     }
 
-    pub fn predict_unclamped(&self, gaze_raw_rad: [f32; 2], head_euler_deg: [f32; 3]) -> [f32; 2] {
-        let f = feature_row(gaze_raw_rad, head_euler_deg, self.n_features);
+    /// Head `[yaw, pitch]` range in radians covered by the calibration samples.
+    pub fn head_range_rad(&self) -> [[f32; 2]; 2] {
+        [self.head_min, self.head_max]
+    }
+
+    pub fn predict_unclamped(
+        &self,
+        gaze_raw_rad: [f32; 2],
+        head_euler_deg: [f32; 3],
+        blend_gaze: [f32; 2],
+    ) -> [f32; 2] {
+        let gaze = [
+            gaze_raw_rad[0].clamp(self.feat_min[0], self.feat_max[0]),
+            gaze_raw_rad[1].clamp(self.feat_min[1], self.feat_max[1]),
+        ];
+        let blend = [
+            blend_gaze[0].clamp(self.feat_min[2], self.feat_max[2]),
+            blend_gaze[1].clamp(self.feat_min[3], self.feat_max[3]),
+        ];
+        let yaw_pitch = [
+            head_euler_deg[0]
+                .to_radians()
+                .clamp(self.head_min[0], self.head_max[0]),
+            head_euler_deg[1]
+                .to_radians()
+                .clamp(self.head_min[1], self.head_max[1]),
+        ];
+        let f = feature_row(gaze, yaw_pitch, blend);
         let mut out = [0.0f32; 2];
-        for i in 0..self.n_features {
+        for i in 0..CALIB_FEATURES {
             out[0] += f[i] * self.weights[i][0];
             out[1] += f[i] * self.weights[i][1];
         }
@@ -337,8 +688,13 @@ impl GazeCalibration {
     }
 
     /// Screen UV clamped to `[0.0, 1.0]`.
-    pub fn predict(&self, gaze_raw_rad: [f32; 2], head_euler_deg: [f32; 3]) -> [f32; 2] {
-        let p = self.predict_unclamped(gaze_raw_rad, head_euler_deg);
+    pub fn predict(
+        &self,
+        gaze_raw_rad: [f32; 2],
+        head_euler_deg: [f32; 3],
+        blend_gaze: [f32; 2],
+    ) -> [f32; 2] {
+        let p = self.predict_unclamped(gaze_raw_rad, head_euler_deg, blend_gaze);
         [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)]
     }
 
@@ -346,7 +702,7 @@ impl GazeCalibration {
         let mut out = [0u8; CALIB_BYTES];
         out[0..4].copy_from_slice(&CALIB_MAGIC);
         out[4..6].copy_from_slice(&CALIB_FORMAT_VERSION.to_le_bytes());
-        out[6..8].copy_from_slice(&(self.n_features as u16).to_le_bytes());
+        out[6..8].copy_from_slice(&(CALIB_FEATURES as u16).to_le_bytes());
         let mut off = 8;
         for row in &self.weights {
             for v in row {
@@ -356,6 +712,23 @@ impl GazeCalibration {
         }
         out[off..off + 4].copy_from_slice(&self.rms_residual.to_le_bytes());
         off += 4;
+        for v in [
+            self.feat_min[0],
+            self.feat_min[1],
+            self.feat_min[2],
+            self.feat_min[3],
+            self.feat_max[0],
+            self.feat_max[1],
+            self.feat_max[2],
+            self.feat_max[3],
+            self.head_min[0],
+            self.head_min[1],
+            self.head_max[0],
+            self.head_max[1],
+        ] {
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
         let crc = crc32(&out[..off]);
         out[off..off + 4].copy_from_slice(&crc.to_le_bytes());
         out
@@ -374,14 +747,20 @@ impl GazeCalibration {
             return Err(CalibError::BadFormat("version"));
         }
         let n_features = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
-        if n_features != 5 && n_features != 7 {
+        if n_features != CALIB_FEATURES {
             return Err(CalibError::BadFormat("feature count"));
         }
-        let stored_crc = u32::from_le_bytes([bytes[68], bytes[69], bytes[70], bytes[71]]);
-        if crc32(&bytes[..68]) != stored_crc {
+        let crc_at = CALIB_BYTES - 4;
+        let stored_crc = u32::from_le_bytes([
+            bytes[crc_at],
+            bytes[crc_at + 1],
+            bytes[crc_at + 2],
+            bytes[crc_at + 3],
+        ]);
+        if crc32(&bytes[..crc_at]) != stored_crc {
             return Err(CalibError::BadFormat("checksum"));
         }
-        let mut weights = [[0.0f32; 2]; 7];
+        let mut weights = [[0.0f32; 2]; CALIB_FEATURES];
         let mut off = 8;
         for row in &mut weights {
             for v in row.iter_mut() {
@@ -392,18 +771,34 @@ impl GazeCalibration {
                 }
             }
         }
-        if n_features == 5 {
-            weights[5] = [0.0, 0.0];
-            weights[6] = [0.0, 0.0];
-        }
-        let rms_residual = f32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]]);
+        let rms_residual = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        off += 4;
         if !rms_residual.is_finite() {
             return Err(CalibError::BadFormat("non-finite residual"));
         }
+        let mut ranges = [0.0f32; 12];
+        for v in ranges.iter_mut() {
+            *v = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            off += 4;
+            if !v.is_finite() {
+                return Err(CalibError::BadFormat("non-finite range"));
+            }
+        }
+        for k in 0..4 {
+            if ranges[k] > ranges[k + 4] {
+                return Err(CalibError::BadFormat("inverted range"));
+            }
+        }
+        if ranges[8] > ranges[10] || ranges[9] > ranges[11] {
+            return Err(CalibError::BadFormat("inverted range"));
+        }
         Ok(Self {
-            n_features,
             weights,
             rms_residual,
+            feat_min: [ranges[0], ranges[1], ranges[2], ranges[3]],
+            feat_max: [ranges[4], ranges[5], ranges[6], ranges[7]],
+            head_min: [ranges[8], ranges[9]],
+            head_max: [ranges[10], ranges[11]],
         })
     }
 }
@@ -498,52 +893,121 @@ mod tests {
 
     #[test]
     fn head_euler_signs() {
+        let cam = camera();
         let lm = neutral_landmarks();
-        let [yaw, pitch, roll] = head_euler_deg(&lm);
+        let [yaw, pitch, roll] = head_euler_deg(&lm, &cam);
         assert!(yaw.abs() < 0.01, "yaw={yaw}");
         assert!(pitch.abs() < 10.0, "pitch={pitch}");
         assert!(roll.abs() < 0.01, "roll={roll}");
 
         let mut turned = lm;
         turned[LM_NOSE_TIP][0] = 120.0;
-        assert!(head_euler_deg(&turned)[0] > 10.0);
+        assert!(head_euler_deg(&turned, &cam)[0] > 10.0);
 
         let mut tilted = lm;
         tilted[LM_LEFT_EYE_INNER][1] = 110.0;
         tilted[LM_LEFT_EYE_OUTER][1] = 110.0;
-        assert!(head_euler_deg(&tilted)[2] > 1.0);
+        assert!(head_euler_deg(&tilted, &cam)[2] > 1.0);
     }
 
-    fn linear_ground_truth(gaze: [f32; 2], head: [f32; 3]) -> [f32; 2] {
+    fn synthetic_pose(yaw_deg: f32, pitch_deg: f32, roll_deg: f32, z_mm: f32) -> [[f32; 3]; 478] {
+        // Camera axes: x right, y down, z forward. Face forward is -z.
+        let yaw = yaw_deg.to_radians();
+        let pitch = pitch_deg.to_radians();
+        let roll = roll_deg.to_radians();
+        let ry = [
+            [yaw.cos(), 0.0, yaw.sin()],
+            [0.0, 1.0, 0.0],
+            [-yaw.sin(), 0.0, yaw.cos()],
+        ];
+        let rx = [
+            [1.0, 0.0, 0.0],
+            [0.0, pitch.cos(), pitch.sin()],
+            [0.0, -pitch.sin(), pitch.cos()],
+        ];
+        let rz = [
+            [roll.cos(), roll.sin(), 0.0],
+            [-roll.sin(), roll.cos(), 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let mul = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| {
+            let mut o = [[0.0f32; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+                }
+            }
+            o
+        };
+        let r = mul(mul(ry, rx), rz);
+        let cam = camera();
+        let fx = cam.fx();
+        let fy = cam.fy();
+        let cx = cam.width as f32 * 0.5;
+        let cy = cam.height as f32 * 0.5;
+        let mut lm = [[0.0f32; 3]; 478];
+        for (k, &idx) in POSE_LANDMARKS.iter().enumerate() {
+            let p = apply3(&r, POSE_MODEL_MM[k]);
+            let z = p[2] + z_mm;
+            lm[idx] = [fx * p[0] / z + cx, fy * p[1] / z + cy, 0.0];
+        }
+        lm
+    }
+
+    #[test]
+    fn pnp_recovers_a_synthetic_head_pose() {
+        let cam = camera();
+        for &(yaw, pitch, roll) in &[(0.0f32, 0.0f32, 0.0f32), (15.0, -8.0, 4.0), (-12.0, 10.0, -5.0)] {
+            let lm = synthetic_pose(yaw, pitch, roll, 430.0);
+            let (got, t) = solve_head_pose(&lm, &cam, 430.0).expect("pose solve");
+            assert!((got[0] - yaw).abs() < 0.6, "yaw {yaw} -> {}", got[0]);
+            assert!((got[1] - pitch).abs() < 0.6, "pitch {pitch} -> {}", got[1]);
+            assert!((got[2] - roll).abs() < 0.6, "roll {roll} -> {}", got[2]);
+            assert!((t[2] - 430.0).abs() < 5.0, "z {}", t[2]);
+        }
+    }
+
+    fn linear_ground_truth(gaze: [f32; 2], head: [f32; 3], blend: [f32; 2]) -> [f32; 2] {
         let w = [
             [0.5f32, 0.5],
             [1.2, 0.0],
             [0.0, 1.2],
             [0.15, 0.0],
             [0.0, 0.15],
+            [0.2, 0.0],
+            [0.0, 0.2],
         ];
-        let f = feature_row(gaze, head, 5);
+        let f = feature_row(gaze, [head[0].to_radians(), head[1].to_radians()], blend);
         let mut uv = [0.0f32; 2];
-        for i in 0..5 {
+        for i in 0..CALIB_FEATURES {
             uv[0] += f[i] * w[i][0];
             uv[1] += f[i] * w[i][1];
         }
         uv
     }
 
+    fn sample(gaze: [f32; 2], head: [f32; 3], blend: [f32; 2]) -> CalibrationSample {
+        CalibrationSample {
+            gaze_raw_rad: gaze,
+            head_euler_deg: head,
+            blend_gaze: blend,
+            target_uv: linear_ground_truth(gaze, head, blend),
+            confidence: 1.0,
+        }
+    }
+
     #[test]
-    fn calibration_recovers_a_linear_map_from_nine_points() {
+    fn calibration_recovers_a_linear_map_from_independent_features() {
+        // Gaze, blendshape gaze and head pose vary independently so all 7 columns are identifiable.
+        let gazes = [[-0.2f32, 0.1], [0.0, -0.15], [0.2, 0.05]];
+        let blends = [[-0.3f32, -0.2], [0.0, 0.1], [0.35, -0.1]];
+        let heads = [[-8.0f32, 4.0, 0.0], [0.0, -3.0, 0.0], [9.0, 6.0, 0.0]];
         let mut samples = Vec::new();
-        for &gx in &[-0.25f32, 0.0, 0.25] {
-            for &gy in &[-0.25f32, 0.0, 0.25] {
-                let gaze = [gx, gy];
-                let head = [(gx * 40.0), (gy * 40.0), 0.0];
-                samples.push(CalibrationSample {
-                    gaze_raw_rad: gaze,
-                    head_euler_deg: head,
-                    target_uv: linear_ground_truth(gaze, head),
-                    confidence: 1.0,
-                });
+        for g in gazes {
+            for b in blends {
+                for h in heads {
+                    samples.push(sample(g, h, b));
+                }
             }
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
@@ -552,27 +1016,24 @@ mod tests {
 
         let probe_gaze = [0.1, -0.12];
         let probe_head = [6.0, -5.0, 0.0];
-        let got = calib.predict_unclamped(probe_gaze, probe_head);
-        let want = linear_ground_truth(probe_gaze, probe_head);
+        let probe_blend = [0.12, -0.18];
+        let got = calib.predict_unclamped(probe_gaze, probe_head, probe_blend);
+        let want = linear_ground_truth(probe_gaze, probe_head, probe_blend);
         assert!((got[0] - want[0]).abs() < 0.02, "got={got:?} want={want:?}");
         assert!((got[1] - want[1]).abs() < 0.02, "got={got:?} want={want:?}");
     }
 
     #[test]
-    fn calibration_feature_count_follows_sample_count() {
-        let sample = |gx: f32, gy: f32| CalibrationSample {
-            gaze_raw_rad: [gx, gy],
-            head_euler_deg: [0.0, 0.0, 0.0],
-            target_uv: linear_ground_truth([gx, gy], [0.0, 0.0, 0.0]),
-            confidence: 1.0,
-        };
-        let five: Vec<_> = (0..5).map(|i| sample(i as f32 * 0.05 - 0.1, 0.05)).collect();
-        assert_eq!(GazeCalibration::fit(&five).unwrap().n_features(), 5);
+    fn calibration_requires_five_confident_samples() {
+        let good: Vec<_> = (0..5)
+            .map(|i| {
+                let g = [i as f32 * 0.05 - 0.1, 0.05];
+                sample(g, [0.0; 3], [0.1 * i as f32 - 0.2, 0.0])
+            })
+            .collect();
+        assert_eq!(GazeCalibration::fit(&good).unwrap().n_features(), 7);
 
-        let seven: Vec<_> = (0..7).map(|i| sample(i as f32 * 0.05 - 0.15, 0.05)).collect();
-        assert_eq!(GazeCalibration::fit(&seven).unwrap().n_features(), 7);
-
-        let four: Vec<_> = (0..4).map(|i| sample(i as f32 * 0.05, 0.0)).collect();
+        let four: Vec<_> = good.iter().take(4).copied().collect();
         assert!(matches!(
             GazeCalibration::fit(&four),
             Err(CalibError::TooFewSamples { got: 4, need: 5 })
@@ -580,26 +1041,81 @@ mod tests {
     }
 
     #[test]
+    fn five_point_fit_recovers_an_affine_map_without_ridge_bias() {
+        // 5 targets x 6 frames, exactly on a 7-feature affine map: the normalised ridge must
+        // not bias the fit away from the data.
+        let targets = [[0.1f32, 0.1], [0.9, 0.1], [0.5, 0.5], [0.1, 0.9], [0.9, 0.9]];
+        let mut samples = Vec::new();
+        for (t, &uv) in targets.iter().enumerate() {
+            for k in 0..6 {
+                let jitter = k as f32 * 0.002;
+                let gaze = [(uv[0] - 0.5) * 0.4 + jitter, (0.5 - uv[1]) * 0.4 - jitter];
+                let head = [(uv[0] - 0.5) * 12.0, (0.5 - uv[1]) * 8.0, 0.0];
+                let blend = [(uv[0] - 0.5) * 0.8 + jitter, (0.5 - uv[1]) * 0.6];
+                let mut s = sample(gaze, head, blend);
+                s.target_uv = uv;
+                let _ = t;
+                samples.push(s);
+            }
+        }
+        let calib = GazeCalibration::fit(&samples).unwrap();
+        assert_eq!(calib.n_features(), 7);
+        assert!(
+            calib.rms_residual() < 0.01,
+            "exact affine data must fit, rms={}",
+            calib.rms_residual()
+        );
+        for s in &samples {
+            let got = calib.predict_unclamped(s.gaze_raw_rad, s.head_euler_deg, s.blend_gaze);
+            assert!(
+                (got[0] - s.target_uv[0]).abs() < 0.02 && (got[1] - s.target_uv[1]).abs() < 0.02,
+                "got={got:?} want={:?}",
+                s.target_uv
+            );
+        }
+    }
+
+    #[test]
+    fn prediction_clamps_head_pose_and_features_to_the_calibrated_range() {
+        let mut samples = Vec::new();
+        for &gx in &[-0.25f32, 0.0, 0.25] {
+            for &gy in &[-0.25f32, 0.0, 0.25] {
+                let gaze = [gx, gy];
+                let head = [(gx * 20.0), (gy * 20.0), 0.0];
+                let blend = [gx * 1.5, -gy * 1.2];
+                samples.push(sample(gaze, head, blend));
+            }
+        }
+        let calib = GazeCalibration::fit(&samples).unwrap();
+        let [lo, hi] = calib.head_range_rad();
+        assert!(lo[0] <= -5.0f32.to_radians() + 1e-3 && hi[0] >= 5.0f32.to_radians() - 1e-3);
+        let at_edge = calib.predict_unclamped([0.25, -0.25], [5.0, -5.0, 0.0], [0.375, 0.3]);
+        let far = calib.predict_unclamped([0.9, -0.9], [45.0, -40.0, 0.0], [3.0, 3.0]);
+        assert_eq!(at_edge, far, "features must clamp to the calibrated range");
+    }
+
+    #[test]
     fn low_confidence_samples_are_ignored() {
-        let mut samples: Vec<_> = (0..5)
-            .map(|i| CalibrationSample {
-                gaze_raw_rad: [i as f32 * 0.05 - 0.1, 0.05],
-                head_euler_deg: [0.0; 3],
-                target_uv: linear_ground_truth([i as f32 * 0.05 - 0.1, 0.05], [0.0; 3]),
-                confidence: 1.0,
+        let mut samples: Vec<_> = (0..6)
+            .map(|i| {
+                let g = [i as f32 * 0.05 - 0.1, 0.05];
+                let mut s = sample(g, [0.0; 3], [0.05 * i as f32 - 0.1, 0.02]);
+                s.target_uv = [0.1 + 0.15 * i as f32, 0.5];
+                s
             })
             .collect();
-        for i in 0..5 {
+        for _ in 0..4 {
             samples.push(CalibrationSample {
                 gaze_raw_rad: [0.5, 0.5],
                 head_euler_deg: [0.0; 3],
+                blend_gaze: [0.0, 0.0],
                 target_uv: [0.0, 0.0],
                 confidence: 0.1,
             });
-            let _ = i;
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        assert_eq!(calib.n_features(), 5);
+        assert_eq!(calib.n_features(), 7);
+        assert!(calib.rms_residual() < 0.05, "rms={}", calib.rms_residual());
     }
 
     #[test]
@@ -608,12 +1124,10 @@ mod tests {
             .map(|i| {
                 let gaze = [i as f32 * 0.05 - 0.15, 0.05];
                 let head = [0.0, 0.0, 0.0];
-                CalibrationSample {
-                    gaze_raw_rad: gaze,
-                    head_euler_deg: head,
-                    target_uv: linear_ground_truth(gaze, head),
-                    confidence: 1.0,
-                }
+                let blend = [i as f32 * 0.05 - 0.15, -0.05];
+                let mut s = sample(gaze, head, blend);
+                s.target_uv = [0.1 + 0.12 * i as f32, 0.3];
+                s
             })
             .collect();
         let calib = GazeCalibration::fit(&samples).unwrap();

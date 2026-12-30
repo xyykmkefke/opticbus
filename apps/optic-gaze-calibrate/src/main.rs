@@ -1,0 +1,977 @@
+//! OpticGazeCalibrate: fullscreen 5-point gaze calibration helper for OpticBus.
+//!
+//! Drives the host's gaze-calibration session through the client SDK: for each of five
+//! screen-normalised targets it shows a dot, waits for the eyes to settle, submits several
+//! confident HeadEye telemetry frames as samples, then commits the fit and draws the live
+//! calibrated gaze point so the result can be checked on the spot.
+//!
+//! Modes:
+//!   optic-gaze-calibrate              run the fullscreen calibration window
+//!   optic-gaze-calibrate --selftest   run the flow state machine on a synthetic clock
+//!
+//! Diagnostics: `OPTIC_CALIB_LOG=<path>` writes a timestamped trace of the raw gaze, head
+//! pose and every submitted sample.
+
+use optic_client::{LeaseGuard, OpticClient, TelemetryReader};
+use optic_protocol::{FaceTelemetry, Modality};
+
+use std::fs::File;
+use std::io::Write;
+use std::time::Instant;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect, HGDIOBJ, InvalidateRect,
+    SelectObject, SetBkMode, SetTextColor, TextOutW, TRANSPARENT, HDC, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SetWindowLongPtrW, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+
+/// Screen-normalised target positions (u from the left edge, v from the top edge): a 3x3 grid
+/// so the 7-feature fit is over-determined and the residual is a real quality number.
+pub const TARGETS: [[f32; 2]; 9] = [
+    [0.1, 0.1],
+    [0.5, 0.1],
+    [0.9, 0.1],
+    [0.1, 0.5],
+    [0.5, 0.5],
+    [0.9, 0.5],
+    [0.1, 0.9],
+    [0.5, 0.9],
+    [0.9, 0.9],
+];
+/// Time a dot is shown before sampling starts so the eyes can saccade and settle.
+pub const SETTLE_MS: u64 = 1300;
+/// Longer settle for the first target so the user can notice the window and look at it.
+pub const FIRST_SETTLE_MS: u64 = 2600;
+/// Give up waiting for a steady pose after this long; the target is retried.
+pub const COLLECT_MS: u64 = 6000;
+/// The pose must stay inside the stability window for this long before sampling starts.
+pub const STABLE_MS: u128 = 450;
+/// Max peak-to-peak head yaw / pitch (degrees) inside the stability window. Only the head pose
+/// gates sampling: the iris landmarks jitter by ~0.05 rad frame to frame (more with glasses)
+/// even when the user is perfectly still, so gating on gaze would never open.
+pub const STABLE_HEAD_DEG: f32 = 1.5;
+/// If the pose never settles, start sampling anyway after this long so a run cannot stall.
+pub const STABLE_FALLBACK_MS: u64 = 2500;
+/// Minimum gap between two submitted samples (the host keeps the last frame per slot index).
+pub const SAMPLE_INTERVAL_MS: u64 = 80;
+/// Samples per target; the host fits 7 features once it has 7+ samples, so 6 per target
+/// averages the per-frame noise instead of interpolating a single noisy frame per dot.
+pub const SAMPLES_PER_TARGET: u32 = 6;
+/// Confidence floor matching the host's `CALIB_MIN_CONFIDENCE`.
+pub const MIN_CONFIDENCE: f32 = 0.5;
+
+const COLOR_BG: u32 = 0x0016_1412;
+const COLOR_TEXT: u32 = 0x00F0_F0F0;
+const COLOR_DIM: u32 = 0x0088_8888;
+const COLOR_TARGET: u32 = 0x0030_D8FF;
+const COLOR_DONE: u32 = 0x0050_C850;
+const COLOR_IDLE: u32 = 0x0060_6060;
+const COLOR_RING: u32 = 0x0040_7060;
+const COLOR_BAD: u32 = 0x0048_48E8;
+const COLOR_GAZE: u32 = 0x00E8_C848;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Settle,
+    Collect,
+    Commit,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    Idle,
+    Submit { index: u8, target_uv: [f32; 2] },
+    Commit,
+    Done,
+}
+
+/// Sample-and-advance state machine for the five targets, independent of Win32 and the host.
+pub struct Flow {
+    pub target: usize,
+    pub phase: Phase,
+    pub samples_done: u32,
+    pub retries: u32,
+    pub ok: Option<bool>,
+    pub message: String,
+    pub stable: bool,
+    elapsed_ms: u64,
+    since_submit_ms: u64,
+}
+
+impl Flow {
+    pub fn new() -> Self {
+        Self {
+            target: 0,
+            phase: Phase::Settle,
+            samples_done: 0,
+            retries: 0,
+            ok: None,
+            message: String::new(),
+            stable: false,
+            elapsed_ms: 0,
+            since_submit_ms: 0,
+        }
+    }
+
+    /// The caller's stability gate: samples are only requested while the pose is steady.
+    pub fn set_stable(&mut self, stable: bool) {
+        self.stable = stable;
+    }
+
+    /// Advance the clock by `dt_ms` and report what the caller should do now.
+    pub fn tick(&mut self, dt_ms: u64) -> Action {
+        self.elapsed_ms += dt_ms;
+        self.since_submit_ms += dt_ms;
+        match self.phase {
+            Phase::Settle => {
+                let settle = if self.target == 0 { FIRST_SETTLE_MS } else { SETTLE_MS };
+                if self.elapsed_ms >= settle {
+                    self.phase = Phase::Collect;
+                    self.elapsed_ms = 0;
+                    self.samples_done = 0;
+                    self.since_submit_ms = SAMPLE_INTERVAL_MS;
+                }
+                Action::Idle
+            }
+            Phase::Collect => {
+                if self.samples_done >= SAMPLES_PER_TARGET || self.elapsed_ms >= COLLECT_MS {
+                    self.finish_target();
+                    return Action::Idle;
+                }
+                let ready = self.stable || self.elapsed_ms >= STABLE_FALLBACK_MS;
+                if ready && self.since_submit_ms >= SAMPLE_INTERVAL_MS {
+                    self.since_submit_ms = 0;
+                    Action::Submit {
+                        index: (self.target as u32 * SAMPLES_PER_TARGET + self.samples_done) as u8,
+                        target_uv: TARGETS[self.target],
+                    }
+                } else {
+                    Action::Idle
+                }
+            }
+            Phase::Commit => Action::Commit,
+            Phase::Finished => Action::Done,
+        }
+    }
+
+    fn finish_target(&mut self) {
+        if self.samples_done == 0 && self.retries < 1 {
+            self.retries += 1;
+            self.phase = Phase::Settle;
+            self.elapsed_ms = 0;
+            self.message = format!(
+                "No confident face sample for target {} - keep your face in view and look at the dot",
+                self.target + 1
+            );
+            return;
+        }
+        self.message.clear();
+        if self.target + 1 < TARGETS.len() {
+            self.target += 1;
+            self.phase = Phase::Settle;
+        } else {
+            self.phase = Phase::Commit;
+        }
+        self.elapsed_ms = 0;
+    }
+
+    /// The host accepted (`ok`) or rejected the sample the caller just submitted.
+    pub fn sample_accepted(&mut self, ok: bool) {
+        if ok {
+            self.samples_done += 1;
+        }
+    }
+
+    /// The commit attempt resolved (or the run was aborted); the window then only waits for ESC/R.
+    pub fn finish(&mut self, ok: bool, message: String) {
+        self.phase = Phase::Finished;
+        self.ok = Some(ok);
+        self.message = message;
+    }
+
+    pub fn status_line(&self) -> String {
+        let n = TARGETS.len();
+        match self.phase {
+            Phase::Settle => format!(
+                "Target {}/{} - look at the bright dot and hold still",
+                self.target + 1,
+                n
+            ),
+            Phase::Collect if !self.stable => format!(
+                "Target {}/{} - keep looking at the dot, waiting for a steady pose...",
+                self.target + 1,
+                n
+            ),
+            Phase::Collect => format!(
+                "Target {}/{} - hold still, sampling ({}/{})",
+                self.target + 1,
+                n,
+                self.samples_done,
+                SAMPLES_PER_TARGET
+            ),
+            Phase::Commit => "Fitting and saving calibration...".to_string(),
+            Phase::Finished => self.message.clone(),
+        }
+    }
+}
+
+impl Default for Flow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Confidence the host uses when fitting: `gaze_confidence` when published, else face confidence.
+pub fn face_confidence(face: &FaceTelemetry) -> f32 {
+    if face.gaze_confidence > 0.0 {
+        face.gaze_confidence
+    } else {
+        face.confidence
+    }
+}
+
+struct AppState {
+    reader: Option<TelemetryReader>,
+    lease: Option<LeaseGuard<'static>>,
+    flow: Flow,
+    last_tick: Instant,
+    last_heartbeat: Instant,
+    lease_lost: bool,
+    gaze_uv: Option<[f32; 2]>,
+    conf: f32,
+    width: i32,
+    height: i32,
+    log: Option<File>,
+    landmark_log: Option<File>,
+    log_at: Instant,
+    started: Instant,
+    pose_buf: Vec<(Instant, [f32; 2])>,
+    verify: bool,
+    verify_samples: Vec<(u8, [f32; 2], [f32; 2])>,
+}
+
+impl AppState {
+    fn log_line(&mut self, line: &str) {
+        if let Some(file) = self.log.as_mut() {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    fn log_landmarks(&mut self, index: u8, target_uv: [f32; 2], landmarks: &[[f32; 3]; 478]) {
+        let Some(file) = self.landmark_log.as_mut() else {
+            return;
+        };
+        let mut line = format!("L {index} {:.2} {:.2}", target_uv[0], target_uv[1]);
+        for lm in landmarks {
+            line.push_str(&format!(" {:.3} {:.3} {:.3}", lm[0], lm[1], lm[2]));
+        }
+        let _ = writeln!(file, "{line}");
+    }
+
+    /// Feed the newest HeadEye pose into the rolling window and report whether the last
+    /// `STABLE_MS` stayed inside the stability bounds.
+    fn update_stability(&mut self, now: Instant) -> bool {
+        let Some(t) = self.reader.as_ref().and_then(|r| r.latest()) else {
+            self.pose_buf.clear();
+            return false;
+        };
+        let face = &t.faces[0];
+        if face.valid != 1 || face_confidence(face) < MIN_CONFIDENCE {
+            self.pose_buf.clear();
+            return false;
+        }
+        let snap = [face.head_euler_deg[0], face.head_euler_deg[1]];
+        match self.pose_buf.last() {
+            Some(last) if last.1 == snap => {}
+            _ => self.pose_buf.push((now, snap)),
+        }
+        self.pose_buf
+            .retain(|(at, _)| now.duration_since(*at).as_millis() <= STABLE_MS + 150);
+        let newest = self.pose_buf.last().map(|(at, _)| *at).unwrap_or(now);
+        let filled = newest.duration_since(self.pose_buf[0].0).as_millis();
+        let window: Vec<&(Instant, [f32; 2])> = self
+            .pose_buf
+            .iter()
+            .filter(|(at, _)| newest.duration_since(*at).as_millis() <= STABLE_MS)
+            .collect();
+        if filled < STABLE_MS || window.len() < 4 {
+            return false;
+        }
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        for (_, s) in &window {
+            for k in 0..2 {
+                lo[k] = lo[k].min(s[k]);
+                hi[k] = hi[k].max(s[k]);
+            }
+        }
+        (hi[0] - lo[0]) <= STABLE_HEAD_DEG && (hi[1] - lo[1]) <= STABLE_HEAD_DEG
+    }
+
+    fn step(&mut self, now: Instant) {
+        let dt = now.duration_since(self.last_tick).as_millis() as u64;
+        self.last_tick = now;
+
+        if !self.lease_lost && now.duration_since(self.last_heartbeat).as_millis() >= 400 {
+            self.last_heartbeat = now;
+            if let Some(lease) = self.lease.as_mut() {
+                match lease.heartbeat() {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => self.lease_lost = true,
+                }
+            }
+        }
+
+        if self.flow.phase == Phase::Collect && !self.lease_lost {
+            let stable = self.update_stability(now);
+            self.flow.set_stable(stable);
+        } else {
+            self.pose_buf.clear();
+            self.flow.set_stable(false);
+        }
+
+        if self.lease_lost {
+            if self.flow.phase != Phase::Finished {
+                self.flow.finish(
+                    false,
+                    "HeadEye lease lost (another client took it) - press ESC".to_string(),
+                );
+            }
+        } else {
+            match self.flow.tick(dt) {
+                Action::Submit { index, target_uv } => self.submit(index, target_uv),
+                Action::Commit => self.commit(),
+                Action::Idle | Action::Done => {}
+            }
+        }
+
+        if let Some(reader) = self.reader.as_ref() {
+            if let Some(t) = reader.latest() {
+                let face = &t.faces[0];
+                if face.valid == 1 {
+                    self.gaze_uv = Some(face.gaze_screen_uv);
+                    self.conf = face_confidence(face);
+                } else {
+                    self.gaze_uv = None;
+                    self.conf = 0.0;
+                }
+            }
+        }
+
+        if self.log.is_some() && now.duration_since(self.log_at).as_millis() >= 40 {
+            self.log_at = now;
+            let ms = now.duration_since(self.started).as_millis();
+            let line = match self.reader.as_ref().and_then(|r| r.latest()) {
+                Some(t) => {
+                    let f = &t.faces[0];
+                    format!(
+                        "{ms} {:?} target={} n={} valid={} conf={:.3} raw=({:+.4},{:+.4}) head=({:+.2},{:+.2},{:+.2}) uv=({:.4},{:.4})",
+                        self.flow.phase,
+                        self.flow.target,
+                        self.flow.samples_done,
+                        f.valid,
+                        face_confidence(f),
+                        f.gaze_raw_rad[0],
+                        f.gaze_raw_rad[1],
+                        f.head_euler_deg[0],
+                        f.head_euler_deg[1],
+                        f.head_euler_deg[2],
+                        f.gaze_screen_uv[0],
+                        f.gaze_screen_uv[1]
+                    )
+                }
+                None => format!(
+                    "{ms} {:?} target={} n={} no-telemetry",
+                    self.flow.phase, self.flow.target, self.flow.samples_done
+                ),
+            };
+            self.log_line(&line);
+        }
+    }
+
+    fn submit(&mut self, index: u8, target_uv: [f32; 2]) {
+        if self.verify {
+            if let Some(uv) = self.gaze_uv {
+                self.verify_samples.push((index, target_uv, uv));
+                self.flow.sample_accepted(true);
+            } else {
+                self.flow.sample_accepted(false);
+            }
+            return;
+        }
+        let (Some(lease), Some(reader)) = (self.lease.as_ref(), self.reader.as_ref()) else {
+            self.flow.sample_accepted(false);
+            return;
+        };
+        let Some(t) = reader.latest() else {
+            self.flow.sample_accepted(false);
+            return;
+        };
+        let face = &t.faces[0];
+        let conf = face_confidence(face);
+        if face.valid != 1 || conf < MIN_CONFIDENCE {
+            self.flow.sample_accepted(false);
+            return;
+        }
+        let line = format!(
+            "SAMPLE index={index} target=({:.2},{:.2}) raw=({:+.4},{:+.4}) head=({:+.2},{:+.2},{:+.2}) conf={:.3}",
+            target_uv[0], target_uv[1], face.gaze_raw_rad[0], face.gaze_raw_rad[1],
+            face.head_euler_deg[0], face.head_euler_deg[1], face.head_euler_deg[2], conf
+        );
+        match lease.submit_gaze_sample(index, target_uv, t.timestamp_us) {
+            Ok(_) => {
+                self.flow.sample_accepted(true);
+                self.log_line(&line);
+                self.log_landmarks(index, target_uv, &t.raw_face_landmarks);
+            }
+            Err(e) => {
+                self.flow.sample_accepted(false);
+                self.log_line(&format!("REJECT index={index} {e}"));
+            }
+        }
+    }
+
+    fn commit(&mut self) {
+        if self.verify {
+            let n = TARGETS.len() as u8;
+            let mut errs = Vec::new();
+            for t in 0..n {
+                let got: Vec<[f32; 2]> = self
+                    .verify_samples
+                    .iter()
+                    .filter(|(i, _, _)| *i == t)
+                    .map(|(_, _, uv)| *uv)
+                    .collect();
+                if got.is_empty() {
+                    continue;
+                }
+                let mut mean = [0.0f32; 2];
+                for uv in &got {
+                    mean[0] += uv[0];
+                    mean[1] += uv[1];
+                }
+                mean[0] /= got.len() as f32;
+                mean[1] /= got.len() as f32;
+                let want = TARGETS[t as usize];
+                let ex = mean[0] - want[0];
+                let ey = mean[1] - want[1];
+                errs.push((t, want, mean, ex, ey));
+                self.log_line(&format!(
+                    "VERIFY target={t} want=({:.2},{:.2}) got=({:.3},{:.3}) err=({:+.3},{:+.3}) n={}",
+                    want[0], want[1], mean[0], mean[1], ex, ey, got.len()
+                ));
+            }
+            let mean_err = if errs.is_empty() {
+                0.0
+            } else {
+                errs.iter()
+                    .map(|(_, _, _, ex, ey)| (ex * ex + ey * ey).sqrt())
+                    .sum::<f32>()
+                    / errs.len() as f32
+            };
+            let max_err = errs
+                .iter()
+                .map(|(_, _, _, ex, ey)| (ex * ex + ey * ey).sqrt())
+                .fold(0.0f32, f32::max);
+            self.flow.finish(
+                true,
+                format!(
+                    "Verify: {} points, mean error {:.1}% of screen, max {:.1}% (ESC closes)",
+                    errs.len(),
+                    mean_err * 100.0,
+                    max_err * 100.0
+                ),
+            );
+            return;
+        }
+        let Some(lease) = self.lease.as_ref() else {
+            self.flow
+                .finish(false, "No host connection - start optic-host first".to_string());
+            return;
+        };
+        let result = lease.commit_gaze_calibration();
+        self.log_line(&format!(
+            "COMMIT {}",
+            match &result {
+                Ok(()) => "ok".to_string(),
+                Err(e) => e.to_string(),
+            }
+        ));
+        match result {
+            Ok(()) => self.flow.finish(
+                true,
+                "Calibration saved - the crosshair now shows your calibrated gaze. ESC closes."
+                    .to_string(),
+            ),
+            Err(_) => self.flow.finish(
+                false,
+                "Commit failed (need 5 confident targets) - press R to retry, ESC quits".to_string(),
+            ),
+        }
+    }
+
+    fn restart(&mut self) {
+        if self.flow.phase != Phase::Finished || self.flow.ok == Some(true) || self.lease_lost {
+            return;
+        }
+        if let Some(lease) = self.lease.as_ref() {
+            if lease.start_gaze_calibration().is_ok() {
+                self.flow = Flow::new();
+                self.log_line("RESTART");
+            }
+        }
+    }
+}
+
+fn draw_dot(hdc: HDC, cx: i32, cy: i32, radius: i32, color: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(color));
+        let old = SelectObject(hdc, HGDIOBJ(brush.0));
+        let _ = Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
+        SelectObject(hdc, old);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+fn draw_text(hdc: HDC, x: i32, y: i32, color: u32, text: &str) {
+    unsafe {
+        SetTextColor(hdc, COLORREF(color));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let _ = TextOutW(hdc, x, y, &wide);
+    }
+}
+
+fn paint(hdc: HDC, state: &AppState) {
+    let w = state.width;
+    let h = state.height;
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(COLOR_BG));
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        FillRect(hdc, &full, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+    }
+
+    let flow = &state.flow;
+    let finished = flow.phase == Phase::Finished;
+    let ok = flow.ok == Some(true);
+
+    for (i, uv) in TARGETS.iter().enumerate() {
+        let cx = (uv[0] * w as f32).round() as i32;
+        let cy = (uv[1] * h as f32).round() as i32;
+        let current = i == flow.target && !finished;
+        let done = (finished && ok) || i < flow.target || (current && flow.phase == Phase::Collect);
+        if current {
+            draw_dot(hdc, cx, cy, 36, COLOR_RING);
+            draw_dot(hdc, cx, cy, 18, COLOR_TARGET);
+        } else if done {
+            draw_dot(hdc, cx, cy, 10, COLOR_DONE);
+        } else {
+            draw_dot(hdc, cx, cy, 8, COLOR_IDLE);
+        }
+    }
+
+    draw_text(
+        hdc,
+        24,
+        20,
+        COLOR_TEXT,
+        "OpticGazeCalibrate - keep your face in view and look at the bright dot (ESC to cancel)",
+    );
+    let status_color = match flow.ok {
+        Some(false) => COLOR_BAD,
+        _ => COLOR_TEXT,
+    };
+    draw_text(hdc, 24, 44, status_color, &flow.status_line());
+    if flow.retries > 0 && !finished {
+        draw_text(
+            hdc,
+            24,
+            68,
+            COLOR_DIM,
+            &format!(
+                "retries: {} (face must be detected with confidence >= {MIN_CONFIDENCE})",
+                flow.retries
+            ),
+        );
+    }
+
+    if let Some(uv) = state.gaze_uv {
+        let gx = (uv[0].clamp(0.0, 1.0) * w as f32).round() as i32;
+        let gy = (uv[1].clamp(0.0, 1.0) * h as f32).round() as i32;
+        draw_dot(hdc, gx, gy, 9, COLOR_GAZE);
+        draw_dot(hdc, gx, gy, 3, COLOR_BG);
+        let label = format!(
+            "gaze ({:.3}, {:.3})  conf {:.2}{}",
+            uv[0],
+            uv[1],
+            state.conf,
+            if ok { "  [calibrated]" } else { "" }
+        );
+        draw_text(hdc, 24, h - 44, COLOR_GAZE, &label);
+    } else {
+        draw_text(hdc, 24, h - 44, COLOR_DIM, "gaze: no valid face frame yet");
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                state.step(Instant::now());
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == 0x1B {
+                unsafe { PostQuitMessage(0) };
+            } else if wparam.0 == b'R' as usize || wparam.0 == b'r' as usize {
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
+                if !ptr.is_null() {
+                    unsafe { &mut *ptr }.restart();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AppState;
+            if !ptr.is_null() {
+                paint(hdc, unsafe { &*ptr });
+            }
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn run_window(check_only: bool, verify: bool) -> Result<(), String> {
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| format!("GetModuleHandleW: {e}"))?
+        .into();
+    let class_name: Vec<u16> = "OpticGazeCalibrate\0".encode_utf16().collect();
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&wc) } == 0 {
+        return Err("RegisterClassW failed".into());
+    }
+
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let title: Vec<u16> = "OpticGazeCalibrate\0".encode_utf16().collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            width,
+            height,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+    }
+    .map_err(|e| format!("CreateWindowExW: {e}"))?;
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+
+    // Hold a HeadEye lease so the host keeps the camera running and publishes telemetry.
+    let mut flow = Flow::new();
+    let mut lease = None;
+    let reader = TelemetryReader::open().ok();
+    match OpticClient::connect() {
+        Ok(client) => {
+            let client: &'static OpticClient = Box::leak(Box::new(client));
+            match client.acquire(Modality::HeadEye) {
+                Ok(guard) => {
+                    if check_only {
+                        lease = Some(guard);
+                        flow.finish(
+                            true,
+                            "Check mode - look at a dot and see where the crosshair lands (ESC closes)"
+                                .to_string(),
+                        );
+                    } else if verify {
+                        lease = Some(guard);
+                    } else if guard.start_gaze_calibration().is_ok() {
+                        lease = Some(guard);
+                    } else {
+                        flow.finish(false, "Host rejected StartGazeCalibration".to_string());
+                    }
+                }
+                Err(e) => flow.finish(false, format!("HeadEye lease denied: {e}")),
+            }
+        }
+        Err(e) => flow.finish(
+            false,
+            format!("Cannot reach optic-host ({e}) - start the host first"),
+        ),
+    }
+
+    let now = Instant::now();
+    let log = std::env::var_os("OPTIC_CALIB_LOG").and_then(|p| File::create(p).ok());
+    let landmark_log = std::env::var_os("OPTIC_CALIB_LANDMARKS").and_then(|p| File::create(p).ok());
+    let mut state = Box::new(AppState {
+        reader,
+        lease,
+        flow,
+        last_tick: now,
+        last_heartbeat: now,
+        lease_lost: false,
+        gaze_uv: None,
+        conf: 0.0,
+        width,
+        height,
+        log,
+        landmark_log,
+        log_at: now,
+        started: now,
+        pose_buf: Vec::new(),
+        verify,
+        verify_samples: Vec::new(),
+    });
+    state.log_line("# OpticGazeCalibrate trace (OPTIC_CALIB_LOG)");
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut AppState as isize);
+        SetTimer(hwnd, 1, 20, None);
+    }
+
+    let mut msg = MSG::default();
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if let Some(lease) = state.lease.take() {
+        lease.release();
+    }
+    let ok = state.flow.ok == Some(true);
+    drop(state);
+    if ok {
+        Ok(())
+    } else {
+        Err("calibration did not complete".into())
+    }
+}
+
+fn run_selftest() {
+    let mut flow = Flow::new();
+    flow.set_stable(true);
+    let mut submits = [0u32; TARGETS.len()];
+    let mut indices = Vec::new();
+    let mut order = Vec::new();
+    let mut commit_at = None;
+    let mut done = 0;
+    for tick in 0..4000u64 {
+        match flow.tick(20) {
+            Action::Submit { index, target_uv } => {
+                assert_eq!(target_uv, TARGETS[flow.target]);
+                assert_eq!(index as u32, flow.target as u32 * SAMPLES_PER_TARGET + flow.samples_done);
+                submits[flow.target] += 1;
+                indices.push(index);
+                if order.last() != Some(&(flow.target as u8)) {
+                    order.push(flow.target as u8);
+                }
+                flow.sample_accepted(true);
+            }
+            Action::Commit => {
+                commit_at.get_or_insert(tick);
+                flow.finish(true, "ok".into());
+            }
+            Action::Done => done += 1,
+            Action::Idle => {}
+        }
+    }
+    assert_eq!(
+        order,
+        (0..TARGETS.len() as u8).collect::<Vec<_>>(),
+        "targets must be visited in order"
+    );
+    for (i, n) in submits.iter().enumerate() {
+        assert_eq!(*n, SAMPLES_PER_TARGET, "target {i} sample count");
+    }
+    indices.sort_unstable();
+    assert_eq!(
+        indices,
+        (0..(TARGETS.len() as u8 * SAMPLES_PER_TARGET as u8)).collect::<Vec<_>>(),
+        "sample slots must be contiguous"
+    );
+    assert!(commit_at.is_some(), "commit must be requested after the last target");
+    assert!(done > 0, "flow must report Done once finished");
+
+    let mut stuck = Flow::new();
+    stuck.set_stable(true);
+    for _ in 0..((FIRST_SETTLE_MS + COLLECT_MS) / 20 + 5) {
+        if let Action::Submit { .. } = stuck.tick(20) {
+            stuck.sample_accepted(false);
+        }
+    }
+    assert_eq!(stuck.target, 0, "a target without samples must not advance");
+    assert!(stuck.retries >= 1, "a target without samples must retry");
+
+    println!(
+        "gaze-calibrate selftest ok: targets={} samples_per_target={} total_samples={} retries_on_miss={}",
+        TARGETS.len(),
+        SAMPLES_PER_TARGET,
+        submits.iter().sum::<u32>(),
+        stuck.retries
+    );
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--selftest") {
+        run_selftest();
+        return;
+    }
+    let check_only = std::env::args().any(|a| a == "--check");
+    let verify = std::env::args().any(|a| a == "--verify");
+    if let Err(e) = run_window(check_only, verify) {
+        eprintln!("gaze-calibrate: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_visits_five_targets_and_commits() {
+        let mut flow = Flow::new();
+        flow.set_stable(true);
+        let mut seen = Vec::new();
+        let mut total = 0;
+        let mut committed = false;
+        for _ in 0..4000 {
+            match flow.tick(20) {
+                Action::Submit { index, .. } => {
+                    assert_eq!(
+                        index as u32,
+                        flow.target as u32 * SAMPLES_PER_TARGET + flow.samples_done
+                    );
+                    total += 1;
+                    if seen.last() != Some(&(flow.target as u8)) {
+                        seen.push(flow.target as u8);
+                    }
+                    flow.sample_accepted(true);
+                }
+                Action::Commit => {
+                    committed = true;
+                    flow.finish(true, "ok".into());
+                }
+                Action::Done => break,
+                Action::Idle => {}
+            }
+        }
+        assert_eq!(seen, (0..TARGETS.len() as u8).collect::<Vec<_>>());
+        assert_eq!(total, TARGETS.len() as u32 * SAMPLES_PER_TARGET);
+        assert!(committed);
+        assert_eq!(flow.ok, Some(true));
+        assert_eq!(flow.phase, Phase::Finished);
+    }
+
+    #[test]
+    fn flow_waits_for_settle_before_sampling() {
+        let mut flow = Flow::new();
+        let mut t = 0;
+        while t + 20 < FIRST_SETTLE_MS {
+            t += 20;
+            assert_eq!(flow.tick(20), Action::Idle, "no sample before settle ends");
+        }
+        flow.tick(20);
+        assert_eq!(flow.phase, Phase::Collect);
+    }
+
+    #[test]
+    fn flow_retries_target_without_confident_samples() {
+        let mut flow = Flow::new();
+        flow.set_stable(true);
+        for _ in 0..((FIRST_SETTLE_MS + COLLECT_MS) / 20 + 5) {
+            if let Action::Submit { .. } = flow.tick(20) {
+                flow.sample_accepted(false);
+            }
+        }
+        assert_eq!(flow.target, 0);
+        assert_eq!(flow.retries, 1);
+        assert_eq!(flow.phase, Phase::Settle);
+        assert!(!flow.message.is_empty());
+    }
+
+    #[test]
+    fn flow_advances_with_partial_samples_when_window_ends() {
+        let mut flow = Flow::new();
+        flow.set_stable(true);
+        let mut accepted = 0;
+        for _ in 0..200 {
+            if let Action::Submit { .. } = flow.tick(20) {
+                accepted += 1;
+                if accepted % 2 == 0 {
+                    flow.sample_accepted(true);
+                } else {
+                    flow.sample_accepted(false);
+                }
+            }
+            if flow.target > 0 {
+                break;
+            }
+        }
+        assert_eq!(flow.target, 1, "partial samples still advance the target");
+    }
+
+    #[test]
+    fn face_confidence_falls_back_to_face_confidence() {
+        let mut face: FaceTelemetry = unsafe { std::mem::zeroed() };
+        face.confidence = 0.9;
+        face.gaze_confidence = 0.0;
+        assert!((face_confidence(&face) - 0.9).abs() < 1e-6);
+        face.gaze_confidence = 0.6;
+        assert!((face_confidence(&face) - 0.6).abs() < 1e-6);
+    }
+}

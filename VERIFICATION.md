@@ -10,12 +10,14 @@ Command: `cargo test --workspace`
 | Crate / target | Tests | Result |
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine, models, vision; +1 `ort_backend` with `--features ort-backend`; 44 without the feature) | 45 | pass |
+| `optic-core` (pixel, filter, geometry, engine, models, vision; +1 `ort_backend` with `--features ort-backend`; 47 without the feature) | 48 | pass |
+| `optic-core` integration: PnP head pose vs. 5 real 1280x720 landmark recordings | 1 | pass |
 | `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 45 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers) | 5 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
+| `optic-gaze-calibrate` (calibration flow state machine) | 5 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **107** | **pass** |
+| **Total** | **116** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -321,6 +323,31 @@ hand: right 0 conf 0.877 handedness_score 0.021 wrist_rel_mm [0.0, 0.0, 0.0] (jo
 
 Live camera path (section 3): 110/120 valid faces with a person in view, `--sla 120` PASS on detect
 frames (e2e 2.04 ms mean).
+
+## 5d. Gaze calibration (real camera, 9-point, glasses worn)
+
+Protocol: `optic-gaze-calibrate` fullscreen 3x3 grid, 6 frames per target (54 samples), each target
+sampled only after the PnP head yaw/pitch stayed within 1.5 deg peak-to-peak for 450 ms.
+
+| Stage | Result |
+| --- | --- |
+| Fit (7 features `[1, gx, gy, blend_x, blend_y, yaw, pitch]`, column-normalised ridge) | `COMMIT ok`, RMS 0.121 (earlier runs: 0.33 with the un-normalised ridge, 0.256 with head terms unclamped) |
+| `--verify` (same 9 targets, calibration NOT rewritten) | mean error **13.7%** of screen, max **22.8%** |
+| Horizontal errors (u) | +0.03 .. +0.12 (left column 0.19-0.22 vs 0.1, centre 0.56 vs 0.5, right 0.89-0.93 vs 0.9) |
+| Vertical errors (v) | -0.13 .. -0.19 on middle/bottom rows (0.33-0.46 vs 0.5, 0.71-0.77 vs 0.9) |
+
+Feature measurements on the same recordings (offline, onnxruntime on the dumped 478 landmarks):
+
+- horizontal: PnP yaw corr 0.94, iris gx 0.88, blendshape `bx` 0.79; clean separation left/centre/right.
+- vertical: blendshape `by` corr -0.81, eyeBlink +0.90, iris gy -0.79, PnP pitch -0.67.
+- iris vertical offset moves only ~1 px between the top and bottom rows: the eyelids follow the iris,
+  so "eye contour normalisation" cancels the signal (measured, rejected).
+- vertical amplitude differs run to run (calibration gy span 0.137 rad vs verify 0.082 rad), which is
+  why the linear gain learned in calibration under-predicts the bottom row.
+
+Verdict: usable as a coarse "which part of the screen" attention signal (horizontal ~1/8 screen,
+vertical ~1/5 screen); not pointer-grade. Next lever: add eyeBlink/eyeSquint as an independent
+vertical channel (requires one more calibration pass).
 
 ## 6. Tray host
 

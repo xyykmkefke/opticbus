@@ -16,10 +16,11 @@ use optic_core::models::ModelOutput;
 use optic_core::ort_backend::{OrtBackend, OrtConfig};
 use optic_core::pixel::{crop_affine_nv12, Nv12Frame, TensorBuffer, TensorSpec};
 use optic_core::vision::{
-    blendshape_input, decode_blendshapes, decode_face_landmarker, decode_hand_landmarker,
-    decode_palm, decode_yunet, is_right_hand, wrist_relative, FaceDetection,
-    FaceMesh, PalmDetection, BLENDSHAPE_COUNT, FACE_LANDMARK_COUNT, HAND_LANDMARK_COUNT,
-    PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD, YUNET_NMS_THRESHOLD, YUNET_SCORE_THRESHOLD,
+    blendshape_gaze, blendshape_input, decode_blendshapes, decode_face_landmarker,
+    decode_hand_landmarker, decode_palm, decode_yunet, is_right_hand, wrist_relative,
+    FaceDetection, FaceMesh, PalmDetection, BLENDSHAPE_COUNT, FACE_LANDMARK_COUNT,
+    HAND_LANDMARK_COUNT, PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD, YUNET_NMS_THRESHOLD,
+    YUNET_SCORE_THRESHOLD,
 };
 use optic_protocol::{FaceTelemetry, HandTelemetry, Modality, VisionTelemetry};
 
@@ -127,6 +128,7 @@ pub struct VisionPipeline {
     palm_buf: TensorBuffer,
     hand_buf: TensorBuffer,
     eye_filter: OneEuroBank<3>,
+    gaze_filter: OneEuroBank<2>,
     last_ts_us: Option<u64>,
     /// Last Guard detect result (all faces, up to four), repeated between 3 Hz detections.
     guard_faces: [FaceTelemetry; 4],
@@ -162,6 +164,7 @@ impl VisionPipeline {
             palm_spec,
             hand_spec,
             eye_filter: OneEuroBank::new(OneEuroParams::EYE_CENTER),
+            gaze_filter: OneEuroBank::new(OneEuroParams::GAZE_UV),
             last_ts_us: None,
             guard_faces: [zero_face(); 4],
             guard_count: 0,
@@ -186,6 +189,7 @@ impl VisionPipeline {
             Ok(()) => {
                 self.last_error = None;
                 self.eye_filter.reset();
+                self.gaze_filter.reset();
                 self.guard_faces = [zero_face(); 4];
                 self.guard_count = 0;
                 self.extra_faces = [zero_face(); 3];
@@ -338,8 +342,15 @@ impl VisionPipeline {
         let right_iris = [img[LM_RIGHT_IRIS][0], img[LM_RIGHT_IRIS][1]];
         let left_iris = [img[LM_LEFT_IRIS][0], img[LM_LEFT_IRIS][1]];
         let eye_raw = backproject_eyes(right_iris, left_iris, &self.camera);
-        let head = head_euler_deg(&img);
+        let head = head_euler_deg(&img, &self.camera);
         let gaze = eye_raw.and_then(|eye| gaze_angles(&img, &self.camera, eye[2]));
+
+        let bs_input = blendshape_input(&img);
+        let blendshapes = self
+            .run_tensor(2, &[1, 146, 2], &bs_input)
+            .map(|o| decode_blendshapes(&o))
+            .unwrap_or([0.0; BLENDSHAPE_COUNT]);
+        let blend = blendshape_gaze(&blendshapes);
 
         let dt = match self.last_ts_us {
             Some(prev) if timestamp_us > prev => ((timestamp_us - prev) as f32 / 1_000_000.0).clamp(0.001, 0.1),
@@ -356,20 +367,24 @@ impl VisionPipeline {
             }
         };
 
-        let uv = match (calibration, gaze) {
-            (Some(cal), Some(g)) => Some(cal.predict(g, head)),
+        let uv_raw = match (calibration, gaze) {
+            (Some(cal), Some(g)) => Some(cal.predict(g, head, blend)),
             (None, Some(g)) => Some([
                 (0.5 + g[0] * 0.5).clamp(0.0, 1.0),
                 (0.5 - g[1] * 0.5).clamp(0.0, 1.0),
             ]),
             _ => None,
         };
-
-        let bs_input = blendshape_input(&img);
-        let blendshapes = self
-            .run_tensor(2, &[1, 146, 2], &bs_input)
-            .map(|o| decode_blendshapes(&o))
-            .unwrap_or([0.0; BLENDSHAPE_COUNT]);
+        let uv = match uv_raw {
+            Some(p) => {
+                let f = self.gaze_filter.update(&p, dt);
+                Some([f[0].clamp(0.0, 1.0), f[1].clamp(0.0, 1.0)])
+            }
+            None => {
+                self.gaze_filter.reset();
+                None
+            }
+        };
 
         let face = FaceTelemetry {
             valid: 1,

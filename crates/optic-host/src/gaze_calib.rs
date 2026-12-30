@@ -8,11 +8,12 @@
 
 use crate::calibration_store::{device_key, CalibrationStore};
 use optic_core::geometry::{CalibError, CalibrationSample, GazeCalibration};
+use optic_core::vision::blendshape_gaze;
 use optic_protocol::VisionTelemetry;
 use std::path::PathBuf;
 
 /// Maximum number of sample slots in one session (`sample_index` is a `u8`, clamped to this).
-pub const MAX_SAMPLES: usize = 32;
+pub const MAX_SAMPLES: usize = 64;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SubmitError {
@@ -136,6 +137,7 @@ impl GazeCalibrationSession {
         let sample = CalibrationSample {
             gaze_raw_rad: face.gaze_raw_rad,
             head_euler_deg: face.head_euler_deg,
+            blend_gaze: blendshape_gaze(&face.blendshapes),
             target_uv,
             confidence,
         };

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const STORE_MAGIC: [u8; 4] = *b"OGST";
-pub const STORE_VERSION: u16 = 1;
+pub const STORE_VERSION: u16 = 2;
 const HEADER_LEN: usize = 4 + 2 + 4;
 const ENTRY_LEN: usize = 8 + CALIB_BYTES;
 
@@ -190,6 +190,7 @@ mod tests {
                 CalibrationSample {
                     gaze_raw_rad: gaze,
                     head_euler_deg: [0.0, 0.0, 0.0],
+                    blend_gaze: [gaze[0], gaze[1]],
                     target_uv: [0.5 + gaze[0] + offset, 0.5 + gaze[1]],
                     confidence: 1.0,
                 }

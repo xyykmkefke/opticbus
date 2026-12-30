@@ -7,13 +7,14 @@ publish = false
 
 [workspace]
 resolver = "2"
-default-members = [".", "crates/optic-protocol", "crates/optic-core", "crates/optic-host", "crates/optic-client", "apps/optic-parallax-demo"]
+default-members = [".", "crates/optic-protocol", "crates/optic-core", "crates/optic-host", "crates/optic-client", "apps/optic-parallax-demo", "apps/optic-gaze-calibrate"]
 members = [
     "crates/optic-protocol",
     "crates/optic-core",
     "crates/optic-host",
     "crates/optic-client",
     "apps/optic-parallax-demo",
+    "apps/optic-gaze-calibrate",
 ]
 
 [workspace.package]

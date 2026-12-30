@@ -125,11 +125,13 @@ pub struct FaceTelemetry {
     /// Physical millimetres, origin at the bound display centre (+X user right, +Y up, +Z toward user).
     pub eye_center_raw_mm: [f32; 3],
     pub eye_center_filtered_mm: [f32; 3],
-    /// `[Yaw, Pitch, Roll]` in degrees.
+    /// `[Yaw, Pitch, Roll]` in degrees from the 6-DoF PnP solve on the 478 landmarks
+    /// (+yaw = subject turns right, +pitch = looks up, +roll = tilt to right shoulder).
     pub head_euler_deg: [f32; 3],
-    /// Raw gaze angles in radians (+X = user right, +Y = up).
+    /// Raw eye-in-head gaze angles in radians (+X = user right, +Y = up) from the iris offset.
     pub gaze_raw_rad: [f32; 2],
-    /// Screen landing point after calibration, `[0.0, 1.0]`.
+    /// Screen landing point after calibration, `[0.0, 1.0]`, One-Euro filtered. Without an
+    /// active calibration this is the placeholder `0.5 ± gaze_raw_rad / 2`.
     pub gaze_screen_uv: [f32; 2],
     pub gaze_confidence: f32,
     pub blendshapes: [f32; 52],

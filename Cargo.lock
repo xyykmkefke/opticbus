@@ -36,6 +36,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "optic-gaze-calibrate"
+version = "0.1.0"
+dependencies = [
+ "optic-client",
+ "optic-protocol",
+ "windows",
+]
+
+[[package]]
 name = "optic-host"
 version = "0.1.0"
 dependencies = [

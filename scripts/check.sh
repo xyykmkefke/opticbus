@@ -34,4 +34,12 @@ if [ -f target/debug/optic-parallax-demo.exe ] || [ -f target/debug/optic-parall
   fi
 fi
 
+step "gaze-calibrate selftest"
+cargo build -q -p optic-gaze-calibrate
+if [ -f target/debug/optic-gaze-calibrate.exe ]; then
+  ./target/debug/optic-gaze-calibrate.exe --selftest
+else
+  ./target/debug/optic-gaze-calibrate --selftest
+fi
+
 step "All checks passed"

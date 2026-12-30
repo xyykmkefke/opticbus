@@ -49,11 +49,12 @@ pub fn tooltip_bytes(text: &str) -> [u16; TIP_LEN] {
 }
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut nid = NOTIFYICONDATAW::default();
-    nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = TRAY_ICON_ID;
-    nid
+    NOTIFYICONDATAW {
+        cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    }
 }
 
 unsafe fn show_context_menu(hwnd: HWND) {

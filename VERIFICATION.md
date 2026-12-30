@@ -79,7 +79,9 @@ selftest ok: lease acquire/publish/read/release
 calibration selftest ok: 5 samples paired, committed, persisted and cleared
 ```
 
-- Native NV12 1280x720 @ 60 fps was negotiated (no MJPG decode path needed on this device).
+- Native NV12 1280x720 @ 60 fps was negotiated (no MJPG decode path needed on this device); the
+  printed fps is now read back from `MF_MT_FRAME_RATE` on the current media type, so a device that
+  silently downgrades to 30 would report 30.
 - `IAMCameraControl` accepted manual exposure at -6 (2^-6 s = 15.625 ms), matching the cap.
 - Crop of a 360x360 ROI into the 256x256 Face Landmarker tensor while streaming: 127.5-133.3 us
   mean over three 120-frame runs (was 395.9 us before the AVX2 kernel).
@@ -87,11 +89,15 @@ calibration selftest ok: 5 samples paired, committed, persisted and cleared
 
 ```
 SLA report: 120 frames
-  crop      mean   132.4 us  p50    128 us  p99    296 us  max    323 us   [PASS <= 400 us mean]
-  e2e       mean   135.1 us  p50    132 us  p99    301 us  max    328 us   [PASS mean < 10000 us, p99 < 14000 us]
-  interval  mean 16523.9 us  p50   1041 us  p99  47166 us  max  48073 us
+  crop      mean   135.2 us  p50    129 us  p99    318 us  max    331 us   [PASS <= 400 us mean]
+  e2e       mean   137.9 us  p50    131 us  p99    323 us  max    335 us   [PASS mean < 10000 us, p99 < 14000 us]
+  interval  mean 16505.4 us  p50   1181 us  p99  47892 us  max  48556 us   [60.6 fps effective]
   verdict: PASS (capture -> crop -> publish; inference not wired, M1/M4 inference gates unverified)
 ```
+
+- Host memory while capturing (`--sla 180`, sampled 1.8 s in): working set 32.8 MB, private
+  bytes 15.6 MB, 24 threads (Media Foundation pipeline + pipe server + crash watcher + tray +
+  power notifier). Idle tray host is 12.8 MB working set / 3.5 MB private / 10 threads.
 
 - Interval statistics show the UVC device delivers frames in bursts of ~3 every ~50 ms (mean
   16.5 ms = 60 fps average, p50 1 ms, p99 47 ms); dequeue -> crop -> publish latency is unaffected

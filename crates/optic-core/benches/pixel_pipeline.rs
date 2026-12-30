@@ -26,9 +26,7 @@ fn synthetic_nv12(width: usize, height: usize) -> (Vec<u8>, Vec<u8>) {
     let y: Vec<u8> = (0..width * height + SLACK)
         .map(|i| 16u8.wrapping_add(((i * 7 + (i / width) * 3) % 220) as u8))
         .collect();
-    let uv: Vec<u8> = (0..(width / 2) * (height / 2) * 2 + SLACK)
-        .map(|i| if i % 2 == 0 { 128 } else { 128 })
-        .collect();
+    let uv: Vec<u8> = vec![128u8; (width / 2) * (height / 2) * 2 + SLACK];
     (y, uv)
 }
 

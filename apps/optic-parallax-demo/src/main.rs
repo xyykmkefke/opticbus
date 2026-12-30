@@ -84,7 +84,7 @@ impl AppState {
     fn update(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
         // The host expires leases after 2 s without a heartbeat; refresh every ~0.5 s.
-        if self.ticks % 30 == 0 {
+        if self.ticks.is_multiple_of(30) {
             if let Some(lease) = self.lease.as_mut() {
                 let _ = lease.heartbeat();
             }
@@ -125,7 +125,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let bg = CreateSolidBrush(COLORREF(COLOR_KEY));
-            let mut full = RECT {
+            let full = RECT {
                 left: 0,
                 top: 0,
                 right: WIN_W,

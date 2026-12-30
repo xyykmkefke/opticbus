@@ -253,11 +253,12 @@ impl CameraSession {
                 }
                 .is_ok()
                 {
-                    let actual = self.current_size(width, height);
+                    let (actual_w, actual_h, actual_fps) =
+                        self.current_format(width, height, candidate_fps);
                     return Ok(CameraFormat {
-                        width: actual.0,
-                        height: actual.1,
-                        fps: candidate_fps,
+                        width: actual_w,
+                        height: actual_h,
+                        fps: actual_fps,
                         format: output_format,
                         device_subtype: name,
                     });
@@ -267,23 +268,40 @@ impl CameraSession {
         Err(CameraError::NegotiationFailed)
     }
 
-    fn current_size(&self, fallback_w: usize, fallback_h: usize) -> (usize, usize) {
+    /// Read back the negotiated size and frame rate; a device that silently downgrades to 30 fps
+    /// must show up as 30 here instead of echoing the requested candidate.
+    fn current_format(
+        &self,
+        fallback_w: usize,
+        fallback_h: usize,
+        fallback_fps: u32,
+    ) -> (usize, usize, u32) {
         let Ok(mt) = (unsafe {
             self.reader
                 .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
         }) else {
-            return (fallback_w, fallback_h);
+            return (fallback_w, fallback_h, fallback_fps);
         };
-        let Ok(size) = (unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }) else {
-            return (fallback_w, fallback_h);
-        };
-        let w = (size >> 32) as usize;
-        let h = (size & 0xFFFF_FFFF) as usize;
-        if w == 0 || h == 0 {
-            (fallback_w, fallback_h)
-        } else {
-            (w, h)
+        let (mut w, mut h) = (fallback_w, fallback_h);
+        if let Ok(size) = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) } {
+            let sw = (size >> 32) as usize;
+            let sh = (size & 0xFFFF_FFFF) as usize;
+            if sw > 0 && sh > 0 {
+                w = sw;
+                h = sh;
+            }
         }
+        let mut fps = fallback_fps;
+        if let Ok(rate) = unsafe {
+            mt.GetUINT64(&windows::Win32::Media::MediaFoundation::MF_MT_FRAME_RATE)
+        } {
+            let num = (rate >> 32) as u32;
+            let den = (rate & 0xFFFF_FFFF) as u32;
+            if num > 0 && den > 0 {
+                fps = ((num as f64 / den as f64).round() as u32).max(1);
+            }
+        }
+        (w, h, fps)
     }
 
     /// Lock manual exposure at the largest supported value `<= max_log2` (2^value seconds).

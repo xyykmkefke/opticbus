@@ -57,8 +57,9 @@ variants measured badly on this CPU:
 - Timestamp at `ReadSample` return (dequeue), publish `e2e_latency_us = publish_ts - dequeue_ts`.
 - Drain the reader: loop `ReadSample` while `MF_SOURCE_READERF_STREAMTICK` is absent and a sample
   is immediately available, keeping only the newest frame; this prevents 1-3 frame backlog.
-- `MF_LOW_LATENCY = 1` is already set; verify `MF_MT_FRAME_RATE` actually landed at 60 fps on
-  devices that silently downgrade to 30.
+- `MF_LOW_LATENCY = 1` is already set; `MF_MT_FRAME_RATE` is now read back from the current media
+  type (`camera_mf::current_format`) instead of echoing the requested candidate — this device
+  reports 60 fps; `--sla` prints the effective fps from the mean interval (60.6 fps measured).
 - Exposure cap at -6 is already active on the test camera.
 
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)

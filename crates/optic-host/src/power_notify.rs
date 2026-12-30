@@ -169,7 +169,6 @@ impl Drop for PowerNotifier {
 mod tests {
     use super::*;
     use crate::power::PowerEvent;
-    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
     use windows::Win32::UI::WindowsAndMessaging::{
         PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
     };

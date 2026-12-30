@@ -60,6 +60,16 @@ impl SlaReport {
         self.crop.count
     }
 
+    /// Effective frame rate implied by the mean inter-frame interval (0 when no interval was
+    /// recorded). Bursty device delivery averages out here even when p50/p99 are far apart.
+    pub fn effective_fps(&self) -> f64 {
+        if self.interval.count == 0 || self.interval.mean <= 0.0 {
+            0.0
+        } else {
+            1_000_000.0 / self.interval.mean
+        }
+    }
+
     pub fn crop_gate_ok(&self) -> bool {
         self.frames() > 0 && self.crop.mean <= CROP_MEAN_BUDGET_US as f64
     }
@@ -100,8 +110,12 @@ impl SlaReport {
             E2E_P99_BUDGET_US
         ));
         out.push_str(&format!(
-            "  interval  mean {:7.1} us  p50 {:6} us  p99 {:6} us  max {:6} us\n",
-            self.interval.mean, self.interval.p50, self.interval.p99, self.interval.max
+            "  interval  mean {:7.1} us  p50 {:6} us  p99 {:6} us  max {:6} us   [{:.1} fps effective]\n",
+            self.interval.mean,
+            self.interval.p50,
+            self.interval.p99,
+            self.interval.max,
+            self.effective_fps()
         ));
         out.push_str(&format!(
             "  verdict: {} (capture -> crop -> publish; inference not wired, M1/M4 inference gates unverified)\n",
@@ -136,6 +150,7 @@ mod tests {
         assert!(ok.crop_gate_ok());
         assert!(ok.e2e_gate_ok());
         assert!(ok.gates_ok());
+        assert!((ok.effective_fps() - 60.0).abs() < 0.1, "fps {}", ok.effective_fps());
 
         let slow_crop = SlaReport::new(&[500, 520, 480], &[900, 1200, 1100], &[16666]);
         assert!(!slow_crop.crop_gate_ok());
@@ -154,6 +169,7 @@ mod tests {
     fn report_is_empty_safe_and_formats_verdict() {
         let empty = SlaReport::default();
         assert!(!empty.gates_ok());
+        assert_eq!(empty.effective_fps(), 0.0);
         let text = empty.format();
         assert!(text.contains("0 frames"));
         assert!(text.contains("verdict: FAIL"));
@@ -164,6 +180,7 @@ mod tests {
         assert!(text.contains("crop"));
         assert!(text.contains("e2e"));
         assert!(text.contains("interval"));
+        assert!(text.contains("fps effective"));
         assert!(text.contains("verdict: PASS"));
         assert!(text.contains("inference not wired"));
     }

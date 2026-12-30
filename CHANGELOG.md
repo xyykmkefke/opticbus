@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.7 — 2026-12-30
+
+### Added
+
+- `optic-host`：`camera_mf::current_format` 从当前媒体类型读回 `MF_MT_FRAME_RATE`（并按分子/分母换算），协商结果不再回显请求的候选帧率——设备静默降到 30 fps 时会如实报告 30。
+- `optic-host`：`--sla` 报告的 interval 行增加有效帧率（由平均间隔换算，`[60.6 fps effective]`）。
+- `optic-client`：`TelemetryReader::by_timestamp(ts)`，在 4 槽窗口内按时间戳取帧（配合标定样本配对）。
+
+### Changed
+
+- 清理告警：`power_notify` 测试里未使用的 `POWERBROADCAST_SETTING` 导入、演示窗未使用的 `mut`、托盘 `NOTIFYICONDATAW` 初始化改为结构体更新语法、基准的合成色度缓冲改为 `vec![128; n]`。
+
+### Verification
+
+- `--sla 120`（真实 UVC）：`negotiated 1280x720 @60fps`（读回值），crop 均值 135.2 µs / e2e 均值 137.9 µs / 有效帧率 60.6 fps，verdict PASS。
+- 采集中的宿主内存：工作集 32.8 MB / 私有 15.6 MB / 24 线程；空闲托盘宿主 12.8 MB / 3.5 MB / 10 线程。
+
 ## v0.1.6 — 2026-12-30
 
 ### Fixed

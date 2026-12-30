@@ -255,6 +255,12 @@ impl TelemetryReader {
         self.mailbox.read_latest()
     }
 
+    /// Read the retained frame with `timestamp_us == ts` (4-slot window), e.g. to pair a gaze
+    /// calibration sample with the frame the caller was looking at.
+    pub fn by_timestamp(&self, ts: u64) -> Option<VisionTelemetry> {
+        self.mailbox.read_by_timestamp(ts)
+    }
+
     pub fn status(&self) -> (u16, u8, u8) {
         self.mailbox.status()
     }
@@ -442,5 +448,7 @@ mod tests {
         assert_eq!(got.timestamp_us, 4242);
         assert_eq!(got.e2e_latency_us, 1234);
         assert_eq!(reader.status().1, Modality::HeadEye as u8);
+        assert_eq!(reader.by_timestamp(4242).expect("by ts").timestamp_us, 4242);
+        assert!(reader.by_timestamp(9999).is_none());
     }
 }

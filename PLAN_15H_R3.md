@@ -63,7 +63,7 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - [x] 8.2 `scripts/eval_gaze.py --matrix-calib ... --matrix-verify ...`：跨会话矩阵（误差 + 区域命中）+ 采纳规则摘要；实测 8 对：全 9 命中 5 对、≥ 8/9 命中 6 对，最差 calib_lm8 → verify_lm4（23.0% / 40.5%，3/9）。
 - [x] 8.3 CI：Windows 校验 `--status --json`（无宿主时 `{"running":false}` + 退出码 1）与标定 selftest 的 `region_hits=9/9`；Linux 基准步骤同时跑像素与几何基准（预算断言进 CI）。
 - [x] 8.4 离线回放浸泡（无相机）：`--nv12 exp_auto.nv12 1280 720 4000`（release + 真实模型）22.7 s、5.7 ms/帧、p99 8.3 ms、工作集 53.4 → 53.6 MB、私有 54.8 → 55.0 MB、4000/4000 帧有效。记入 VERIFICATION §8.7。
-- [x] 8.5 文档与发布：CHANGELOG v1.1.1、RELEASE_NOTES v1.1.1、README 基准表与迭代记录、重新出包 `dist/OpticBus-v1.1.1.zip`、标签 `v1.1.1`。
+- [x] 8.5 文档与发布：CHANGELOG v1.1.1、RELEASE_NOTES v1.1.1、README 基准表与迭代记录、重新出包 `dist/OpticBus-v1.1.1.zip`（sha256 `b666e2a70519e71ac1407706cb4281d0c07a4b49249755e45301b6db1ac20800`，`Get-FileHash` 复核）、标签 `v1.1.1`。
 
 ## 执行顺序与时间预算（累计 ~15 h）
 

@@ -67,7 +67,7 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - [x] 8.6 `eval_gaze.py --adopt-check`：在 8 对跨会话矩阵上逐候选套用采纳规则（LOTO ≥ 2 轮更好且 0 对更差）——全部 reject；base8 LOTO 区域 32/36、跨轮 59/72；最接近的 nohead k=0 仍有 2/8 对更差（区域 65/72 但规则不通过）。
 - [x] 8.7 空闲托盘宿主（不打开相机）实测 `--status --json`：`{"running":true,"modality":"Idle",...}`，退出码 0，`ConvertFrom-Json` 通过；`WM_COMMAND 2` 退出码 0，无残留进程。轨道 7.4 的离线部分完成。
 - [x] 8.8 `gaze_calib` / `pipeline` 补 4 项测试（重启保留已提交标定、非有限输入与越界目标、`set_key` 切换、无路径 commit；`camera_model` 偏移与 fx）→ 测试 155 → 159。
-- [x] 8.9 文档与发布 v1.1.2：CHANGELOG v1.1.2、RELEASE_NOTES v1.1.2、VERIFICATION §8.5/§8.8/§8.9、README 迭代记录、重新出包 `dist/OpticBus-v1.1.2.zip`、标签 `v1.1.2`。
+- [x] 8.9 文档与发布 v1.1.2：CHANGELOG v1.1.2、RELEASE_NOTES v1.1.2、VERIFICATION §8.5/§8.8/§8.9、README 迭代记录、重新出包 `dist/OpticBus-v1.1.2.zip`（sha256 `3390303abc4c4fd5d2d46595ac42f0706c6db4564e874823599efd4bcf4fbd67`，`Get-FileHash` 复核）、标签 `v1.1.2`。
 
 ## 执行顺序与时间预算（累计 ~15 h）
 

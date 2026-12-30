@@ -22,9 +22,9 @@
 
 当前只有 NV12 的 AVX2 内核；YUY2（Y0 U Y1 V）走标量回退（本机相机协商 NV12，但部分 UVC 相机只出 YUY2）。
 
-- [~] 2.1 `pixel.rs`：`crop_affine_yuy2_avx2`，与 NV12 内核同结构（16 字节窗口 + `vpshufb` + i32 双线性 + BT.601），NCHW/NHWC 两种布局。
-- [ ] 2.2 与标量逐位一致的随机化测试（≥200 组随机变换/尺寸），前置条件（monotone、窗口余量）与 NV12 相同。
-- [ ] 2.3 `benches/pixel_pipeline.rs` 增加 YUY2 基准行；README/OPTIMIZATION 记录实测 µs。
+- [x] 2.1 `pixel.rs`：`crop_affine_yuy2_avx2`，与 NV12 内核同结构（16 字节窗口 + `vpshufb` + i32 双线性 + BT.601），NCHW/NHWC 两种布局。亮度双窗口把下采样上限提到 2.666（覆盖 YuNet 2.5× 全帧裁剪）；色度双窗口硬上限 `dc <= 4`，所以 `m[0] <= 2.666`（定点 174_762），其余回退标量。
+- [x] 2.2 与标量逐位一致的随机化测试：`yuy2_avx2_matches_scalar_bit_for_bit`（7 仿射 × 5 规格，直接调用内核）+ `yuy2_avx2_matches_scalar_randomized`（4 种子 × 260 组随机帧/仿射/规格，含镜像、放大、2.666 下采样、边界钳制与标量回退）；顺带补 `nv12_avx2_matches_scalar_randomized`（4 × 260 组，下采样到 4.0×）。随机测试在 `m[0] = 2.93` 抓到色度掩码回绕，据此收紧上限。
+- [x] 2.3 `benches/pixel_pipeline.rs` 增加 YUY2 AVX2 4 行 + 紧切片标量 4 行基准；实测 Face 170 vs 501 µs、YuNet 337 vs 1096 µs、Palm 96 vs 266 µs、Hand 133 vs 377 µs（2.8–3.3×），NV12 同裁剪 148 / 295 / 81 / 117 µs；已记入 README / VERIFICATION / OPTIMIZATION / CHANGELOG v0.1.24。
 
 ## 轨道 3 — 鲁棒性测试（纯离线）
 
@@ -80,3 +80,5 @@
 ## 状态日志
 
 - 2026-12-30：计划创建；`onnx 1.24.0` 已装好，从轨道 1.1 开始。
+- 2026-12-30：轨道 1 关闭（量化负面结果，已提交 `c9cb5fd`）。
+- 2026-12-30：轨道 2 完成（v0.1.24）——YUY2 AVX2 内核 + 3 个新测试（全量 122 通过）+ 基准；随机测试抓到一个真实的色度窗口回绕 bug（`m[0] > 2.666` 时 `dc = 5` 越界），上限收到 2.666。下一步轨道 3。

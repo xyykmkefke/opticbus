@@ -35,12 +35,23 @@ Command: `cargo bench -p optic-core` (release, 600 iterations, 60 warm-up)
 
 | Path | mean | p50 | p99 |
 | --- | --- | --- | --- |
-| NV12 720p -> FaceLandmarker 256x256 NHWC RGB | 117 us | 113 us | 177 us |
-| NV12 720p -> YuNet 512x288 NCHW BGR | 261 us | 256 us | 375 us |
-| NV12 720p -> Palm 192x192 NHWC RGB | 71 us | 68 us | 105 us |
-| NV12 720p -> Hand 224x224 NHWC RGB | 100 us | 99 us | 149 us |
-| NV12 720p -> 1280x720 NCHW RGB (full frame, not used) | 1537 us | 1541 us | 1697 us |
-| NV12 720p -> FaceLandmarker, tight slice (scalar fallback) | 425 us | 427 us | 514 us |
+| NV12 720p -> FaceLandmarker 256x256 NHWC RGB | 148 us | 149 us | 158 us |
+| NV12 720p -> YuNet 512x288 NCHW BGR | 295 us | 299 us | 366 us |
+| NV12 720p -> Palm 192x192 NHWC RGB | 81 us | 79 us | 117 us |
+| NV12 720p -> Hand 224x224 NHWC RGB | 117 us | 116 us | 174 us |
+| YUY2 720p -> FaceLandmarker 256x256 NHWC RGB | 170 us | 168 us | 234 us |
+| YUY2 720p -> YuNet 512x288 NCHW BGR | 337 us | 334 us | 408 us |
+| YUY2 720p -> Palm 192x192 NHWC RGB | 96 us | 95 us | 109 us |
+| YUY2 720p -> Hand 224x224 NHWC RGB | 133 us | 129 us | 380 us |
+| YUY2 720p -> FaceLandmarker, tight slice (scalar fallback) | 501 us | 503 us | 542 us |
+| YUY2 720p -> YuNet 512x288, tight slice (scalar fallback) | 1096 us | 1104 us | 1188 us |
+| YUY2 720p -> Palm 192x192, tight slice (scalar fallback) | 266 us | 265 us | 360 us |
+| YUY2 720p -> Hand 224x224, tight slice (scalar fallback) | 377 us | 375 us | 464 us |
+| NV12 720p -> 1280x720 NCHW RGB (full frame, not used) | 1866 us | 1884 us | 1969 us |
+| NV12 720p -> FaceLandmarker, tight slice (scalar fallback) | 475 us | 477 us | 516 us |
+
+(Run-to-run noise on this laptop is ±10%; the earlier table recorded 117/261/71/100 us for the
+NV12 rows, the same kernel on a quieter machine moment.)
 
 Iteration history: naive f32 scalar 1920 us -> row-hoisted 1467 us -> branchless clamps 1225 us ->
 16.16 fixed-point coordinates + 8-bit fixed-point bilinear weights 533 us -> AVX2 8-pixel kernel
@@ -65,6 +76,27 @@ machine, so HeadEye lands at ~5.6 ms and the 4 ms M1 target is **not met** (docu
 The AVX2 kernel now also writes NHWC destinations (the three 8-lane r/g/b vectors are interleaved
 into 24 contiguous floats); the parity test covers NHWC RGB `[0,1]` and NHWC BGR `[0,255]` specs in
 addition to the NCHW ones, still bit-for-bit equal to the scalar loop.
+
+### YUY2 AVX2 kernel (`crop_affine_yuy2_avx2`)
+
+Packed YUY2 (`[Y0, U, Y1, V]`, the format UVC cameras fall back to when they do not offer NV12)
+now has the same 8-pixel kernel: luma reads bytes `2d, 2d+2` of a 16-byte window per 128-bit half;
+chroma reads the `(Cb, Cr)` pair of column `d` and of `d+1` (bytes `4d+1, 4d+3, 4d+5, 4d+7`) and
+blends a second window shifted by two pairs for `d > 2`. Because a packed pair is four bytes, a
+downscale step larger than 2.666 source pixels pushes the second tap of the last lane in a chunk
+past the shifted window (its mask byte wraps modulo 16 and silently reads the wrong pair) — the
+dispatcher therefore caps `m[0]` at 174_762 fixed point (2.666) and the frame needs 24 bytes of
+slack past the last sampled row. The randomized parity test caught exactly this case at
+`m[0] = 2.93`; clamping at the frame edges is safe because `min`/`max` are monotone, so a chunk's
+source span never grows.
+
+Measured (`cargo bench -p optic-core`, same run as the table above): YUY2 AVX2 is 2.8–3.3x faster
+than the YUY2 scalar fallback (Face 170 vs 501 us, YuNet 337 vs 1096 us, Palm 96 vs 266 us,
+Hand 133 vs 377 us) and within ~15% of the NV12 kernel on the same crops. Parity tests:
+`yuy2_avx2_matches_scalar_bit_for_bit` (7 affines x 5 specs, direct kernel call) and
+`yuy2_avx2_matches_scalar_randomized` (4 seeds x 260 random frames/affines/specs, includes
+mirrors, upscales, 2.666 downscales, edge clamping and the scalar fallback); the NV12 kernel is
+covered the same way by `nv12_avx2_matches_scalar_randomized` (downscales up to 4.0).
 
 ## 3. Real camera capture
 

@@ -2,6 +2,32 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.24 — 2026-12-30
+
+### Added
+
+- `optic-core::pixel::crop_affine_yuy2_avx2`：YUY2（`[Y0, U, Y1, V]`，UVC 相机在不出 NV12 时的回退格式）
+  的 AVX2 8 像素裁剪内核，与 NV12 内核同结构（16 字节窗口 + `vpshufb` + i32 双线性 + f32 BT.601，
+  NCHW/NHWC 与 RGB/BGR 都支持），与 `crop_affine_yuy2_scalar` 逐位一致。运行时分派条件：AVX2 可用、
+  `spec.width >= 8`、`0 <= m[0] <= 2.666`（定点 174_762）、末行之后 24 字节余量；其余走标量。
+  - 亮度用第二个窗口（右移 4 像素，`dx > 3` 混合）把下采样上限从 2.0 提到 2.666，覆盖 1280×720 →
+    YuNet 512×288（2.5×）全帧裁剪。
+  - 色度用两个窗口（`cx*4` 与 `(cx+2)*4`，`dc > 2` 混合）：窗口 B 只覆盖 `cx+2..cx+5` 对，而每条通道要
+    取本对与下一对，`dc <= 4` 是硬上限——随机化测试在 `m[0] = 2.93` 时抓到 `dc = 5` 掩码字节回绕读到
+    错误色度对，因此上限取 2.666 而不是 3.0。帧边钳制不需要额外守卫（`min`/`max` 单调，块内源跨度
+    不会超过 `3 * m[0]`）。
+- `benches/pixel_pipeline.rs`：新增 4 行 YUY2 AVX2 基准与 4 行紧切片标量回退基准。
+- 测试：`yuy2_avx2_matches_scalar_bit_for_bit`（7 仿射 × 5 规格，直接调用内核）、
+  `yuy2_avx2_matches_scalar_randomized`（4 种子 × 260 组随机帧/仿射/规格，含镜像、放大、2.666 下采样、
+  边界钳制与标量回退）、`nv12_avx2_matches_scalar_randomized`（NV12 内核同样 4 × 260 组，下采样到 4.0×）。
+
+### Verification
+
+- `cargo test --workspace`：122 个测试全部通过（原 119 + 3 个新测试）。
+- `cargo bench -p optic-core`（release，600 次迭代）：YUY2 AVX2 比标量回退快 2.8–3.3×——
+  Face 170 µs（标量 501）、YuNet 337 µs（1096）、Palm 96 µs（266）、Hand 133 µs（377）；
+  与 NV12 内核（148 / 295 / 81 / 117 µs）相差约 15% 以内。数据记入 README / VERIFICATION / OPTIMIZATION。
+
 ## v0.1.23 — 2026-12-30
 
 ### Verification

@@ -83,6 +83,111 @@ fn main() {
         report(name, samples);
     }
 
+    // YUY2 (packed [Y0, U, Y1, V]) with the same layout slack as the NV12 frame above.
+    let yuy2_stride = w * 2 + SLACK;
+    let yuy2: Vec<u8> = (0..yuy2_stride * h + SLACK)
+        .map(|i| {
+            if i >= yuy2_stride * h {
+                return 128;
+            }
+            let col = i % yuy2_stride;
+            if col >= w * 2 {
+                return 128;
+            }
+            match col % 4 {
+                0 | 2 => 16u8.wrapping_add(((i * 7 + (i / yuy2_stride) * 3) % 220) as u8),
+                1 => 128,
+                _ => 128,
+            }
+        })
+        .collect();
+    let yuy2_frame = Yuy2Frame {
+        data: &yuy2,
+        width: w,
+        height: h,
+        stride: yuy2_stride,
+    };
+    let yuy2_cases: [(&str, Roi, TensorSpec); 4] = [
+        (
+            "YUY2 720p -> FaceLandmarker 256x256 NHWC RGB",
+            face_roi,
+            TensorSpec::face_landmarker_256(),
+        ),
+        (
+            "YUY2 720p -> YuNet 512x288 NCHW BGR",
+            Roi::new(640.0, 360.0, 1280.0, 720.0),
+            TensorSpec::yunet_512x288(),
+        ),
+        (
+            "YUY2 720p -> Palm 192x192 NHWC RGB",
+            hand_roi,
+            TensorSpec::palm_192(),
+        ),
+        (
+            "YUY2 720p -> Hand 224x224 NHWC RGB",
+            hand_roi,
+            TensorSpec::hand_224(),
+        ),
+    ];
+    for (name, roi, spec) in yuy2_cases {
+        let mut buf = TensorBuffer::new(spec.len());
+        let inv = roi.inverse_affine(spec.width, spec.height);
+        for _ in 0..WARMUP {
+            crop_affine_yuy2(&yuy2_frame, &inv, &spec, buf.as_mut_slice()).unwrap();
+        }
+        let mut samples = Vec::with_capacity(ITERS);
+        for _ in 0..ITERS {
+            let t = Instant::now();
+            crop_affine_yuy2(&yuy2_frame, &inv, &spec, buf.as_mut_slice()).unwrap();
+            samples.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        report(name, samples);
+    }
+
+    // Tight YUY2 slices (no tail slack) take the scalar fallback by design.
+    let yuy2_tight = Yuy2Frame {
+        data: &yuy2[..(h - 1) * yuy2_stride + w * 2],
+        width: w,
+        height: h,
+        stride: yuy2_stride,
+    };
+    let yuy2_scalar_cases: [(&str, Roi, TensorSpec); 4] = [
+        (
+            "YUY2 720p -> FaceLandmarker (tight, scalar)",
+            face_roi,
+            TensorSpec::face_landmarker_256(),
+        ),
+        (
+            "YUY2 720p -> YuNet 512x288 (tight, scalar)",
+            Roi::new(640.0, 360.0, 1280.0, 720.0),
+            TensorSpec::yunet_512x288(),
+        ),
+        (
+            "YUY2 720p -> Palm 192x192 (tight, scalar)",
+            hand_roi,
+            TensorSpec::palm_192(),
+        ),
+        (
+            "YUY2 720p -> Hand 224x224 (tight, scalar)",
+            hand_roi,
+            TensorSpec::hand_224(),
+        ),
+    ];
+    for (name, roi, spec) in yuy2_scalar_cases {
+        let inv = roi.inverse_affine(spec.width, spec.height);
+        let mut buf = TensorBuffer::new(spec.len());
+        for _ in 0..WARMUP {
+            crop_affine_yuy2(&yuy2_tight, &inv, &spec, buf.as_mut_slice()).unwrap();
+        }
+        let mut samples = Vec::with_capacity(ITERS);
+        for _ in 0..ITERS {
+            let t = Instant::now();
+            crop_affine_yuy2(&yuy2_tight, &inv, &spec, buf.as_mut_slice()).unwrap();
+            samples.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        report(name, samples);
+    }
+
     // Full-frame 720p identity NV12 -> NV12-sized RGB tensor (worst-case scalar loop).
     let mut big = TensorBuffer::new(w * h * 3);
     let spec = TensorSpec {

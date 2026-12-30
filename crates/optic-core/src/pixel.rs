@@ -776,6 +776,9 @@ unsafe fn crop_affine_nv12_avx2(
 }
 
 /// Crop + scale + colour-convert a packed YUY2 frame into a model input tensor in one pass.
+///
+/// On x86_64 with AVX2 this dispatches to an 8-pixel vector kernel that produces the same bits
+/// as the scalar loop; see `crop_affine_yuy2_avx2` for its preconditions.
 pub fn crop_affine_yuy2(
     frame: &Yuy2Frame,
     inv: &Affine2x3,
@@ -786,6 +789,88 @@ pub fn crop_affine_yuy2(
     validate_dst(spec, dst)?;
     validate_affine(inv)?;
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        if yuy2_avx2_eligible(frame, inv, spec) {
+            // SAFETY: AVX2 is available at runtime, all slices were validated above, and the
+            // step/slack/range bounds checked here are the invariants the kernel relies on.
+            unsafe { crop_affine_yuy2_avx2(frame, inv, spec, dst) };
+            return Ok(());
+        }
+    }
+
+    crop_affine_yuy2_scalar(frame, inv, spec, dst);
+    Ok(())
+}
+
+/// True when the AVX2 YUY2 kernel may run: AVX2 present, `spec.width >= 8`, `0 <= m[0] <= 2.666`
+/// (monotone x within the two luma/chroma windows), and 24 bytes of slack past the last sampled
+/// row.
+#[cfg(target_arch = "x86_64")]
+fn yuy2_avx2_eligible(frame: &Yuy2Frame, inv: &Affine2x3, spec: &TensorSpec) -> bool {
+    let w = frame.width;
+    let h = frame.height;
+    let du = (inv.m[0] * 65536.0) as i64;
+    let data_need = (h - 1) * frame.stride + 2 * w + 24;
+    spec.width >= 8
+        && inv.m[0] >= 0.0
+        && du <= 174_762
+        && frame.data.len() >= data_need
+        && std::arch::is_x86_feature_detected!("avx2")
+}
+
+/// Sample one YUY2 pixel with integer bilinear weights (`uc` is 16.16 fixed point).
+///
+/// # Safety
+/// `x0 = uc >> 16` and the clamped chroma pair must lie inside the validated rows.
+#[inline(always)]
+unsafe fn yuy2_sample(
+    data_ptr: *const u8,
+    w: usize,
+    pairs: usize,
+    r0: usize,
+    r1: usize,
+    ify: i32,
+    fy_i: i32,
+    uc: i32,
+) -> (f32, f32, f32) {
+    let x0 = (uc >> 16) as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let fx_i = (uc >> 8) & 0xFF;
+    let ifx = 256 - fx_i;
+
+    let y00 = *data_ptr.add(r0 + x0 * 2) as i32;
+    let y01 = *data_ptr.add(r0 + x1 * 2) as i32;
+    let y10 = *data_ptr.add(r1 + x0 * 2) as i32;
+    let y11 = *data_ptr.add(r1 + x1 * 2) as i32;
+    let y_top = y00 * ifx + y01 * fx_i;
+    let y_bot = y10 * ifx + y11 * fx_i;
+    let yv = ((y_top * ify + y_bot * fy_i) >> 16) as f32;
+
+    let cuf = (uc >> 1).min(((pairs as i32) - 1) << 16);
+    let cx0 = (cuf >> 16) as usize;
+    let cx1 = (cx0 + 1).min(pairs - 1);
+    let cfx_i = (cuf >> 8) & 0xFF;
+    let icfx = 256 - cfx_i;
+    let c00 = r0 + cx0 * 4;
+    let c01 = r0 + cx1 * 4;
+    let c10 = r1 + cx0 * 4;
+    let c11 = r1 + cx1 * 4;
+    let cb_top = *data_ptr.add(c00 + 1) as i32 * icfx + *data_ptr.add(c01 + 1) as i32 * cfx_i;
+    let cb_bot = *data_ptr.add(c10 + 1) as i32 * icfx + *data_ptr.add(c11 + 1) as i32 * cfx_i;
+    let cb = ((cb_top * ify + cb_bot * fy_i) >> 16) as f32;
+    let cr_top = *data_ptr.add(c00 + 3) as i32 * icfx + *data_ptr.add(c01 + 3) as i32 * cfx_i;
+    let cr_bot = *data_ptr.add(c10 + 3) as i32 * icfx + *data_ptr.add(c11 + 3) as i32 * cfx_i;
+    let cr = ((cr_top * ify + cr_bot * fy_i) >> 16) as f32;
+    (yv, cb, cr)
+}
+
+fn crop_affine_yuy2_scalar(
+    frame: &Yuy2Frame,
+    inv: &Affine2x3,
+    spec: &TensorSpec,
+    dst: &mut [f32],
+) {
     let m = inv.m;
     let w = frame.width;
     let h = frame.height;
@@ -814,43 +899,8 @@ pub fn crop_affine_yuy2(
         let mut uf = fixed16(m[1] * yf + m[2], max_u);
         for x in 0..spec.width {
             let uc = uf.max(0).min((w as i64 - 1) << 16) as i32;
-            let x0 = (uc >> 16) as usize;
-            let x1 = (x0 + 1).min(w - 1);
-            let fx_i = (uc >> 8) & 0xFF;
-            let ifx = 256 - fx_i;
-
             // SAFETY: validated stride/dimensions, clamped indices.
-            let (yv, cb, cr) = unsafe {
-                let y00 = *data_ptr.add(r0 + x0 * 2) as i32;
-                let y01 = *data_ptr.add(r0 + x1 * 2) as i32;
-                let y10 = *data_ptr.add(r1 + x0 * 2) as i32;
-                let y11 = *data_ptr.add(r1 + x1 * 2) as i32;
-                let y_top = y00 * ifx + y01 * fx_i;
-                let y_bot = y10 * ifx + y11 * fx_i;
-                let yv = ((y_top * ify + y_bot * fy_i) >> 16) as f32;
-
-                let cuf = (uc >> 1).min(((pairs as i32) - 1) << 16);
-                let cx0 = (cuf >> 16) as usize;
-                let cx1 = (cx0 + 1).min(pairs - 1);
-                let cfx_i = (cuf >> 8) & 0xFF;
-                let icfx = 256 - cfx_i;
-                let c00 = r0 + cx0 * 4;
-                let c01 = r0 + cx1 * 4;
-                let c10 = r1 + cx0 * 4;
-                let c11 = r1 + cx1 * 4;
-                let cb_top =
-                    *data_ptr.add(c00 + 1) as i32 * icfx + *data_ptr.add(c01 + 1) as i32 * cfx_i;
-                let cb_bot =
-                    *data_ptr.add(c10 + 1) as i32 * icfx + *data_ptr.add(c11 + 1) as i32 * cfx_i;
-                let cb = ((cb_top * ify + cb_bot * fy_i) >> 16) as f32;
-                let cr_top =
-                    *data_ptr.add(c00 + 3) as i32 * icfx + *data_ptr.add(c01 + 3) as i32 * cfx_i;
-                let cr_bot =
-                    *data_ptr.add(c10 + 3) as i32 * icfx + *data_ptr.add(c11 + 3) as i32 * cfx_i;
-                let cr = ((cr_top * ify + cr_bot * fy_i) >> 16) as f32;
-                (yv, cb, cr)
-            };
-
+            let (yv, cb, cr) = unsafe { yuy2_sample(data_ptr, w, pairs, r0, r1, ify, fy_i, uc) };
             write_rgb(
                 dst,
                 nchw,
@@ -865,7 +915,385 @@ pub fn crop_affine_yuy2(
             uf += du_fixed;
         }
     }
-    Ok(())
+}
+
+/// AVX2 YUY2 crop for NCHW and NHWC destinations: eight destination pixels per iteration.
+///
+/// Packed YUY2 stores `[Y0, U, Y1, V]` per pixel pair, so luma byte `2*x` holds pixel `x` and
+/// the `(Cb, Cr)` pair of chroma column `cx` sits at `4*cx + 1` / `4*cx + 3`. Each 128-bit half
+/// builds a `vpshufb` mask from the per-lane source offsets: luma reads bytes `[2d, 2d+2]` of
+/// one 16-byte window; chroma reads `[4d+1, 4d+3, 4d+5, 4d+7]` and, because a downscale step of
+/// up to two source pixels can push `d` past 3 pairs, also shuffles a second window shifted by
+/// two pairs and blends per lane. The integer bilinear and `f32` BT.601 math is identical to the
+/// scalar reference, so both paths are bit-for-bit equal.
+///
+/// Luma reads a second 16-byte window four pixels further right and blends on `dx > 3`, so a
+/// downscale step of up to 2.66 source pixels still stays inside the two windows; chroma covers
+/// pair offsets up to 4 (window B holds pairs `cx+2..cx+5`, and a lane needs both its own pair
+/// and the next one), which is what caps the step at 2.66.
+///
+/// The dispatcher only selects this path when `m[0] >= 0` (monotone x), `m[0] <= 2.666` (fixed
+/// point 174_762), `spec.width >= 8`, and the frame has 24 bytes of slack past the last sampled
+/// row; everything else falls back to the scalar kernel. Edge clamping is safe: `min`/`max`
+/// clamping is monotone, so a chunk's source span never grows past `3 * m[0]` pixels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn crop_affine_yuy2_avx2(
+    frame: &Yuy2Frame,
+    inv: &Affine2x3,
+    spec: &TensorSpec,
+    dst: &mut [f32],
+) {
+    use core::arch::x86_64::*;
+
+    let m = inv.m;
+    let w = frame.width;
+    let h = frame.height;
+    let pairs = w / 2;
+    let max_u = (w - 1) as f32;
+    let max_v = (h - 1) as f32;
+    let data_ptr = frame.data.as_ptr();
+
+    let nchw = spec.layout == TensorLayout::Nchw;
+    let bgr = spec.order == ColorOrder::Bgr;
+    let scale = if spec.unit_range { 1.0 / 255.0 } else { 1.0 };
+    let plane = spec.width * spec.height;
+    let dst_w = spec.width;
+    let du_fixed = (m[0] * 65536.0) as i64;
+    let max_uc = ((w as i64 - 1) << 16) as i32;
+    let max_cuf = (((pairs as i64) - 1) << 16) as i32;
+
+    let v_255 = _mm256_set1_ps(255.0);
+    let v_zero = _mm256_setzero_ps();
+    let v_16 = _mm256_set1_ps(16.0);
+    let v_128 = _mm256_set1_ps(128.0);
+    let v_yk = _mm256_set1_ps(255.0 / 219.0);
+    let v_ck = _mm256_set1_ps(255.0 / 224.0);
+    let v_rv = _mm256_set1_ps(1.402);
+    let v_gu = _mm256_set1_ps(0.344_136);
+    let v_gv = _mm256_set1_ps(0.714_136);
+    let v_bu = _mm256_set1_ps(1.772);
+    let v_scale = _mm256_set1_ps(scale);
+    let v_256 = _mm256_set1_epi32(256);
+    let v_ff = _mm256_set1_epi32(0xFF);
+    let v_ffff = _mm256_set1_epi32(0xFFFF);
+    let v_zero_i = _mm256_setzero_si256();
+    let v_max_uc = _mm256_set1_epi32(max_uc);
+    let v_max_cuf = _mm256_set1_epi32(max_cuf);
+    let v_max_x = _mm256_set1_epi32(w as i32 - 1);
+    let v_max_cx = _mm256_set1_epi32(pairs as i32 - 1);
+    let v_lane = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+    let v_k = _mm256_mullo_epi32(
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+        _mm256_set1_epi32(du_fixed as i32),
+    );
+    let v_du8 = _mm256_set1_epi32((du_fixed * 8) as i32);
+    let v_y_mul = _mm256_set1_epi32(0x0202);
+    let v_y_add = _mm256_set1_epi32(0x0200);
+    let v_y_shift = _mm256_set1_epi32(0x0808);
+    let v_three = _mm256_set1_epi32(3);
+    let v_c_mul = _mm256_set1_epi32(0x0404_0404);
+    let v_c_add = _mm256_set1_epi32(0x0705_0301);
+    let v_c_shift = _mm256_set1_epi32(0x0808_0808);
+    let v_two = _mm256_set1_epi32(2);
+    let v_rep16 = _mm256_set1_epi32(0x0001_0001);
+
+    let dst_ptr = dst.as_mut_ptr();
+    let chunks = spec.width / 8;
+
+    for y in 0..spec.height {
+        let yf = y as f32;
+        let vf = fixed16(m[4] * yf + m[5], max_v);
+        let y0 = (vf >> 16) as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy_i = ((vf >> 8) & 0xFF) as i32;
+        let ify = 256 - fy_i;
+        let r0 = y0 * frame.stride;
+        let r1 = y1 * frame.stride;
+
+        let v_ify = _mm256_set1_epi32(ify);
+        let v_fy = _mm256_set1_epi32(fy_i);
+
+        let uf_base = fixed16(m[1] * yf + m[2], max_u);
+        let uf_end = uf_base + ((dst_w - 1) as i64) * du_fixed;
+        let row_off = y * dst_w;
+
+        if uf_base.abs() >= (1 << 30) || uf_end.abs() >= (1 << 30) {
+            let mut uf = uf_base;
+            for x in 0..spec.width {
+                let uc = uf.max(0).min(max_uc as i64) as i32;
+                // SAFETY: `uc` is clamped to the frame width; rows fit the validated frame.
+                let (yv, cb, cr) =
+                    yuy2_sample(data_ptr, w, pairs, r0, r1, ify, fy_i, uc);
+                write_rgb(
+                    dst,
+                    nchw,
+                    bgr,
+                    scale,
+                    plane,
+                    dst_w,
+                    x,
+                    y,
+                    yuv_to_rgb(yv, cb, cr),
+                );
+                uf += du_fixed;
+            }
+            continue;
+        }
+
+        let mut v_uf = _mm256_set1_epi32(uf_base as i32);
+
+        for c in 0..chunks {
+            let x = c * 8;
+            let t = _mm256_add_epi32(v_uf, v_k);
+            v_uf = _mm256_add_epi32(v_uf, v_du8);
+            let uc = _mm256_min_epi32(_mm256_max_epi32(t, v_zero_i), v_max_uc);
+
+            let x0 = _mm256_srli_epi32(uc, 16);
+            let fx = _mm256_and_si256(_mm256_srli_epi32(uc, 8), v_ff);
+            let ifx = _mm256_sub_epi32(v_256, fx);
+            let m_last = _mm256_cmpeq_epi32(x0, v_max_x);
+
+            let cuf = _mm256_min_epi32(_mm256_srli_epi32(uc, 1), v_max_cuf);
+            let cx0 = _mm256_srli_epi32(cuf, 16);
+            let cfx = _mm256_and_si256(_mm256_srli_epi32(cuf, 8), v_ff);
+            let icfx = _mm256_sub_epi32(v_256, cfx);
+            let m_last_c = _mm256_cmpeq_epi32(cx0, v_max_cx);
+
+            let x_base = _mm256_permutevar8x32_epi32(x0, v_lane);
+            let dx = _mm256_sub_epi32(x0, x_base);
+            let mask_y = _mm256_add_epi32(_mm256_mullo_epi32(dx, v_y_mul), v_y_add);
+            let mask_yb = _mm256_sub_epi32(mask_y, v_y_shift);
+            let m_use_yb = _mm256_cmpgt_epi32(dx, v_three);
+            let c_base = _mm256_permutevar8x32_epi32(cx0, v_lane);
+            let dc = _mm256_sub_epi32(cx0, c_base);
+            let mask_c = _mm256_add_epi32(_mm256_mullo_epi32(dc, v_c_mul), v_c_add);
+            let mask_cb = _mm256_sub_epi32(mask_c, v_c_shift);
+            let m_use_b = _mm256_cmpgt_epi32(dc, v_two);
+
+            let x_lo = _mm_cvtsi128_si32(_mm256_castsi256_si128(x0)) as usize;
+            let x_hi = _mm_cvtsi128_si32(_mm256_extracti128_si256(x0, 1)) as usize;
+            let cx_lo = _mm_cvtsi128_si32(_mm256_castsi256_si128(cx0)) as usize;
+            let cx_hi = _mm_cvtsi128_si32(_mm256_extracti128_si256(cx0, 1)) as usize;
+
+            // SAFETY: the dispatcher guarantees 24 bytes of slack past the last sampled row, so
+            // every 16-byte window (luma at 2*x and 2*(x+4), chroma at 4*cx and 4*(cx+2)) stays
+            // in the slice.
+            let (s0, s1) = unsafe {
+                (
+                    _mm256_inserti128_si256(
+                        _mm256_castsi128_si256(_mm_loadu_si128(
+                            data_ptr.add(r0 + x_lo * 2) as *const __m128i
+                        )),
+                        _mm_loadu_si128(data_ptr.add(r0 + x_hi * 2) as *const __m128i),
+                        1,
+                    ),
+                    _mm256_inserti128_si256(
+                        _mm256_castsi128_si256(_mm_loadu_si128(
+                            data_ptr.add(r1 + x_lo * 2) as *const __m128i
+                        )),
+                        _mm_loadu_si128(data_ptr.add(r1 + x_hi * 2) as *const __m128i),
+                        1,
+                    ),
+                )
+            };
+            let (s0b, s1b) = unsafe {
+                (
+                    _mm256_inserti128_si256(
+                        _mm256_castsi128_si256(_mm_loadu_si128(
+                            data_ptr.add(r0 + (x_lo + 4) * 2) as *const __m128i
+                        )),
+                        _mm_loadu_si128(data_ptr.add(r0 + (x_hi + 4) * 2) as *const __m128i),
+                        1,
+                    ),
+                    _mm256_inserti128_si256(
+                        _mm256_castsi128_si256(_mm_loadu_si128(
+                            data_ptr.add(r1 + (x_lo + 4) * 2) as *const __m128i
+                        )),
+                        _mm_loadu_si128(data_ptr.add(r1 + (x_hi + 4) * 2) as *const __m128i),
+                        1,
+                    ),
+                )
+            };
+            let w0 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(s0, mask_y),
+                _mm256_shuffle_epi8(s0b, mask_yb),
+                m_use_yb,
+            );
+            let w1 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(s1, mask_y),
+                _mm256_shuffle_epi8(s1b, mask_yb),
+                m_use_yb,
+            );
+            let y00 = _mm256_and_si256(w0, v_ff);
+            let y01 = _mm256_and_si256(_mm256_srli_epi32(w0, 8), v_ff);
+            let y10 = _mm256_and_si256(w1, v_ff);
+            let y11 = _mm256_and_si256(_mm256_srli_epi32(w1, 8), v_ff);
+            let y01 = _mm256_blendv_epi8(y01, y00, m_last);
+            let y11 = _mm256_blendv_epi8(y11, y10, m_last);
+
+            let (q0a, q0b, q1a, q1b) = unsafe {
+                (
+                    _mm256_shuffle_epi8(
+                        _mm256_inserti128_si256(
+                            _mm256_castsi128_si256(_mm_loadu_si128(
+                                data_ptr.add(r0 + cx_lo * 4) as *const __m128i
+                            )),
+                            _mm_loadu_si128(data_ptr.add(r0 + cx_hi * 4) as *const __m128i),
+                            1,
+                        ),
+                        mask_c,
+                    ),
+                    _mm256_shuffle_epi8(
+                        _mm256_inserti128_si256(
+                            _mm256_castsi128_si256(_mm_loadu_si128(
+                                data_ptr.add(r0 + (cx_lo + 2) * 4) as *const __m128i
+                            )),
+                            _mm_loadu_si128(data_ptr.add(r0 + (cx_hi + 2) * 4) as *const __m128i),
+                            1,
+                        ),
+                        mask_cb,
+                    ),
+                    _mm256_shuffle_epi8(
+                        _mm256_inserti128_si256(
+                            _mm256_castsi128_si256(_mm_loadu_si128(
+                                data_ptr.add(r1 + cx_lo * 4) as *const __m128i
+                            )),
+                            _mm_loadu_si128(data_ptr.add(r1 + cx_hi * 4) as *const __m128i),
+                            1,
+                        ),
+                        mask_c,
+                    ),
+                    _mm256_shuffle_epi8(
+                        _mm256_inserti128_si256(
+                            _mm256_castsi128_si256(_mm_loadu_si128(
+                                data_ptr.add(r1 + (cx_lo + 2) * 4) as *const __m128i
+                            )),
+                            _mm_loadu_si128(data_ptr.add(r1 + (cx_hi + 2) * 4) as *const __m128i),
+                            1,
+                        ),
+                        mask_cb,
+                    ),
+                )
+            };
+            let q0 = _mm256_blendv_epi8(q0a, q0b, m_use_b);
+            let q1 = _mm256_blendv_epi8(q1a, q1b, m_use_b);
+            let q0 = _mm256_blendv_epi8(
+                q0,
+                _mm256_mullo_epi32(_mm256_and_si256(q0, v_ffff), v_rep16),
+                m_last_c,
+            );
+            let q1 = _mm256_blendv_epi8(
+                q1,
+                _mm256_mullo_epi32(_mm256_and_si256(q1, v_ffff), v_rep16),
+                m_last_c,
+            );
+
+            let cb00 = _mm256_and_si256(q0, v_ff);
+            let cr00 = _mm256_and_si256(_mm256_srli_epi32(q0, 8), v_ff);
+            let cb01 = _mm256_and_si256(_mm256_srli_epi32(q0, 16), v_ff);
+            let cr01 = _mm256_srli_epi32(q0, 24);
+            let cb10 = _mm256_and_si256(q1, v_ff);
+            let cr10 = _mm256_and_si256(_mm256_srli_epi32(q1, 8), v_ff);
+            let cb11 = _mm256_and_si256(_mm256_srli_epi32(q1, 16), v_ff);
+            let cr11 = _mm256_srli_epi32(q1, 24);
+
+            let y_top = _mm256_add_epi32(_mm256_mullo_epi32(y00, ifx), _mm256_mullo_epi32(y01, fx));
+            let y_bot = _mm256_add_epi32(_mm256_mullo_epi32(y10, ifx), _mm256_mullo_epi32(y11, fx));
+            let yv_i = _mm256_srai_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(y_top, v_ify),
+                    _mm256_mullo_epi32(y_bot, v_fy),
+                ),
+                16,
+            );
+            let yv = _mm256_cvtepi32_ps(yv_i);
+
+            let cb_top =
+                _mm256_add_epi32(_mm256_mullo_epi32(cb00, icfx), _mm256_mullo_epi32(cb01, cfx));
+            let cb_bot =
+                _mm256_add_epi32(_mm256_mullo_epi32(cb10, icfx), _mm256_mullo_epi32(cb11, cfx));
+            let cb_i = _mm256_srai_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(cb_top, v_ify),
+                    _mm256_mullo_epi32(cb_bot, v_fy),
+                ),
+                16,
+            );
+            let cb = _mm256_cvtepi32_ps(cb_i);
+
+            let cr_top =
+                _mm256_add_epi32(_mm256_mullo_epi32(cr00, icfx), _mm256_mullo_epi32(cr01, cfx));
+            let cr_bot =
+                _mm256_add_epi32(_mm256_mullo_epi32(cr10, icfx), _mm256_mullo_epi32(cr11, cfx));
+            let cr_i = _mm256_srai_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(cr_top, v_ify),
+                    _mm256_mullo_epi32(cr_bot, v_fy),
+                ),
+                16,
+            );
+            let cr = _mm256_cvtepi32_ps(cr_i);
+
+            let yf_v = _mm256_mul_ps(_mm256_sub_ps(yv, v_16), v_yk);
+            let u_v = _mm256_mul_ps(_mm256_sub_ps(cb, v_128), v_ck);
+            let v_v = _mm256_mul_ps(_mm256_sub_ps(cr, v_128), v_ck);
+
+            let mut r = _mm256_add_ps(yf_v, _mm256_mul_ps(v_rv, v_v));
+            let g = _mm256_sub_ps(
+                _mm256_sub_ps(yf_v, _mm256_mul_ps(v_gu, u_v)),
+                _mm256_mul_ps(v_gv, v_v),
+            );
+            let mut b = _mm256_add_ps(yf_v, _mm256_mul_ps(v_bu, u_v));
+
+            r = _mm256_mul_ps(_mm256_max_ps(_mm256_min_ps(r, v_255), v_zero), v_scale);
+            let g = _mm256_mul_ps(_mm256_max_ps(_mm256_min_ps(g, v_255), v_zero), v_scale);
+            b = _mm256_mul_ps(_mm256_max_ps(_mm256_min_ps(b, v_255), v_zero), v_scale);
+
+            if bgr {
+                core::mem::swap(&mut r, &mut b);
+            }
+
+            let idx = row_off + x;
+            if nchw {
+                _mm256_storeu_ps(dst_ptr.add(idx), r);
+                _mm256_storeu_ps(dst_ptr.add(plane + idx), g);
+                _mm256_storeu_ps(dst_ptr.add(2 * plane + idx), b);
+            } else {
+                let mut rr = [0.0f32; 8];
+                let mut gg = [0.0f32; 8];
+                let mut bb = [0.0f32; 8];
+                _mm256_storeu_ps(rr.as_mut_ptr(), r);
+                _mm256_storeu_ps(gg.as_mut_ptr(), g);
+                _mm256_storeu_ps(bb.as_mut_ptr(), b);
+                let o = idx * 3;
+                for i in 0..8 {
+                    *dst_ptr.add(o + i * 3) = rr[i];
+                    *dst_ptr.add(o + i * 3 + 1) = gg[i];
+                    *dst_ptr.add(o + i * 3 + 2) = bb[i];
+                }
+            }
+        }
+
+        let tail = chunks * 8;
+        for x in tail..spec.width {
+            let uf = uf_base + (x as i64) * du_fixed;
+            let uc = uf.max(0).min(max_uc as i64) as i32;
+            // SAFETY: `uc` is clamped to the frame width; rows fit the validated frame.
+            let (yv, cb, cr) = yuy2_sample(data_ptr, w, pairs, r0, r1, ify, fy_i, uc);
+            write_rgb(
+                dst,
+                nchw,
+                bgr,
+                scale,
+                plane,
+                dst_w,
+                x,
+                y,
+                yuv_to_rgb(yv, cb, cr),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1218,5 +1646,318 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn yuy2_avx2_matches_scalar_bit_for_bit() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let (w, h) = (96usize, 64usize);
+        let stride = w * 2 + 8;
+        // Packed [Y0, U, Y1, V] with 32 bytes of slack past the last row for the 16-byte windows.
+        let data: Vec<u8> = (0..stride * h + 32)
+            .map(|i| {
+                if i >= stride * h {
+                    return 0;
+                }
+                let col = (i % stride) as usize;
+                if col >= w * 2 {
+                    return 128;
+                }
+                let pair_byte = col % 4;
+                if pair_byte == 0 || pair_byte == 2 {
+                    16 + ((i * 29 + (i / stride) * 13) % 220) as u8
+                } else if pair_byte == 1 {
+                    64 + ((i * 5) % 128) as u8
+                } else {
+                    192 - ((i * 3) % 120) as u8
+                }
+            })
+            .collect();
+        let frame = Yuy2Frame {
+            data: &data,
+            width: w,
+            height: h,
+            stride,
+        };
+
+        let c = 0.8f32;
+        let s = 0.6f32;
+        let affines = [
+            Affine2x3 {
+                m: [c, -s, 8.0, s, c, 12.0],
+            },
+            Affine2x3 {
+                m: [1.6, 0.0, 10.0, 0.0, 1.6, 6.0],
+            },
+            Affine2x3 {
+                m: [-1.4, 0.0, 70.0, 0.0, 1.4, 4.0],
+            },
+            Affine2x3 {
+                m: [2.5, 0.0, 3.0, 0.0, 2.5, 3.0],
+            },
+            Affine2x3 {
+                m: [3.0, 0.0, 0.0, 0.0, 3.0, 0.0],
+            },
+            Affine2x3 {
+                m: [3.4, 0.0, 0.0, 0.0, 3.4, 0.0],
+            },
+            Affine2x3::IDENTITY,
+        ];
+        let specs = [
+            TensorSpec {
+                width: 37,
+                height: 29,
+                layout: TensorLayout::Nchw,
+                order: ColorOrder::Rgb,
+                unit_range: true,
+            },
+            TensorSpec {
+                width: 37,
+                height: 29,
+                layout: TensorLayout::Nchw,
+                order: ColorOrder::Bgr,
+                unit_range: false,
+            },
+            TensorSpec {
+                width: 64,
+                height: 48,
+                layout: TensorLayout::Nchw,
+                order: ColorOrder::Rgb,
+                unit_range: false,
+            },
+            TensorSpec {
+                width: 37,
+                height: 29,
+                layout: TensorLayout::Nhwc,
+                order: ColorOrder::Rgb,
+                unit_range: true,
+            },
+            TensorSpec {
+                width: 64,
+                height: 48,
+                layout: TensorLayout::Nhwc,
+                order: ColorOrder::Bgr,
+                unit_range: false,
+            },
+        ];
+
+        let mut avx2_cases = 0usize;
+        for inv in &affines {
+            for spec in &specs {
+                let mut fast = vec![0.0f32; spec.len()];
+                let mut scalar = vec![0.0f32; spec.len()];
+                crop_affine_yuy2(&frame, inv, spec, &mut fast).unwrap();
+                crop_affine_yuy2_scalar(&frame, inv, spec, &mut scalar);
+                for (i, (a, b)) in fast.iter().zip(scalar.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "lane {i} (m0={}): avx2={a} scalar={b}",
+                        inv.m[0]
+                    );
+                }
+                if yuy2_avx2_eligible(&frame, inv, spec) {
+                    let mut direct = vec![0.0f32; spec.len()];
+                    unsafe { crop_affine_yuy2_avx2(&frame, inv, spec, &mut direct) };
+                    for (a, b) in direct.iter().zip(scalar.iter()) {
+                        assert_eq!(a.to_bits(), b.to_bits(), "direct kernel m0={}", inv.m[0]);
+                    }
+                    avx2_cases += 1;
+                }
+            }
+        }
+        assert!(avx2_cases >= 15, "expected AVX2 coverage, got {avx2_cases}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn yuy2_avx2_matches_scalar_randomized() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut avx2_cases = 0usize;
+        let mut scalar_cases = 0usize;
+        for seed in [0x9E37_79B9_7F4A_7C15u64, 0x1234_5678_9ABC_DEF1, 0xDEAD_BEEF_CAFE_F00D, 0x0F1E_2D3C_4B5A_6978] {
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..260 {
+            let w = 16 + 2 * (next() % 60) as usize;
+            let h = 8 + (next() % 56) as usize;
+            let row_pad = (next() % 24) as usize;
+            let stride = w * 2 + row_pad;
+            let tail = (next() % 48) as usize;
+            let data: Vec<u8> = (0..stride * h + tail).map(|_| (next() & 0xFF) as u8).collect();
+            let frame = Yuy2Frame {
+                data: &data,
+                width: w,
+                height: h,
+                stride,
+            };
+
+            let tw = 8 + (next() % 72) as usize;
+            let th = 1 + (next() % 48) as usize;
+            let layout = if next() & 1 == 0 {
+                TensorLayout::Nchw
+            } else {
+                TensorLayout::Nhwc
+            };
+            let order = if next() & 1 == 0 {
+                ColorOrder::Rgb
+            } else {
+                ColorOrder::Bgr
+            };
+            let spec = TensorSpec {
+                width: tw,
+                height: th,
+                layout,
+                order,
+                unit_range: next() & 1 == 0,
+            };
+
+            // Scale spans mirrors, identity, upscales and downscales up to 3.0.
+            let m0 = -1.5 + 4.5 * ((next() % 1000) as f32 / 1000.0);
+            let m1 = ((next() % 401) as f32 / 1000.0 - 0.2) * m0.abs().max(0.5);
+            let m2 = ((next() % 1000) as f32 / 1000.0) * w as f32 - tw as f32 * m0 * 0.5;
+            let m5 = ((next() % 1000) as f32 / 1000.0) * h as f32 - th as f32 * m0 * 0.5;
+            let inv = Affine2x3 {
+                m: [m0, m1, m2, -m1, m0, m5],
+            };
+
+            let mut fast = vec![0.0f32; spec.len()];
+            let mut scalar = vec![0.0f32; spec.len()];
+            crop_affine_yuy2(&frame, &inv, &spec, &mut fast).unwrap();
+            crop_affine_yuy2_scalar(&frame, &inv, &spec, &mut scalar);
+            for (i, (a, b)) in fast.iter().zip(scalar.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "case lane {i} (m0={m0}, w={w}, h={h}, stride={stride}, tail={tail}, \
+                     tw={tw}, th={th}): fast={a} scalar={b}"
+                );
+            }
+
+            if yuy2_avx2_eligible(&frame, &inv, &spec) {
+                let mut direct = vec![0.0f32; spec.len()];
+                unsafe { crop_affine_yuy2_avx2(&frame, &inv, &spec, &mut direct) };
+                for (a, b) in direct.iter().zip(scalar.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "direct kernel m0={m0}");
+                }
+                avx2_cases += 1;
+            } else {
+                scalar_cases += 1;
+            }
+        }
+        }
+        assert!(avx2_cases >= 160, "expected AVX2 coverage, got {avx2_cases}");
+        assert!(scalar_cases >= 160, "expected fallback coverage, got {scalar_cases}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn nv12_avx2_matches_scalar_randomized() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut avx2_cases = 0usize;
+        let mut scalar_cases = 0usize;
+        for seed in [
+            0x9E37_79B9_7F4A_7C15u64,
+            0x1234_5678_9ABC_DEF1,
+            0xDEAD_BEEF_CAFE_F00D,
+            0x0F1E_2D3C_4B5A_6978,
+        ] {
+            let mut state = seed;
+            let mut next = move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as u32
+            };
+            for _ in 0..260 {
+                let w = 16 + 2 * (next() % 60) as usize;
+                let h = 8 + 2 * (next() % 28) as usize;
+                let y_stride = w + (next() % 24) as usize;
+                let uv_stride = w + (next() % 24) as usize;
+                let tail = (next() % 48) as usize;
+                let y: Vec<u8> = (0..y_stride * h + tail).map(|_| (next() & 0xFF) as u8).collect();
+                let uv: Vec<u8> = (0..uv_stride * (h / 2) + tail)
+                    .map(|_| (next() & 0xFF) as u8)
+                    .collect();
+                let frame = Nv12Frame {
+                    y: &y,
+                    uv: &uv,
+                    width: w,
+                    height: h,
+                    y_stride,
+                    uv_stride,
+                };
+
+                let tw = 8 + (next() % 72) as usize;
+                let th = 1 + (next() % 48) as usize;
+                let layout = if next() & 1 == 0 {
+                    TensorLayout::Nchw
+                } else {
+                    TensorLayout::Nhwc
+                };
+                let order = if next() & 1 == 0 {
+                    ColorOrder::Rgb
+                } else {
+                    ColorOrder::Bgr
+                };
+                let spec = TensorSpec {
+                    width: tw,
+                    height: th,
+                    layout,
+                    order,
+                    unit_range: next() & 1 == 0,
+                };
+
+                // Scale spans mirrors, identity, upscales and downscales up to 4.0.
+                let m0 = -1.5 + 5.5 * ((next() % 1000) as f32 / 1000.0);
+                let m1 = ((next() % 401) as f32 / 1000.0 - 0.2) * m0.abs().max(0.5);
+                let m2 = ((next() % 1000) as f32 / 1000.0) * w as f32 - tw as f32 * m0 * 0.5;
+                let m5 = ((next() % 1000) as f32 / 1000.0) * h as f32 - th as f32 * m0 * 0.5;
+                let inv = Affine2x3 {
+                    m: [m0, m1, m2, -m1, m0, m5],
+                };
+
+                let mut fast = vec![0.0f32; spec.len()];
+                let mut scalar = vec![0.0f32; spec.len()];
+                crop_affine_nv12(&frame, &inv, &spec, &mut fast).unwrap();
+                crop_affine_nv12_scalar(&frame, &inv, &spec, &mut scalar);
+                for (i, (a, b)) in fast.iter().zip(scalar.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "nv12 lane {i} (m0={m0}, w={w}, h={h}, y_stride={y_stride}, \
+                         uv_stride={uv_stride}, tail={tail}, tw={tw}, th={th}): fast={a} scalar={b}"
+                    );
+                }
+
+                let du = (m0 * 65536.0) as i64;
+                let y_need = (h - 1) * y_stride + w + 15;
+                let uv_need = (h / 2 - 1) * uv_stride + w + 14;
+                if m0 >= 0.0 && du <= 262_144 && y.len() >= y_need && uv.len() >= uv_need {
+                    let mut direct = vec![0.0f32; spec.len()];
+                    unsafe { crop_affine_nv12_avx2(&frame, &inv, &spec, &mut direct) };
+                    for (a, b) in direct.iter().zip(scalar.iter()) {
+                        assert_eq!(a.to_bits(), b.to_bits(), "nv12 direct kernel m0={m0}");
+                    }
+                    avx2_cases += 1;
+                } else {
+                    scalar_cases += 1;
+                }
+            }
+        }
+        assert!(avx2_cases >= 160, "expected AVX2 coverage, got {avx2_cases}");
+        assert!(scalar_cases >= 160, "expected fallback coverage, got {scalar_cases}");
     }
 }

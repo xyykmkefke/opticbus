@@ -39,6 +39,29 @@ variants measured badly on this CPU:
   Hand 224x224 100 us, full 720p frame 1537 us; real UVC 60 fps stream 127.5-133.3 us mean over 120
   frames (256x256 ROI) and 213-304 us on frames that crop the full frame for YuNet.
 
+### P0-1b. YUY2 AVX2 crop kernel — DONE (scalar 266-1096 us -> 96-337 us, 2.8-3.3x)
+Shipped as `crop_affine_yuy2_avx2` (v0.1.24), same structure as the NV12 kernel for packed
+`[Y0, U, Y1, V]` frames (the fallback format UVC cameras negotiate when they do not offer NV12).
+- Luma: one 16-byte window per 128-bit half, mask `dx * 0x0202 + 0x0200` reads bytes `2d, 2d+2`; a
+  second window four pixels right (`mask - 0x0808`, blended on `dx > 3`) extends the step from
+  2.0 to 2.666 so the full-frame YuNet crop (1280x720 -> 512x288, `m[0] = 2.5`) stays on AVX2
+  (YuNet row went 1092 us scalar -> 337 us).
+- Chroma: two windows per half — `cx * 4` with `dc * 0x04040404 + 0x07050301`, and `(cx + 2) * 4`
+  with `mask - 0x08080808` blended on `dc > 2`. Window B holds pairs `cx+2..cx+5` and a lane needs
+  its own pair and the next one, so `dc <= 4` is the hard bound; that caps `m[0]` at 2.666 fixed
+  point 174_762. The randomized parity test caught a `m[0] = 2.93` case where `dc = 5` wrapped the
+  mask byte modulo 16 and read the wrong pair — this is why the cap is not 3.0.
+- Edge clamping needs no guard: `min`/`max` clamping is monotone, so a chunk's source span never
+  grows past `3 * m[0]` pixels (the same argument holds for the NV12 kernel, confirmed by the new
+  randomized NV12 test up to `m[0] = 4.0`).
+- Measured (`cargo bench -p optic-core`, v0.1.24 run): Face 170 us (scalar 501), YuNet 337 us
+  (scalar 1096), Palm 96 us (scalar 266), Hand 133 us (scalar 377); within ~15% of NV12
+  (148 / 295 / 81 / 117 us). Tests: `yuy2_avx2_matches_scalar_bit_for_bit` (7 affines x 5 specs,
+  direct kernel calls) and `yuy2_avx2_matches_scalar_randomized` (4 seeds x 260 cases), both
+  asserting raw `f32` bit equality against `crop_affine_yuy2_scalar`.
+
+### P0-2. ORT session configuration — DONE, measured with the real models (ORT 1.20.24)
+
 ### P0-2. ORT session configuration — DONE, measured with the real models (ORT 1.20.24)
 - `ort_backend.rs` (`--features ort-backend`; the host enables it, so `optic-host` always builds
   with it) builds sessions with `with_intra_threads(4)` (`OPTIC_ORT_INTRA` overrides),

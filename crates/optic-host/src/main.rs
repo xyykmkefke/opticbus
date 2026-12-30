@@ -115,6 +115,10 @@ fn request(op: ControlOp, modality: Modality, lease_id: u64) -> ControlRequest {
 fn start_services() -> Result<(Arc<HostState>, Arc<AtomicBool>), String> {
     let mailbox = SharedMailbox::create(SHM_NAME).map_err(|e| format!("shm: {e}"))?;
     let state = Arc::new(HostState::new(mailbox, 2_000_000));
+    state.configure_calibration(
+        optic_host::calibration_store::CalibrationStore::default_path(),
+        optic_host::calibration_store::device_key("", 0),
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let st = Arc::clone(&state);
     let sp = Arc::clone(&stop);
@@ -164,6 +168,90 @@ fn run_selftest() -> Result<(), String> {
         return Err("release did not return to Idle".into());
     }
     println!("selftest ok: lease acquire/publish/read/release");
+
+    // Gaze calibration round-trip over the real pipe: 5 samples -> commit -> active -> clear.
+    let calib_dir = std::env::temp_dir().join(format!(
+        "opticbus_selftest_calib_{}",
+        std::process::id()
+    ));
+    let calib_path = calib_dir.join("calibration.bin");
+    let _ = std::fs::remove_dir_all(&calib_dir);
+    state.configure_calibration(
+        Some(calib_path.clone()),
+        optic_host::calibration_store::device_key("selftest", 0),
+    );
+    let acquired2: ControlResponse = client
+        .call(&request(ControlOp::AcquireLease, Modality::HeadEye, 0))
+        .map_err(|e| format!("reacquire: {e}"))?;
+    if acquired2.status != control_status::OK {
+        return Err("reacquire rejected".into());
+    }
+    let started: ControlResponse = client
+        .call(&request(
+            ControlOp::StartGazeCalibration,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        ))
+        .map_err(|e| format!("calib start: {e}"))?;
+    if started.status != control_status::OK {
+        return Err(format!("calibration start rejected: status {}", started.status));
+    }
+    for i in 0..5u8 {
+        let gx = i as f32 * 0.05 - 0.1;
+        let gy = (i % 3) as f32 * 0.04 - 0.04;
+        let yaw = (i as f32 - 2.0) * 2.0;
+        let mut frame = empty_telemetry();
+        frame.timestamp_us = 2_000_000 + i as u64 * 16_666;
+        frame.face_count = 1;
+        frame.faces[0].valid = 1;
+        frame.faces[0].confidence = 1.0;
+        frame.faces[0].gaze_confidence = 1.0;
+        frame.faces[0].gaze_raw_rad = [gx, gy];
+        frame.faces[0].head_euler_deg = [yaw, 0.0, 0.0];
+        state.publish(&frame, Modality::HeadEye, 0);
+        let mut req = request(
+            ControlOp::SubmitGazeSample,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        );
+        req.sample_index = i;
+        req.target_uv = [0.5 + gx + yaw * 0.002, 0.5 + gy];
+        req.frame_timestamp_us = frame.timestamp_us;
+        let resp: ControlResponse = client.call(&req).map_err(|e| format!("calib submit: {e}"))?;
+        if resp.status != control_status::OK || resp.frame_timestamp_us != frame.timestamp_us {
+            return Err(format!(
+                "calibration sample {i} rejected: status {} paired {}",
+                resp.status, resp.frame_timestamp_us
+            ));
+        }
+    }
+    let committed: ControlResponse = client
+        .call(&request(
+            ControlOp::CommitGazeCalibration,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        ))
+        .map_err(|e| format!("calib commit: {e}"))?;
+    if committed.status != control_status::OK || state.active_calibration().is_none() {
+        return Err(format!("calibration commit rejected: status {}", committed.status));
+    }
+    let cleared: ControlResponse = client
+        .call(&request(
+            ControlOp::ClearGazeCalibration,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        ))
+        .map_err(|e| format!("calib clear: {e}"))?;
+    if cleared.status != control_status::OK || state.active_calibration().is_some() {
+        return Err(format!("calibration clear rejected: status {}", cleared.status));
+    }
+    let _ = client.call(&request(
+        ControlOp::ReleaseLease,
+        Modality::HeadEye,
+        acquired2.lease_id,
+    ));
+    let _ = std::fs::remove_dir_all(&calib_dir);
+    println!("calibration selftest ok: 5 samples paired, committed, persisted and cleared");
     Ok(())
 }
 
@@ -325,7 +413,14 @@ fn main() {
                 mf = MfGuard::start().ok();
             }
             match CameraSession::open(0) {
-                Ok(s) => session = Some(s),
+                Ok(s) => {
+                    if let Some(dev) = enumerate_devices().ok().and_then(|d| d.into_iter().next()) {
+                        state.set_calibration_key(optic_host::calibration_store::device_key(
+                            &dev.name, 0,
+                        ));
+                    }
+                    session = Some(s);
+                }
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;

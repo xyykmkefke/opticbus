@@ -3,6 +3,7 @@
 pub mod ipc_shm;
 pub mod calibration_store;
 pub mod camera_mf;
+pub mod gaze_calib;
 pub mod ipc_pipe;
 pub mod lease;
 pub mod power;

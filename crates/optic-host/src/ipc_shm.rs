@@ -187,6 +187,35 @@ impl SharedMailbox {
         }
         for _ in 0..16 {
             let idx = (m.write_index.load(Ordering::Acquire) & 3) as usize;
+            if let Some(payload) = self.read_slot(idx) {
+                return Some(payload);
+            }
+        }
+        None
+    }
+
+    /// Lock-free read of the slot carrying `timestamp_us == ts` (newest match wins).
+    /// Used to pair a gaze calibration sample with the frame the client was looking at.
+    pub fn read_by_timestamp(&self, ts: u64) -> Option<VisionTelemetry> {
+        let m = self.mailbox();
+        if m.magic.load(Ordering::Acquire) != OPTIC_MAGIC {
+            return None;
+        }
+        let newest = m.write_index.load(Ordering::Acquire) & 3;
+        for step in 1..=4u32 {
+            let idx = ((newest + 4 - step) & 3) as usize;
+            if let Some(payload) = self.read_slot(idx) {
+                if payload.timestamp_us == ts {
+                    return Some(payload);
+                }
+            }
+        }
+        None
+    }
+
+    fn read_slot(&self, idx: usize) -> Option<VisionTelemetry> {
+        let m = self.mailbox();
+        for _ in 0..16 {
             let slot = &m.slots[idx];
             let s1 = slot.seq.load(Ordering::Acquire);
             if s1 == 0 || s1 & 1 != 0 {
@@ -332,6 +361,21 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let reads = r.join().unwrap();
         assert!(reads > 0, "reader never observed a frame");
+    }
+
+    #[test]
+    fn read_by_timestamp_finds_rotating_slots() {
+        let mb = SharedMailbox::create(&unique_name("ts")).unwrap();
+        for i in 0..4u64 {
+            mb.publish(&sample(100 + i), Modality::Idle, 0);
+        }
+        assert_eq!(mb.read_by_timestamp(103).unwrap().timestamp_us, 103);
+        assert_eq!(mb.read_by_timestamp(100).unwrap().timestamp_us, 100);
+        assert!(mb.read_by_timestamp(999).is_none());
+        // A fifth publish rotates slot 0 away.
+        mb.publish(&sample(200), Modality::Idle, 0);
+        assert!(mb.read_by_timestamp(100).is_none());
+        assert_eq!(mb.read_by_timestamp(200).unwrap().timestamp_us, 200);
     }
 
     #[test]

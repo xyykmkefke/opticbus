@@ -2,6 +2,29 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.3 — 2026-12-30
+
+### Added
+
+- `optic-host`：`--sla N` 报告模式（`sla.rs`）——采集 N 帧后输出 crop / e2e / interval 的 mean、p50、p99、max 与门禁判定（crop 均值 ≤ 400 µs、e2e 均值 < 10 ms 且 p99 < 14 ms），并显式标注推理未接入；门禁失败时退出码为 1。`--frames N` 的 e2e 改为按帧测量（出队 → 裁剪 → 发布），不再是从循环开始累计的时间。
+- `optic-host`：标定管道 op 落地（`gaze_calib.rs`）——`StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` 仅接受当前租约持有者调用；样本按 `sample_index` 覆盖写入，按 `frame_timestamp_us` 与遥测帧配对（`SharedMailbox::read_by_timestamp` 扫描 4 槽，0 表示最新帧），`Commit` 用 5/7 特征岭回归拟合并写入 `OGST` 存储（`device_key(camera_name, edid_hash)`），`Clear` 清除内存与磁盘条目；响应携带实际配对的帧时间戳。
+- `optic-host`：`LeaseTable::owns_active(pid, lease_id)`；`HostState::configure_calibration` / `set_calibration_key` / `active_calibration`；托盘循环打开相机时按设备名更新标定键。
+- `optic-host --selftest` 增加真实管道上的标定往返：5 个样本 → 配对 → 拟合 → 持久化 → 清除。
+- 测试：`gaze_calib` 3 项（会话校验、拟合+持久化+清除、样本不足拒绝）、`ipc_pipe` 标定 op 往返与越权拒绝、`ipc_shm::read_by_timestamp` 轮转槽读取、`sla` 3 项（分位、门禁、报告格式）。
+
+### Fixed
+
+- `optic-host`：托盘循环原先每帧末尾 `mf.take()` 会在第一帧后关闭 Media Foundation（并 `CoUninitialize`）而会话仍在使用；现在 `MfGuard` 只在首次打开相机时创建，在模态回到 `Idle` 或电源策略停止采集时释放。
+
+### Tests
+
+- 85 项通过：protocol 3、core 33、host 36、client 4、demo 3、audit 6。
+
+### Verification
+
+- `optic-host --sla 120`（真实 UVC 1280x720 @60fps NV12）：crop 均值 132.4 µs / p99 296 µs，e2e 均值 135.1 µs / p99 301 µs，verdict PASS。
+- `optic-host --selftest`：`selftest ok: lease acquire/publish/read/release` + `calibration selftest ok: 5 samples paired, committed, persisted and cleared`。
+
 ## v0.1.2 — 2026-12-30
 
 ### Added

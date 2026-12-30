@@ -3,6 +3,7 @@
 //! The server trusts the client identity from `GetNamedPipeClientProcessId`, never from
 //! `ControlRequest::client_pid`.
 
+use crate::gaze_calib::GazeCalibrationSession;
 use crate::ipc_shm::{build_sd, wide, SharedMailbox, ShmError};
 use crate::lease::{AcquireOutcome, LeaseTable};
 use core::mem::size_of;
@@ -60,6 +61,7 @@ impl std::error::Error for PipeError {}
 
 pub struct HostState {
     leases: Mutex<LeaseTable>,
+    calibration: Mutex<GazeCalibrationSession>,
     mailbox: SharedMailbox,
     start: Instant,
 }
@@ -68,9 +70,24 @@ impl HostState {
     pub fn new(mailbox: SharedMailbox, heartbeat_timeout_us: u64) -> Self {
         Self {
             leases: Mutex::new(LeaseTable::new(heartbeat_timeout_us)),
+            calibration: Mutex::new(GazeCalibrationSession::new()),
             mailbox,
             start: Instant::now(),
         }
+    }
+
+    /// Choose the calibration store file and the device key it is read/written under.
+    pub fn configure_calibration(&self, path: Option<std::path::PathBuf>, key: u64) {
+        self.calibration.lock().unwrap().configure(path, key);
+    }
+
+    /// Switch the device key (after the camera is opened) and reload any saved calibration.
+    pub fn set_calibration_key(&self, key: u64) {
+        self.calibration.lock().unwrap().set_key(key);
+    }
+
+    pub fn active_calibration(&self) -> Option<optic_core::geometry::GazeCalibration> {
+        self.calibration.lock().unwrap().active().cloned()
     }
 
     pub fn now_us(&self) -> u64 {
@@ -97,31 +114,31 @@ impl HostState {
             };
         }
 
-        let (status, lease_id) = match req.op {
+        let (status, lease_id, frame_ts) = match req.op {
             ControlOp::AcquireLease => match table.acquire(pid, req.modality, now) {
                 AcquireOutcome::Granted {
                     lease_id,
                     preempted: _,
-                } => (control_status::OK, lease_id),
+                } => (control_status::OK, lease_id, 0),
                 AcquireOutcome::Yielded {
                     active_lease_id, ..
-                } => (control_status::YIELDED_TO_HIGHER_PRIORITY, active_lease_id),
+                } => (control_status::YIELDED_TO_HIGHER_PRIORITY, active_lease_id, 0),
                 AcquireOutcome::Busy {
                     active_lease_id, ..
-                } => (control_status::BUSY, active_lease_id),
+                } => (control_status::BUSY, active_lease_id, 0),
             },
             ControlOp::ReleaseLease => {
                 if table.release(pid, req.lease_id) {
-                    (control_status::OK, req.lease_id)
+                    (control_status::OK, req.lease_id, 0)
                 } else {
-                    (control_status::INVALID_REQUEST, 0)
+                    (control_status::INVALID_REQUEST, 0, 0)
                 }
             }
             ControlOp::Heartbeat => {
                 if table.heartbeat(pid, req.lease_id, now) {
-                    (control_status::OK, req.lease_id)
+                    (control_status::OK, req.lease_id, 0)
                 } else {
-                    (control_status::INVALID_REQUEST, 0)
+                    (control_status::INVALID_REQUEST, 0, 0)
                 }
             }
             ControlOp::QueryStatus => (
@@ -131,11 +148,57 @@ impl HostState {
                 } else {
                     table.active_lease_id()
                 },
+                0,
             ),
-            ControlOp::StartGazeCalibration
-            | ControlOp::SubmitGazeSample
-            | ControlOp::CommitGazeCalibration
-            | ControlOp::ClearGazeCalibration => (control_status::INVALID_REQUEST, 0),
+            // Calibration ops are only accepted from the current lease holder: the gaze model is
+            // fitted from the same camera stream the lease guards.
+            ControlOp::StartGazeCalibration => {
+                if table.owns_active(pid, req.lease_id) {
+                    self.calibration.lock().unwrap().start();
+                    (control_status::OK, req.lease_id, 0)
+                } else {
+                    (control_status::INVALID_REQUEST, 0, 0)
+                }
+            }
+            ControlOp::SubmitGazeSample => {
+                if !table.owns_active(pid, req.lease_id) {
+                    (control_status::INVALID_REQUEST, 0, 0)
+                } else {
+                    let frame = if req.frame_timestamp_us == 0 {
+                        self.mailbox.read_latest()
+                    } else {
+                        self.mailbox.read_by_timestamp(req.frame_timestamp_us)
+                    };
+                    match frame {
+                        Some(f) => {
+                            let mut calib = self.calibration.lock().unwrap();
+                            match calib.submit(req.sample_index, &f, req.target_uv) {
+                                Ok(()) => (control_status::OK, req.lease_id, f.timestamp_us),
+                                Err(_) => (control_status::INVALID_REQUEST, 0, 0),
+                            }
+                        }
+                        None => (control_status::INVALID_REQUEST, 0, 0),
+                    }
+                }
+            }
+            ControlOp::CommitGazeCalibration => {
+                if !table.owns_active(pid, req.lease_id) {
+                    (control_status::INVALID_REQUEST, 0, 0)
+                } else {
+                    match self.calibration.lock().unwrap().commit() {
+                        Ok(_) => (control_status::OK, req.lease_id, 0),
+                        Err(_) => (control_status::INVALID_REQUEST, 0, 0),
+                    }
+                }
+            }
+            ControlOp::ClearGazeCalibration => {
+                if table.owns_active(pid, req.lease_id) {
+                    self.calibration.lock().unwrap().clear();
+                    (control_status::OK, req.lease_id, 0)
+                } else {
+                    (control_status::INVALID_REQUEST, 0, 0)
+                }
+            }
         };
 
         let active = table.active_modality();
@@ -149,7 +212,7 @@ impl HostState {
             active_modality: active,
             _pad: [0; 2],
             lease_id: if lease_id != 0 { lease_id } else { active_lease },
-            frame_timestamp_us: 0,
+            frame_timestamp_us: frame_ts,
         }
     }
 
@@ -461,6 +524,139 @@ mod tests {
             ..request(ControlOp::QueryStatus, Modality::Idle, 0)
         };
         assert_eq!(st.handle(1, &bad).status, control_status::INVALID_REQUEST);
+    }
+
+    fn gaze_frame(ts: u64, gx: f32, gy: f32) -> optic_protocol::VisionTelemetry {
+        let mut f = optic_protocol::VisionTelemetry {
+            timestamp_us: ts,
+            e2e_latency_us: 0,
+            face_count: 1,
+            hand_count: 0,
+            intruder_alert: 0,
+            _pad0: 0,
+            faces: [optic_protocol::FaceTelemetry {
+                valid: 0,
+                confidence: 0.0,
+                eye_center_raw_mm: [0.0; 3],
+                eye_center_filtered_mm: [0.0; 3],
+                head_euler_deg: [0.0; 3],
+                gaze_raw_rad: [0.0; 2],
+                gaze_screen_uv: [0.0; 2],
+                gaze_confidence: 0.0,
+                blendshapes: [0.0; 52],
+            }; 4],
+            hands: [optic_protocol::HandTelemetry {
+                valid: 0,
+                is_right_hand: 0,
+                confidence: 0.0,
+                joints_3d: [[0.0; 3]; 21],
+            }; 2],
+            raw_face_landmarks: [[0.0; 3]; 478],
+        };
+        f.faces[0].valid = 1;
+        f.faces[0].confidence = 1.0;
+        f.faces[0].gaze_confidence = 1.0;
+        f.faces[0].gaze_raw_rad = [gx, gy];
+        f
+    }
+
+    #[test]
+    fn gaze_calibration_ops_pair_frames_and_guard_the_lease() {
+        let st = state("calib");
+        let path = std::env::temp_dir()
+            .join(format!("opticbus_pipe_calib_{}", std::process::id()))
+            .join("calibration.bin");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let key = crate::calibration_store::device_key("cam-pipe", 3);
+        st.configure_calibration(Some(path.clone()), key);
+
+        let lease = st.handle(100, &request(ControlOp::AcquireLease, Modality::HeadEye, 0));
+        assert_eq!(lease.status, control_status::OK);
+
+        // Another process cannot drive the lease holder's calibration session.
+        let denied = st.handle(
+            200,
+            &request(
+                ControlOp::StartGazeCalibration,
+                Modality::HeadEye,
+                lease.lease_id,
+            ),
+        );
+        assert_eq!(denied.status, control_status::INVALID_REQUEST);
+
+        let started = st.handle(
+            100,
+            &request(
+                ControlOp::StartGazeCalibration,
+                Modality::HeadEye,
+                lease.lease_id,
+            ),
+        );
+        assert_eq!(started.status, control_status::OK);
+
+        // No telemetry frame yet -> the sample cannot be paired.
+        let mut sub = request(ControlOp::SubmitGazeSample, Modality::HeadEye, lease.lease_id);
+        sub.target_uv = [0.5, 0.5];
+        assert_eq!(st.handle(100, &sub).status, control_status::INVALID_REQUEST);
+
+        for i in 0..7u8 {
+            let gx = i as f32 * 0.05 - 0.15;
+            let ts = 1_000 + i as u64;
+            st.publish(&gaze_frame(ts, gx, 0.02), Modality::HeadEye, 0);
+            let mut req = request(ControlOp::SubmitGazeSample, Modality::HeadEye, lease.lease_id);
+            req.sample_index = i;
+            req.target_uv = [0.5 + gx, 0.52];
+            req.frame_timestamp_us = ts;
+            let resp = st.handle(100, &req);
+            assert_eq!(resp.status, control_status::OK, "sample {i}");
+            assert_eq!(resp.frame_timestamp_us, ts);
+        }
+
+        // A stale timestamp pairs with nothing.
+        let mut stale = request(ControlOp::SubmitGazeSample, Modality::HeadEye, lease.lease_id);
+        stale.sample_index = 9;
+        stale.target_uv = [0.5, 0.5];
+        stale.frame_timestamp_us = 42;
+        assert_eq!(st.handle(100, &stale).status, control_status::INVALID_REQUEST);
+
+        // Zero timestamp pairs with the newest frame.
+        let mut newest = request(ControlOp::SubmitGazeSample, Modality::HeadEye, lease.lease_id);
+        newest.sample_index = 8;
+        newest.target_uv = [0.5, 0.5];
+        let resp = st.handle(100, &newest);
+        assert_eq!(resp.status, control_status::OK);
+        assert_eq!(resp.frame_timestamp_us, 1_006);
+
+        let committed = st.handle(
+            100,
+            &request(
+                ControlOp::CommitGazeCalibration,
+                Modality::HeadEye,
+                lease.lease_id,
+            ),
+        );
+        assert_eq!(committed.status, control_status::OK);
+        assert!(st.active_calibration().is_some());
+        assert!(crate::calibration_store::CalibrationStore::load(&path)
+            .unwrap()
+            .get(key)
+            .is_some());
+
+        let cleared = st.handle(
+            100,
+            &request(
+                ControlOp::ClearGazeCalibration,
+                Modality::HeadEye,
+                lease.lease_id,
+            ),
+        );
+        assert_eq!(cleared.status, control_status::OK);
+        assert!(st.active_calibration().is_none());
+        assert!(crate::calibration_store::CalibrationStore::load(&path)
+            .unwrap()
+            .get(key)
+            .is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

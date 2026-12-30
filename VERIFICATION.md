@@ -11,11 +11,11 @@ Command: `cargo test --workspace`
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
 | `optic-core` (pixel, filter, geometry, engine) | 33 | pass |
-| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify) | 28 | pass |
+| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla) | 36 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader) | 4 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **77** | **pass** |
+| **Total** | **85** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -76,12 +76,27 @@ video devices: 1
 negotiated 1280x720 @60fps (NV12) exposure=Manual { value_log2: -6, max_log2: -6 }
 captured 120 frames: crop mean 127.5 us p50 122 us p99 239 us
 selftest ok: lease acquire/publish/read/release
+calibration selftest ok: 5 samples paired, committed, persisted and cleared
 ```
 
 - Native NV12 1280x720 @ 60 fps was negotiated (no MJPG decode path needed on this device).
 - `IAMCameraControl` accepted manual exposure at -6 (2^-6 s = 15.625 ms), matching the cap.
 - Crop of a 360x360 ROI into the 256x256 Face Landmarker tensor while streaming: 127.5-133.3 us
   mean over three 120-frame runs (was 395.9 us before the AVX2 kernel).
+- `--sla 120` report on the same stream:
+
+```
+SLA report: 120 frames
+  crop      mean   132.4 us  p50    128 us  p99    296 us  max    323 us   [PASS <= 400 us mean]
+  e2e       mean   135.1 us  p50    132 us  p99    301 us  max    328 us   [PASS mean < 10000 us, p99 < 14000 us]
+  interval  mean 16523.9 us  p50   1041 us  p99  47166 us  max  48073 us
+  verdict: PASS (capture -> crop -> publish; inference not wired, M1/M4 inference gates unverified)
+```
+
+- Interval statistics show the UVC device delivers frames in bursts of ~3 every ~50 ms (mean
+  16.5 ms = 60 fps average, p50 1 ms, p99 47 ms); dequeue -> crop -> publish latency is unaffected
+  at 135 us mean. Draining the reader cannot fix this without dropping the burst to 20 fps, so the
+  device pattern is documented rather than worked around.
 
 ## 4. Demo headless check
 
@@ -98,10 +113,12 @@ Foreground layer shifts left when the head moves right and down when the head mo
 | Item | Status | Reason |
 | --- | --- | --- |
 | ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | not measured | `models/` is empty and no `onnxruntime.dll` is present; `ort` is not wired into `optic-core` yet |
-| 5-point gaze calibration on real landmarks | unit-tested only | needs the Face Landmarker model to produce 478 landmarks |
+| 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe (5 samples -> fit -> `OGST` store -> clear) in `--selftest`; real landmark input still needs ORT |
+| Monitor EDID hash in the calibration key | not implemented | `device_key(camera_name, 0)` uses the camera name only; EDID parsing is deferred |
 | Total RSS `< 45 MB` | not measured | requires ORT sessions |
 | Tray icon and layered demo window rendering | compile-verified only | not launched interactively in this session |
 | Crash-reclaim `< 2 ms` end-to-end | watcher wired into `main.rs`, tested with a real child process | poll interval is 20 ms, so detection is bounded by the poll, not yet sub-2 ms |
+| Tray icon (`Shell_NotifyIconW`) and menu | not implemented | host still runs headless; only the hidden power-notification window exists |
 | S0ix / lid-switch notifications | registered on a hidden window in `main.rs`; message classification tested | actual lid switch / sleep not toggled in this session |
 
 ## 6. Deviations from the handoff report (all verified)

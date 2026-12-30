@@ -56,6 +56,13 @@ impl LeaseTable {
         self.highest().map(|l| l.id).unwrap_or(0)
     }
 
+    /// True when `pid` holds the currently active lease `lease_id`.
+    pub fn owns_active(&self, pid: u32, lease_id: u64) -> bool {
+        lease_id != 0
+            && self.active_lease_id() == lease_id
+            && self.leases.iter().any(|l| l.id == lease_id && l.pid == pid)
+    }
+
     pub fn acquire(&mut self, pid: u32, modality: Modality, now_us: u64) -> AcquireOutcome {
         if modality == Modality::Idle {
             return AcquireOutcome::Granted {

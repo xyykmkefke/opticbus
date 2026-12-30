@@ -10,12 +10,12 @@ Command: `cargo test --workspace`
 | Crate / target | Tests | Result |
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine, models; +1 `ort_backend` with `--features ort-backend`) | 35 | pass |
-| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display) | 40 | pass |
+| `optic-core` (pixel, filter, geometry, engine, models, vision; +1 `ort_backend` with `--features ort-backend`; 43 without the feature) | 44 | pass |
+| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 44 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers) | 5 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **92** | **pass** |
+| **Total** | **105** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -33,12 +33,12 @@ Command: `cargo bench -p optic-core` (release, 600 iterations, 60 warm-up)
 
 | Path | mean | p50 | p99 |
 | --- | --- | --- | --- |
-| NV12 720p -> FaceLandmarker 256x256 NCHW RGB | 120 us | 120 us | 130 us |
-| NV12 720p -> YuNet 320x240 NCHW BGR | 144 us | 139 us | 241 us |
-| NV12 720p -> Palm 192x192 NCHW RGB | 71 us | 71 us | 76 us |
-| NV12 720p -> Hand 224x224 NCHW RGB | 95 us | 92 us | 233 us |
-| NV12 720p -> 1280x720 NCHW RGB (full frame, not used) | 1658 us | 1660 us | 1713 us |
-| NV12 720p -> FaceLandmarker, tight slice (scalar fallback) | 432 us | 432 us | 539 us |
+| NV12 720p -> FaceLandmarker 256x256 NHWC RGB | 117 us | 113 us | 177 us |
+| NV12 720p -> YuNet 512x288 NCHW BGR | 261 us | 256 us | 375 us |
+| NV12 720p -> Palm 192x192 NHWC RGB | 71 us | 68 us | 105 us |
+| NV12 720p -> Hand 224x224 NHWC RGB | 100 us | 99 us | 149 us |
+| NV12 720p -> 1280x720 NCHW RGB (full frame, not used) | 1537 us | 1541 us | 1697 us |
+| NV12 720p -> FaceLandmarker, tight slice (scalar fallback) | 425 us | 427 us | 514 us |
 
 Iteration history: naive f32 scalar 1920 us -> row-hoisted 1467 us -> branchless clamps 1225 us ->
 16.16 fixed-point coordinates + 8-bit fixed-point bilinear weights 533 us -> AVX2 8-pixel kernel
@@ -56,8 +56,13 @@ variants: scalar-load + stack-array packing 416 us (store-forwarding stalls) and
 bytes of slack) and `spec.width >= 8`; anything else uses the scalar kernel.
 
 Budget check: 0.12 ms crop leaves ~3.9 ms for Face Landmarker inference inside the 4.0 ms M1 gate.
-The inference half is **not verified** because the ONNX weights and `onnxruntime.dll` are not in
-`models/` yet.
+The inference half is now measured (section 5c): the Face Landmarker alone takes 4.84 ms on this
+machine, so HeadEye lands at ~5.6 ms and the 4 ms M1 target is **not met** (documented in
+`OPTIMIZATION.md`).
+
+The AVX2 kernel now also writes NHWC destinations (the three 8-lane r/g/b vectors are interleaved
+into 24 contiguous floats); the parity test covers NHWC RGB `[0,1]` and NHWC BGR `[0,255]` specs in
+addition to the NCHW ones, still bit-for-bit equal to the scalar loop.
 
 ## 3. Real camera capture
 
@@ -74,10 +79,26 @@ Observed output:
 video devices: 1
   [0] USB2.0 HD UVC WebCam
 negotiated 1280x720 @60fps (NV12) exposure=Manual { value_log2: -6, max_log2: -6 }
-captured 120 frames: crop mean 127.5 us p50 122 us p99 239 us
+pipeline: 120 detect / 0 landmark frames, valid face on 0/120
+captured 120 frames: crop mean 304.2 us p50 291 us p99 583 us
 selftest ok: lease acquire/publish/read/release
 calibration selftest ok: 5 samples paired, committed, persisted and cleared
 ```
+
+- The capture loop now runs the real ONNX pipeline (YuNet detect on the full frame each time no
+  face is tracked; Face Landmarker + blendshapes when a face is tracked). With nobody in front of
+  the camera every frame is a detect frame, so `valid face on 0/120` is the expected output.
+- With the face in view (same binary, `--frames 120`):
+
+```
+pipeline: 19 detect / 101 landmark frames, valid face on 110/120
+last face: conf 0.536 eye_raw_mm [-121.2, -39.2, 916.4] eye_filtered_mm [-114.8, -34.7, 897.2]
+           euler_deg [-0.6, -7.6, 5.4] gaze_rad [-0.053, 0.031] uv [0.474, 0.484] blendshape_max 0.387
+captured 120 frames: crop mean 213.4 us p50 153 us p99 775 us
+```
+
+  Eye distance ~0.9 m, slightly to the subject's left, near-zero head rotation and gaze, blendshape
+  max 0.39 — all physically plausible for the captured scene (dark room, glasses, phone in hand).
 
 - Native NV12 1280x720 @ 60 fps was negotiated (no MJPG decode path needed on this device); the
   printed fps is now read back from `MF_MT_FRAME_RATE` on the current media type, so a device that
@@ -89,15 +110,22 @@ calibration selftest ok: 5 samples paired, committed, persisted and cleared
 
 ```
 SLA report: 120 frames
-  crop      mean   135.2 us  p50    129 us  p99    318 us  max    331 us   [PASS <= 400 us mean]
-  e2e       mean   137.9 us  p50    131 us  p99    323 us  max    335 us   [PASS mean < 10000 us, p99 < 14000 us]
-  interval  mean 16505.4 us  p50   1181 us  p99  47892 us  max  48556 us   [60.6 fps effective]
-  verdict: PASS (capture -> crop -> publish; inference not wired, M1/M4 inference gates unverified)
+  crop      mean   290.2 us  p50    284 us  p99    414 us  max    517 us   [PASS <= 400 us mean]
+  e2e       mean  2037.3 us  p50   2002 us  p99   2865 us  max   3939 us   [PASS mean < 10000 us, p99 < 14000 us]
+  interval  mean 16527.2 us  p50   4522 us  p99  45356 us  max  46213 us   [60.5 fps effective]
+  verdict: PASS (capture -> crop -> inference -> publish)
 ```
 
-- Host memory while capturing (`--sla 180`, sampled 1.8 s in): working set 32.8 MB, private
-  bytes 15.6 MB, 24 threads (Media Foundation pipeline + pipe server + crash watcher + tray +
-  power notifier). Idle tray host is 12.8 MB working set / 3.5 MB private / 10 threads.
+- e2e here is dequeue -> crop -> YuNet -> publish (nobody in view, so every frame is a detect
+  frame). On a landmark frame the pipeline adds Face Landmarker + blendshapes: measured offline on
+  a real captured frame (section 5c) at 6.4-6.7 ms mean, still inside the 10 ms mean / 14 ms p99
+  budget.
+- Host memory while capturing with the HeadEye session group loaded: working set 70.3 MB, private
+  bytes 58.8 MB, 34 threads (Media Foundation + ORT intra-op pool + pipe server + crash watcher +
+  tray + power notifier). Without the camera, HeadEye sessions alone: 55.3 MB / 56.4 MB / 13
+  threads; Guard (YuNet only): 36.8 MB / 29.6 MB / 7 threads. Idle tray host (no lease) is
+  12.8 MB working set / 3.5 MB private / 10 threads. The 45 MB sketch budget is exceeded by the
+  ORT runtime and its per-session arenas (see `OPTIMIZATION.md` P2).
 
 - Interval statistics show the UVC device delivers frames in bursts of ~3 every ~50 ms (mean
   16.5 ms = 60 fps average, p50 1 ms, p99 47 ms); dequeue -> crop -> publish latency is unaffected
@@ -129,32 +157,108 @@ Interactive run (host started hidden, demo launched, screen captured after 4 s):
 
 | Item | Status | Reason |
 | --- | --- | --- |
-| ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | not measured | `models/` has no weights; the only `onnxruntime.dll` on this machine is the Windows inbox 1.17 (`C:\Windows\System32`), which `ort 2.0.0-rc.9` (needs 1.20.x) cannot use. `optic-host --check-models` reports all five files missing and the DLL version mismatch; `optic-core::ort_backend` compiles behind `--features ort-backend` and its pure helpers are tested, but no session has been created |
-| 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe (5 samples -> fit -> `OGST` store -> clear) in `--selftest`; real landmark input still needs ORT |
+| ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | measured; HeadEye **over** target | `--probe-models 60`: YuNet 1.91 ms, Face Landmarker 4.84 ms, blendshapes 0.75 ms, palm 4.73 ms, hand landmarker 1.66 ms. HeadEye ~5.6 ms > 4 ms; Hand 4.7 ms (detect frame) / 1.7 ms (landmark frame) < 8 ms. See section 5c |
+| Hand detection / landmarks on a real hand | decoders unit-tested, palm runs on real frames | the palm detector executes on real camera frames (returns 0 detections when no hand is in view, 4.7 ms); the hand landmarker decode is unit-tested against the opencv_zoo reference but no hand was in front of the camera during this session |
+| 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry; real landmarks now produced | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe in `--selftest`; the host now publishes real `gaze_raw_rad` / `head_euler_deg` that the calibration session can fit, but a full 5-point on-screen calibration was not performed by a person |
 | Monitor identity in the calibration key | implemented, unverified on real hardware | `display::primary_monitor_hash()` hashes the primary display's interface path (`EnumDisplayDevicesW` + `EDD_GET_DEVICE_INTERFACE_NAME`); the probe returned `None` in this agent session, so the key stays `device_key(camera_name, 0)` here |
-| Total RSS `< 45 MB` | not measured | requires ORT sessions |
+| Total RSS `< 45 MB` | measured, **over** budget | HeadEye sessions + camera: 70.3 MB working set / 58.8 MB private; sessions only 55.3 MB / 56.4 MB (ORT runtime + per-session arenas). See `OPTIMIZATION.md` P2 |
 | Tray icon and layered demo window rendering | compile-verified only | not launched interactively in this session |
 | Crash-reclaim `< 2 ms` end-to-end | watcher wired into `main.rs`, tested with a real child process | poll interval is 20 ms, so detection is bounded by the poll, not yet sub-2 ms |
 | Tray icon rendering and click interaction | window + icon registration + exit path verified on this machine | `OpticBusTrayWindow` exists while the host runs, `Shell_NotifyIconW(NIM_ADD)` succeeded, posting `WM_COMMAND` exit shuts the host down; visual appearance and right-click menu were not clicked through by a person |
-| Demo window parallax movement on screen | window, layering and live frame counter verified by screen capture | offsets stay at 0 until ORT produces face landmarks, so the parallax shift itself is still covered only by the headless math test |
+| Demo window parallax movement on screen | window, layering and live frame counter verified by screen capture | the host now publishes real `eye_center_filtered_mm` when a face is in view, so the demo offsets move; the moving window itself was not re-captured after the ORT wiring |
 | S0ix / lid-switch notifications | registered on a hidden window in `main.rs`; message classification tested | actual lid switch / sleep not toggled in this session |
 
 ## 5b. Model asset probe
+
+The five ONNX files were downloaded into the gitignored `models/` directory and `onnxruntime.dll`
+1.20.24 (NuGet `microsoft.ml.onnxruntime.1.20.1`, `runtimes/win-x64/native/`) was placed next to
+`target/release/optic-host.exe`. Sources: `face_detection_yunet_2026may.onnx` from
+`opencv/opencv_zoo` (via `media.githubusercontent.com`); `face_landmarker_v2.onnx` and
+`face_blendshapes.onnx` from `t9749/mediapipe-face-landmarker-onnx` (via `hf-mirror.com`);
+`palm_detection.onnx` and `hand_landmarker.onnx` from `opencv/palm_detection_mediapipe` and
+`opencv/handpose_estimation_mediapipe` (via `hf-mirror.com`). None of these are committed.
 
 Command: `target/release/optic-host.exe --check-models`
 
 ```
 model directory: models
   Guard:
-    [missing] face_detection_yunet_2026may.onnx
+    [ok]      face_detection_yunet_2026may.onnx       229738 bytes
   HeadEye:
-    [missing] face_landmarker_v2.onnx
-    [missing] face_blendshapes.onnx
+    [ok]      face_detection_yunet_2026may.onnx       229738 bytes
+    [ok]      face_landmarker_v2.onnx                4921016 bytes
+    [ok]      face_blendshapes.onnx                  1883829 bytes
   Hand:
-    [missing] palm_detection.onnx
-    [missing] hand_landmarker.onnx
-  onnxruntime.dll: on PATH — version 1.17.2609 (ort 2.0.0-rc.9 needs 1.20.x)
+    [ok]      palm_detection.onnx                    3905734 bytes
+    [ok]      hand_landmarker.onnx                   4099621 bytes
+  onnxruntime.dll: next to optic-host.exe — version 1.20.24 (matches ort 2.0.0-rc.9)
 ```
+
+Command: `target/release/optic-host.exe --probe-models 60`
+
+```
+Guard:
+  face_detection_yunet_2026may.onnx input `input` dims [1, 3, -1, -1]
+    outputs ["cls_8", "cls_16", "cls_32", "obj_8", "obj_16", "obj_32", "bbox_8", "bbox_16", "bbox_32", "kps_8", "kps_16", "kps_32"]
+    spec Nchw 512x288 Bgr unit_range=false
+    latency mean 1.91 ms  p50 1.89 ms  p99 2.40 ms  (60 runs)
+HeadEye:
+  face_detection_yunet_2026may.onnx   (same as Guard)                1.81 ms mean
+  face_landmarker_v2.onnx input `input_12` dims [-1, 256, 256, 3]
+    outputs ["Identity", "Identity_1", "Identity_2"]
+    spec Nhwc 256x256 Rgb unit_range=true
+    output `Identity` dims [1, 1, 1, 1434] (478 x xyz), `Identity_1` [1] (presence logit), `Identity_2` [1]
+    latency mean 4.84 ms  p50 4.88 ms  p99 5.50 ms  (60 runs)
+  face_blendshapes.onnx input `serving_default_input_points:0` dims [1, 146, 2]
+    output `StatefulPartitionedCall:0` dims [52]
+    latency mean 0.75 ms  p50 0.72 ms  p99 1.40 ms  (60 runs)
+Hand:
+  palm_detection.onnx input `input_1` dims [1, 192, 192, 3]
+    outputs `Identity` [1, 2016, 18] (4 box + 14 keypoint deltas), `Identity_1` [1, 2016, 1] (logits)
+    latency mean 4.73 ms  p50 4.74 ms  p99 5.35 ms  (60 runs)
+  hand_landmarker.onnx input `input_1` dims [1, 224, 224, 3]
+    outputs `Identity` [1, 63], `Identity_1` [1] (presence), `Identity_2` [1] (handedness), `Identity_3` [1, 63] (world landmarks)
+    latency mean 1.66 ms  p50 1.59 ms  p99 2.31 ms  (60 runs)
+```
+
+Model facts confirmed by the probe (they drove the decoders in `optic-core::vision`):
+
+- YuNet 2026may has dynamic H/W `[1,3,-1,-1]` and its stride 8/16/32 heads require both dims to be
+  divisible by 32; 320x240 fails inside the graph (`BroadcastIterator ... 14 by 15`), 512x288 works
+  and is exactly 16:9. The graph already applies sigmoid to `cls`/`obj` (6 `Sigmoid` nodes).
+- Face Landmarker, blendshapes, palm and hand landmarker are all NHWC RGB `[0,1]` (the asset table
+  in `models.rs` and `TensorSpec` now match that).
+- Blendshape MLP input is `[1,146,2]` image-pixel coordinates of the 146 indices listed in
+  `blendshape_subset.json` (embedded as `BLENDSHAPE_SUBSET`).
+- Hand landmarker output order matches opencv_zoo's `mp_handpose.py`: landmarks, confidence,
+  handedness, world landmarks.
+
+## 5c. Vision pipeline (ORT runtime, real models)
+
+End-to-end offline replay of a captured camera frame (`OPTIC_DUMP_NV12` from `--frames`), brightened
+2.6x because the room was dark (the raw frame has presence 0.233, below the 0.5 gate):
+
+```
+target/release/optic-host.exe --nv12 frame_bright.nv12 1280 720 60
+iter 0: action detect crop 1938 us faces 1 hands 0 face_valid 1 hand_valid 0
+iter 59: action landmark crop 540 us faces 1 hands 0 face_valid 1 hand_valid 0
+process: mean 6703 us p50 6360 us p99 15039 us max 15039 us over 60 frames
+face: conf 1.000 eye_raw_mm [-114.9, -44.7, 872.6] eye_filtered_mm [-114.7, -44.1, 870.6]
+      euler_deg [5.1, -6.5, 8.6] gaze_rad [-0.027, -0.040] uv [0.487, 0.520] blendshape_max 0.627
+```
+
+- `iter 0` runs detect + landmark + blendshapes on the same frame (the 15 ms max is first-run ORT
+  allocation); steady-state landmark frames are 6.4 ms (crop 0.2 + landmarker 4.8 + blendshapes
+  0.75 + geometry).
+- The 478 `raw_face_landmarks` (dumped with `OPTIC_DUMP_LANDMARKS`) were overlaid on the frame:
+  the mesh covers eyebrows, eyes, nose, lips and jaw, and the iris landmarks 468-477 fall inside
+  both eyes. Mesh bbox 668-798 x 426-564 px, matching the YuNet box (672-780 x 407-551 px).
+- `--nv12 ... --modality hand` on the same frame: palm detector runs (4.7 ms) and returns 0 hands.
+- The tracker behaves as designed: frame 0 detect, then landmark frames with the ROI refreshed from
+  the landmark mesh; a lost face (presence < 0.5) forces a re-detect on the next frame.
+
+Live camera path (section 3): 110/120 valid faces with a person in view, `--sla 120` PASS on detect
+frames (e2e 2.04 ms mean).
 
 ## 6. Tray host
 

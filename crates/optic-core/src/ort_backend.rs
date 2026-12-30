@@ -10,6 +10,7 @@
 //! until those exist only the pure helpers in this module are unit-tested.
 
 use crate::engine::{EngineError, InferenceBackend};
+pub use crate::models::ModelOutput;
 use crate::models::{model_table, tensor_spec_from_dims, ModelEntry, ModelInput};
 use crate::pixel::{TensorLayout, TensorSpec};
 use optic_protocol::Modality;
@@ -29,17 +30,13 @@ impl Default for OrtConfig {
     fn default() -> Self {
         Self {
             model_dir: PathBuf::from("models"),
-            intra_threads: 2,
+            intra_threads: std::env::var("OPTIC_ORT_INTRA")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4),
             inter_threads: 1,
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct ModelOutput {
-    pub name: String,
-    pub dims: Vec<i64>,
-    pub data: Vec<f32>,
 }
 
 /// One loaded ONNX session with its probed input description.
@@ -48,13 +45,15 @@ pub struct LoadedModel {
     pub file: &'static str,
     pub session: Session,
     pub input_name: String,
+    /// Input dimensions reported by the model (dynamic dims are `-1`).
+    pub input_dims: Vec<i64>,
     /// Probed image input spec (`None` for vector-input models such as the blendshape MLP).
     pub input_spec: Option<TensorSpec>,
     pub output_names: Vec<String>,
 }
 
 impl LoadedModel {
-    /// Run one image tensor and copy every output into owned `f32` buffers.
+    /// Run one image tensor (layout and length taken from the probed spec).
     pub fn run_image(&self, input: &[f32]) -> Result<Vec<ModelOutput>, EngineError> {
         let spec = self
             .input_spec
@@ -71,7 +70,12 @@ impl LoadedModel {
             TensorLayout::Nchw => vec![1, 3, spec.height as i64, spec.width as i64],
             TensorLayout::Nhwc => vec![1, spec.height as i64, spec.width as i64, 3],
         };
-        let tensor = ort::value::Tensor::from_array((shape, input))
+        self.run(&shape, input)
+    }
+
+    /// Run an arbitrary `f32` input tensor and copy every output into owned buffers.
+    pub fn run(&self, shape: &[i64], input: &[f32]) -> Result<Vec<ModelOutput>, EngineError> {
+        let tensor = ort::value::Tensor::from_array((shape.to_vec(), input))
             .map_err(|e| EngineError::BackendFailure(format!("{} input: {e}", self.file)))?;
         let inputs = ort::inputs![self.input_name.as_str() => tensor]
             .map_err(|e| EngineError::BackendFailure(format!("{} inputs: {e}", self.file)))?;
@@ -115,6 +119,7 @@ impl OrtBackend {
             .with_inter_threads(self.config.inter_threads)?
             .with_memory_pattern(false)?
             .with_parallel_execution(false)?
+            .with_intra_op_spinning(true)?
             .commit_from_file(path)
     }
 
@@ -131,26 +136,24 @@ impl OrtBackend {
             .first()
             .ok_or_else(|| EngineError::BackendFailure(format!("{} has no inputs", entry.file)))?;
         let input_name = input.name.clone();
+        let input_dims = match &input.input_type {
+            ValueType::Tensor { dimensions, .. } => dimensions.clone(),
+            other => {
+                return Err(EngineError::BackendFailure(format!(
+                    "{} input is not a tensor: {other:?}",
+                    entry.file
+                )))
+            }
+        };
         let input_spec = match entry.input {
-            ModelInput::Image { order, unit_range } => match &input.input_type {
-                ValueType::Tensor { dimensions, .. } => {
-                    let spec = tensor_spec_from_dims(dimensions, order, unit_range).ok_or_else(
-                        || {
-                            EngineError::BackendFailure(format!(
-                                "{} has unsupported input dims {dimensions:?}",
-                                entry.file
-                            ))
-                        },
-                    )?;
-                    Some(spec)
-                }
-                other => {
-                    return Err(EngineError::BackendFailure(format!(
-                        "{} input is not a tensor: {other:?}",
+            ModelInput::Image { order, unit_range } => Some(
+                tensor_spec_from_dims(&input_dims, order, unit_range, entry.fallback).ok_or_else(|| {
+                    EngineError::BackendFailure(format!(
+                        "{} has unsupported input dims {input_dims:?}",
                         entry.file
-                    )))
-                }
-            },
+                    ))
+                })?,
+            ),
             ModelInput::Vector => None,
         };
         let output_names: Vec<String> = session.outputs.iter().map(|o| o.name.clone()).collect();
@@ -159,6 +162,7 @@ impl OrtBackend {
             file: entry.file,
             session,
             input_name,
+            input_dims,
             input_spec,
             output_names,
         })

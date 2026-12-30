@@ -1,9 +1,9 @@
-//! `--sla` latency report: percentiles and gate verdicts for the capture -> crop -> publish loop.
+//! `--sla` latency report: percentiles and gate verdicts for the capture -> crop -> inference ->
+//! publish loop.
 //!
-//! The crop gate is the P0-1 budget (mean <= 400 us for a 256x256 Face Landmarker crop). The
-//! e2e gate is the M4 budget (mean < 10 ms, p99 < 14 ms) applied to everything the host can
-//! measure today: dequeue -> crop -> telemetry publish. Inference is not wired yet, so the report
-//! states explicitly that the M1/M4 inference half is unverified.
+//! The crop gate is the P0-1 budget (mean <= 400 us for a model-input crop). The e2e gate is the
+//! M4 budget (mean < 10 ms, p99 < 14 ms) applied to dequeue -> crop -> model inference ->
+//! telemetry publish, i.e. everything the host does with a frame before publishing it.
 
 /// P0-1 budget for one 256x256 crop (mean, microseconds).
 pub const CROP_MEAN_BUDGET_US: u64 = 400;
@@ -118,7 +118,7 @@ impl SlaReport {
             self.effective_fps()
         ));
         out.push_str(&format!(
-            "  verdict: {} (capture -> crop -> publish; inference not wired, M1/M4 inference gates unverified)\n",
+            "  verdict: {} (capture -> crop -> inference -> publish)\n",
             if self.gates_ok() { "PASS" } else { "FAIL" }
         ));
         out
@@ -182,6 +182,6 @@ mod tests {
         assert!(text.contains("interval"));
         assert!(text.contains("fps effective"));
         assert!(text.contains("verdict: PASS"));
-        assert!(text.contains("inference not wired"));
+        assert!(text.contains("capture -> crop -> inference -> publish"));
     }
 }

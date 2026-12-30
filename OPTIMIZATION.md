@@ -29,29 +29,52 @@ variants measured badly on this CPU:
   shuffle mask from `x0 - base` (`d * 0x0101 + 0x0100` for luma, `d * 0x02020202 + 0x03020100` for
   chroma), load two 16-byte windows per source row (one per 128-bit half), select the four bilinear
   taps with `vpshufb`, then the same `i32` bilinear and `f32` BT.601 in the scalar order. NCHW
-  planes are written with three `_mm256_storeu_ps`. Bit-for-bit identical to scalar.
+  planes are written with three `_mm256_storeu_ps` (NHWC: the three 8-lane vectors are interleaved
+  into 24 contiguous floats). Bit-for-bit identical to scalar for both layouts.
 - Preconditions checked in the dispatcher: `m[0] >= 0` (monotone x), `m[0] <= 4.0` (every chunk fits
   a 16-byte window), 15 bytes luma / 14 bytes chroma tail slack past the last sampled row
-  (`camera_mf::read_frame` now keeps `FRAME_SLACK = 16` bytes), `spec.width >= 8`, NCHW layout.
+  (`camera_mf::read_frame` now keeps `FRAME_SLACK = 16` bytes), `spec.width >= 8`.
   Rows whose fixed-point `u` offsets exceed +-2^30 also fall back to scalar.
-- Measured: Face 256x256 120 us (was 533), YuNet 320x240 144 us, Palm 192x192 71 us, Hand 224x224
-  95 us, full 720p frame 1658 us; real UVC 60 fps stream 127.5-133.3 us mean over 120 frames.
+- Measured: Face 256x256 NHWC 117 us (NCHW 120, was 533), YuNet 512x288 261 us, Palm 192x192 71 us,
+  Hand 224x224 100 us, full 720p frame 1537 us; real UVC 60 fps stream 127.5-133.3 us mean over 120
+  frames (256x256 ROI) and 213-304 us on frames that crop the full frame for YuNet.
 
-### P0-2. ORT session configuration (when assets land) — code landed, runtime unverified
-- `ort_backend.rs` (`--features ort-backend`, default off) builds sessions with
-  `with_intra_threads(2)`, `with_inter_threads(1)`, `with_memory_pattern(false)`,
-  `with_parallel_execution(false)`, `GraphOptimizationLevel::Level3`.
+### P0-2. ORT session configuration — DONE, measured with the real models (ORT 1.20.24)
+- `ort_backend.rs` (`--features ort-backend`; the host enables it, so `optic-host` always builds
+  with it) builds sessions with `with_intra_threads(4)` (`OPTIC_ORT_INTRA` overrides),
+  `with_inter_threads(1)`, `with_memory_pattern(false)`, `with_parallel_execution(false)`,
+  `with_intra_op_spinning(true)`, `GraphOptimizationLevel::Level3`.
+- Thread sweep on the i9-14900HX (`--probe-models 40`, Face Landmarker / palm / hand):
+  intra=1: 7.51 / 9.55 / 3.67 ms; intra=2: 5.33 / 6.25 / 2.16 ms; intra=3: 4.98 / 5.60 / 1.73 ms;
+  intra=4: 4.58 / 4.46 / 1.45 ms; intra=6: 4.43 / 3.86 / 1.21 ms; intra=8: 5.26 / 3.80 / 1.15 ms.
+  intra-op spinning made < 0.2 ms difference. 4 threads is the knee (6 threads buys ~0.15 ms on the
+  landmarker at the cost of two more pool threads).
+- Final single-frame latency (`--probe-models 60`, idle machine, 4 intra threads):
+  YuNet 512x288 **1.91 ms** (p99 2.40), Face Landmarker 256x256 **4.84 ms** (p99 5.50),
+  blendshapes **0.75 ms** (p99 1.40), palm 192x192 **4.73 ms** (p99 5.35), hand landmarker 224x224
+  **1.66 ms** (p99 2.31).
+  - Guard (YuNet): 1.9 ms, inside the ~4 ms guard slice.
+  - HeadEye: detect frame 1.9 ms; landmark frame 4.84 + 0.75 + 0.2 crop = **~5.8 ms**, i.e. the
+    **4 ms M1 target is missed by ~1.8 ms** on this CPU. The landmarker alone (4.84 ms) is over the
+    gate; the blendshape MLP and the crop together are only 0.95 ms. Closing the gap needs a
+    different landmarker (the lite/fp16 conversion), ORT's MLAS NCHWc layout (already on at Level3),
+    or moving the landmarker to the iGPU EP — none of which is in the dependency budget yet.
+  - Hand: detect frame (palm) 4.7 ms, landmark frame (hand landmarker) 1.7 ms; even both in one
+    frame would be 6.4 ms, inside the 8 ms gate.
 - Input layout is probed from `session.inputs[0]` (`ValueType::Tensor { dimensions }`):
-  `[1,3,H,W]` -> NCHW, `[1,H,W,3]` -> NHWC; unsupported dims (dynamic, non-3-channel) are rejected
-  as `EngineError::BackendFailure` instead of silently mis-feeding the model. Colour order and
-  range come from the asset table (`ModelInput::Image { order, unit_range }`).
-- Modality groups: Guard = YuNet; HeadEye = landmarker + blendshape MLP (the MLP input is a
-  vector, `ModelInput::Vector`, no image spec); Hand = palm + hand landmarker. `Engine` drops the
-  old group before creating the new one.
-- Still open: `SetThreadAffinityMask` pinning to a P-core, RSS/arena tuning, and the
-  HeadEye < 4 ms / Hand < 8 ms measurement — all need `onnxruntime.dll` 1.20.x and the ONNX files.
+  `[1,3,H,W]` -> NCHW, `[1,H,W,3]` -> NHWC; a dynamic batch dim counts as 1; dynamic spatial dims
+  fall back to the asset table's canonical spec (YuNet `[1,3,-1,-1]` -> 512x288, because the stride
+  8/16/32 heads need both dims divisible by 32); anything else is rejected as
+  `EngineError::BackendFailure`. Colour order and range come from the asset table
+  (`ModelInput::Image { order, unit_range }`); the four non-YuNet models are NHWC RGB `[0,1]`.
+- Modality groups: Guard = YuNet; HeadEye = YuNet + Face Landmarker + blendshape MLP (the MLP input
+  is a vector, `ModelInput::Vector`, no image spec); Hand = palm + hand landmarker. `Engine` drops
+  the old group before creating the new one. The pipeline lives in `optic-host::pipeline`.
+- Still open: `SetThreadAffinityMask` pinning to a P-core; sharing one ORT thread pool across the
+  three HeadEye sessions (`with_thread_manager`) to cut per-session arena memory; a lite landmarker.
 - Version pin: `ort = "=2.0.0-rc.9"` and `ort-sys = "=2.0.0-rc.9"` (caret resolves to rc.15 /
-  ORT 1.31, and ort-sys rc.10 does not compile with ort rc.9).
+  ORT 1.31, and ort-sys rc.10 does not compile with ort rc.9). Runtime needs `onnxruntime.dll`
+  1.20.x next to the exe (measured: 1.20.24 from NuGet `microsoft.ml.onnxruntime.1.20.1`).
 
 ### P0-3. Capture / e2e latency hygiene
 - Timestamp at `ReadSample` return (dequeue), publish `e2e_latency_us = publish_ts - dequeue_ts`.
@@ -75,11 +98,16 @@ variants measured badly on this CPU:
 
 ## 4. P2 — memory and audit
 
-- RSS: keep ORT arena off; MF now starts lazily on the first camera open and is dropped when the
-  modality returns to `Idle` or the power policy stops capture (the old loop also dropped the
-  guard after the first frame while keeping the session alive, which is fixed). Measured idle
-  tray host: 12.8 MB working set / 3.5 MB private bytes / 10 threads — the working set is above
-  the 8 MB sketch because it includes shared system DLL pages; private bytes are 3.5 MB.
+- RSS: MF starts lazily on the first camera open and is dropped when the modality returns to
+  `Idle` or the power policy stops capture. Measured idle tray host (no lease, no ORT sessions):
+  12.8 MB working set / 3.5 MB private bytes / 10 threads.
+- With real models the memory is dominated by ONNX Runtime, not by the host: Guard (one YuNet
+  session) 36.8 MB working set / 29.6 MB private / 7 threads; HeadEye (YuNet + landmarker +
+  blendshapes) 55.3 MB / 56.4 MB / 13 threads; HeadEye plus the live camera pipeline 70.3 MB /
+  58.8 MB / 34 threads. The 45 MB sketch budget is exceeded. The per-session cost is ~9-13 MB
+  (arena + weights, Level1/2/3 identical), so the levers are fewer sessions (share one session
+  group, or drop the blendshape MLP to a hand-written matmul), a shared ORT thread manager, and
+  arena control (not exposed by `ort` rc.9's builder).
 - Telemetry slot: 7.36 KB/slot x 4 = 29.4 KB total, writes ~430 KB/s at 60 fps. Only
   `faces[0].blendshapes` is used; shrinking `faces[1..4]` would save 2.5 KB/slot if ABI v2 happens.
 - Audit: add a `cargo tree -e normal` check so dev-only crates cannot trip the lock gate; keep the
@@ -92,6 +120,10 @@ cargo test --workspace
 cargo bench -p optic-core
 cargo build --release -p optic-host
 target/release/optic-host.exe --selftest
-target/release/optic-host.exe --frames 60
+target/release/optic-host.exe --check-models
+target/release/optic-host.exe --probe-models 60
+target/release/optic-host.exe --frames 120
+target/release/optic-host.exe --sla 120
+target/release/optic-host.exe --nv12 frame.nv12 1280 720 60
 target/debug/optic-parallax-demo.exe --selftest
 ```

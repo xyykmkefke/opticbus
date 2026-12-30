@@ -78,7 +78,7 @@
 ## 快速开始
 
 ```bash
-# 1. 全量测试（92 项）
+# 1. 全量测试（105 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -88,28 +88,36 @@ cargo bench -p optic-core
 cargo build --release -p optic-host
 target/release/optic-host.exe --selftest
 
-# 4. 真实摄像头采集 N 帧（NV12 720p60 + 曝光封顶 + 裁剪）
-target/release/optic-host.exe --frames 60
+# 4. 模型资产与推理探测（模型不入库，见 models/README.md）
+target/release/optic-host.exe --check-models
+target/release/optic-host.exe --probe-models 60
 
-# 4b. SLA 报告：crop / e2e / interval 分位 + 门禁判定（失败退出码 1）
+# 5. 真实摄像头采集 N 帧（NV12 720p60 + 曝光封顶 + 裁剪 + ONNX 推理）
+target/release/optic-host.exe --frames 120
+
+# 5b. SLA 报告：crop / e2e / interval 分位 + 门禁判定（失败退出码 1）
 target/release/optic-host.exe --sla 120
 
-# 5. 演示窗（需宿主运行）或无头自检
+# 5c. 离线回放一帧 NV12（无需相机）：--nv12 PATH W H [N] [--modality hand|guard]
+target/release/optic-host.exe --nv12 frame.nv12 1280 720 60
+
+# 6. 演示窗（需宿主运行）或无头自检
 target/debug/optic-parallax-demo.exe --selftest
 target/debug/optic-parallax-demo.exe
 
-# 6. 一键检查
+# 7. 一键检查
 bash scripts/check.sh
 ```
 
-模型资产（不入库）：按 `models/README.md` 把 5 个 ONNX 文件放入 `models/`、把 `onnxruntime.dll` 1.20.x 放到 `optic-host.exe` 同目录，然后用 `optic-host --check-models` 核对（注意 Windows 11 自带的 `System32\onnxruntime.dll` 是 1.17，不匹配 `ort 2.0.0-rc.9`）。
+模型资产（不入库）：按 `models/README.md` 把 5 个 ONNX 文件放入 `models/`、把 `onnxruntime.dll` 1.20.x 放到 `optic-host.exe` 同目录，然后用 `optic-host --check-models` 核对（注意 Windows 11 自带的 `System32\onnxruntime.dll` 是 1.17，不匹配 `ort 2.0.0-rc.9`）。模型缺失时宿主仍可启动：遥测照常发布，只是 `faces[0].valid = 0`。
 
 ## 验收记录
 
-- `cargo test --workspace`：**92 项通过**（protocol 3、core 35、host 40、client 5、demo 3、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端编译与测试（core 36 项）。
+- `cargo test --workspace`：**105 项通过**（protocol 3、core 44、host 44、client 5、demo 3、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 44 项，不带 feature 43 项）。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
-- 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms），120 帧裁剪均值 127.5–133.3 µs（AVX2 内核）；`--sla 120` 判定 PASS（crop 132.4 µs / e2e 135.1 µs 均值）。
-- 托盘宿主：空闲工作集 12.8 MB / 私有 3.5 MB；`OpticBusTrayWindow` 存在，`WM_COMMAND` 退出命令使宿主干净退出。
+- 真实模型推理（ORT 1.20.24 + 5 个 ONNX，`--probe-models 60`）：YuNet 512×288 1.91 ms、Face Landmarker 256×256 4.84 ms、blendshape 0.75 ms、palm 192×192 4.73 ms、hand landmarker 224×224 1.66 ms；HeadEye 单帧约 5.8 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。
+- 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms）；`--sla 120` 判定 PASS（crop 290.2 µs / e2e 2037.3 µs 均值，含 YuNet 推理）；人脸入镜的 120 帧里 110 帧产出有效遥测（`eye_filtered_mm [-114.8, -34.7, 897.2]`、`euler_deg [-0.6, -7.6, 5.4]`、`gaze_rad [-0.053, 0.031]`）。
+- 托盘宿主：空闲工作集 12.8 MB / 私有 3.5 MB；加载 HeadEye 三会话 + 相机时 70.3 MB / 58.8 MB / 34 线程；`OpticBusTrayWindow` 存在，`WM_COMMAND` 退出命令使宿主干净退出。
 - PE 门禁：`target/release/optic-host.exe` 导入表无 `WS2_32.DLL` / `WINHTTP.DLL` / `WININET.DLL` / `WSOCK32.DLL`。
 - 详见 `VERIFICATION.md`。
 
@@ -119,25 +127,29 @@ bash scripts/check.sh
 
 | 路径 | 均值 | p50 | p99 |
 | --- | --- | --- | --- |
-| NV12 720p → FaceLandmarker 256×256 NCHW RGB | 120 µs | 120 µs | 130 µs |
-| NV12 720p → YuNet 320×240 NCHW BGR | 144 µs | 139 µs | 241 µs |
-| NV12 720p → Palm 192×192 NCHW RGB | 71 µs | 71 µs | 76 µs |
-| NV12 720p → Hand 224×224 NCHW RGB | 95 µs | 92 µs | 233 µs |
+| NV12 720p → FaceLandmarker 256×256 NHWC RGB | 117 µs | 113 µs | 177 µs |
+| NV12 720p → YuNet 512×288 NCHW BGR | 261 µs | 256 µs | 375 µs |
+| NV12 720p → Palm 192×192 NHWC RGB | 71 µs | 68 µs | 105 µs |
+| NV12 720p → Hand 224×224 NHWC RGB | 100 µs | 99 µs | 149 µs |
 | NV12 720p → 1280×720 NCHW RGB（整帧，未用于生产） | 1658 µs | 1660 µs | 1713 µs |
 | NV12 720p → FaceLandmarker（紧切片，标量回退） | 432 µs | 432 µs | 539 µs |
 
 ## 已知限制
 
-- `models/` 为空且未提供 `onnxruntime.dll`：`optic-core::ort_backend`（`ort-backend` feature）已按 `ort 2.0.0-rc.9` / ORT 1.20.x 写好并通过编译与纯逻辑测试，但没有任何会话真正运行过；HeadEye < 4 ms / Hand < 8 ms 的推理半程未实测。
+- 模型与运行时**不入库**：`models/*.onnx` 与 `onnxruntime.dll` 1.20.x 需按 `models/README.md` 自备（缺失时宿主仍能跑，只发布空遥测）。
+- 推理性能：HeadEye 单帧约 5.8 ms（Face Landmarker 4.84 ms + blendshape 0.75 ms + 裁剪），**超出 4 ms 目标**；Hand 检测帧 4.7 ms、关键点帧 1.7 ms（< 8 ms）。Guard（YuNet）1.9 ms。
+- 内存：HeadEye 三会话 + 相机时工作集 70.3 MB / 私有 58.8 MB，超出 45 MB 草图预算（ORT 运行时 + 每会话约 9–13 MB arena，优化等级 1/2/3 无差别）；空闲托盘宿主仍是 12.8 MB / 3.5 MB。
+- 手部链路（palm → hand landmarker）解码器按 opencv_zoo 参考实现并单测，palm 检测在真实帧上运行过（无手时 0 检出）；本次会话没有人把手放进镜头，真实手部遥测未目视确认。
 - 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
-- 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除），真实关键点输入仍待 ORT 接入；标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，但显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
-- 演示窗已通过真实桌面截图验证：透明分层窗口、3 层卡片绘制与实时帧计数（`e2e 128 us frames 79`）；但视差位移本身要等 ORT 产出面部关键点后才能看到，目前仍只由无头数学测试覆盖。
+- 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除）；宿主现在会发布真实的 `gaze_raw_rad` / `head_euler_deg`，但完整的 5 点屏幕标定未由人工走一遍。标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
+- 演示窗已通过真实桌面截图验证：透明分层窗口、3 层卡片绘制与实时帧计数；宿主现在会在人脸入镜时发布真实 `eye_center_filtered_mm`，但接入 ORT 后的视差移动未重新截图确认。
 - 崩溃回收监视线程轮询间隔 20 ms，尚未达到 < 2 ms 的检测延迟。
 
 ## 迭代记录
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.9 | 2026-12-30 | ORT 运行时接入：`optic-core::vision` 解码器、NHWC AVX2 裁剪、`optic-host::pipeline` 全链路（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes，palm → hand landmarker）、`--probe-models` / `--nv12` 模式；实测 HeadEye 5.8 ms（超 4 ms）、Hand 6.4 ms、e2e 2.0 ms（仅检测帧） |
 | v0.1.8 | 2026-12-30 | 模型资产表拆到 `optic-core::models`；`optic-host --check-models` 探测 5 个模型文件与 `onnxruntime.dll` 版本 |
 | v0.1.7 | 2026-12-30 | 读回 `MF_MT_FRAME_RATE` 实际帧率；`--sla` 增加有效帧率；客户端 `TelemetryReader::by_timestamp`；清理告警 |
 | v0.1.6 | 2026-12-30 | 修复演示窗透明层（缺 `WS_EX_LAYERED`）与不持租约导致 `frames 0`；托盘循环 e2e 改为按帧测量 |

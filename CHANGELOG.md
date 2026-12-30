@@ -2,6 +2,30 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.9 — 2026-12-30
+
+### Added
+
+- `optic-core::vision`：模型输出解码器（纯函数，不依赖 ORT）。YuNet 12 路输出（stride 8/16/32 的 `cls`/`obj`/`bbox`/`kps`，`sqrt(cls*obj)` 置信度 + NMS）→ `FaceDetection`；Face Landmarker `Identity` 1434 浮点 → 478×(x,y,z) 裁剪像素 + `Identity_1` presence；blendshape MLP（`blendshape_subset.json` 的 146 个索引 → 52 分）；palm detector（2016 锚点网格与 opencv_zoo 参考逐项一致，2016×18 回归 + 2016×1 logit → 框 + 7 关键点，sigmoid + NMS）；hand landmarker（21×(x,y,z) 224 px 坐标、presence、handedness、21 世界坐标；非镜像帧翻转左右手；`wrist_relative` 输出腕相对米制关节）。8 项单测。
+- `optic-core::models`：`ModelEntry::fallback` 支持动态维度（YuNet `[1,3,-1,-1]` 回退到 512×288，Face Landmarker `[-1,256,256,3]` 动态 batch 按 1）；`ModelOutput` 移入 `models` 模块（`ort_backend` 重新导出）；HeadEye 模型组改为 `[YuNet, Face Landmarker, Blendshapes]`（检测帧也要跑 YuNet）。
+- `optic-core::pixel`：AVX2 裁剪内核支持 NHWC 输出（8 像素 r/g/b 三向量交织写 24 个连续 float，与标量逐位一致，回归测试新增 NHWC 用例）；`TensorSpec::face_landmarker_256` / `palm_192` / `hand_224` 改为 NHWC（与真实 ONNX 输入一致）；新增 `TensorSpec::yunet_512x288`（16:9 且 H/W 均被 32 整除——真实 YuNet 的 stride 8/16/32 头需要）。
+- `optic-core::engine`：`Engine::session()` 访问器。
+- `optic-host::pipeline`：`VisionPipeline`——按模态切换 `Engine<OrtBackend>` 会话、四路模型输入缓冲、NV12 裁剪、模型解码、ROI 追踪（YuNet 框 → 1.5× 人脸裁剪；palm 关键点旋转对齐 + `[0,-0.4]` 平移 + 3× 放大；landmark 网格 bbox 回写 ROI）、One Euro 眼位滤波、标定预测（未标定时 `0.5 ± gaze/2` 线性映射）、blendshapes、`VisionTelemetry` 组装；`empty_telemetry` 移入 pipeline。4 项单测。
+- `optic-host`：托盘常驻循环与 `--frames` / `--sla` 接入真实推理（模型缺失时退回空遥测并只报一次错）；新增 `--nv12 PATH W H [N] [--modality hand|guard]` 离线回放模式（无需相机，打印动作/裁剪/处理时延与面部、手部摘要；`OPTIC_DUMP_LANDMARKS` 导出 478 点）；`--probe-models [N]` 逐模型打印输入维度/布局/输出维度与单帧时延；ORT 会话默认 4 intra-op 线程（`OPTIC_ORT_INTRA` 可覆盖）并开启 intra-op 自旋；`--sla` 判定文本改为 `capture -> crop -> inference -> publish`。
+
+### Verification
+
+- `--check-models`：5 个 ONNX 全部 `[ok]`，`target/release/onnxruntime.dll` 1.20.24 匹配 `ort 2.0.0-rc.9`。
+- `--probe-models 60`（i9-14900HX，4 intra 线程，ORT 1.20.24）：YuNet 512×288 1.91 ms（p99 2.40）、Face Landmarker 256×256 4.84 ms（p99 5.50）、blendshape 0.75 ms、palm 192×192 4.73 ms（p99 5.35）、hand landmarker 224×224 1.66 ms（p99 2.31）。HeadEye 单帧 ≈ 5.6 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。
+- 真实相机 `--sla 120`：crop 均值 290 µs、e2e 均值 2.04 ms（p99 2.87 ms）、60.5 fps 有效，verdict PASS。
+- 真实相机 `--frames 120`（人脸入镜时）：valid face 110/120，`eye_raw_mm [-121.2, -39.2, 916.4]`、`eye_filtered_mm [-114.8, -34.7, 897.2]`、`euler_deg [-0.6, -7.6, 5.4]`、`gaze_rad [-0.053, 0.031]`、`blendshape_max 0.387`。
+- 离线回放（同一相机帧提亮后 `--nv12`）：检测 → 关键点 → 几何 → blendshape 全链路通过，478 点叠加图与画面人脸吻合（虹膜 468–477 落在双眼内）；`process` 均值 6.70 ms / p50 6.36 ms。
+- 采集期内存（HeadEye 三会话 + 相机）：工作集 70.3 MB / 私有 58.8 MB / 34 线程；仅会话离线 55.3 MB / 56.4 MB。超出 45 MB 草图预算，原因与可选方向记录在 `OPTIMIZATION.md`。
+
+### Tests
+
+- 105 项通过：protocol 3、core 44（含 vision 8；不带 `ort-backend` 时 43）、host 44、client 5、demo 3、audit 6。
+
 ## v0.1.8 — 2026-12-30
 
 ### Added

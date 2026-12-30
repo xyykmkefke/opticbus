@@ -3,22 +3,24 @@
 //! Modes:
 //!   optic-host                 run the tray host
 //!   optic-host --selftest      exercise shm + pipe + publish/read without a camera
-//!   optic-host --frames N      capture N frames from device 0, crop them, publish telemetry
+//!   optic-host --frames N      capture N frames from device 0, run the vision pipeline, publish telemetry
 //!   optic-host --sla N         same loop, then print the p50/p99 SLA report and gate verdict
 //!   optic-host --check-models  list the ONNX files and onnxruntime.dll the ORT backend needs
+//!   optic-host --probe-models [N]  load every model through ORT and time N single-frame runs
+//!   optic-host --nv12 PATH W H [N] run the pipeline on a raw NV12 file (no camera)
 //!
 //! Tray mode shows an icon whose tooltip tracks the active modality; right-click gives a menu
 //! with "显示状态" (balloon) and "退出 OpticBus" (sets the stop flag).
 
-use optic_core::engine::Roi;
-use optic_core::pixel::{crop_affine_nv12, Nv12Frame, TensorBuffer, TensorSpec};
+use optic_core::pixel::Nv12Frame;
 use optic_host::camera_mf::{enumerate_devices, CameraSession, CapturedFrame, FrameFormat, MfGuard};
 use optic_host::ipc_pipe::{serve_pipe, HostState, PipeClient};
 use optic_host::ipc_shm::SharedMailbox;
+use optic_host::pipeline::{camera_model, empty_telemetry as zero_telemetry, VisionPipeline};
 use optic_host::sla::SlaReport;
 use optic_protocol::{
-    control_status, ControlOp, ControlRequest, ControlResponse, FaceTelemetry, HandTelemetry,
-    Modality, VisionTelemetry, HOST_MUTEX_NAME, OPTIC_MAGIC, PIPE_NAME, SHM_NAME,
+    control_status, ControlOp, ControlRequest, ControlResponse, FaceTelemetry, Modality,
+    VisionTelemetry, HOST_MUTEX_NAME, OPTIC_MAGIC, PIPE_NAME, SHM_NAME,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -74,32 +76,7 @@ impl Drop for SingleInstance {
 }
 
 fn empty_telemetry() -> VisionTelemetry {
-    VisionTelemetry {
-        timestamp_us: 0,
-        e2e_latency_us: 0,
-        face_count: 0,
-        hand_count: 0,
-        intruder_alert: 0,
-        _pad0: 0,
-        faces: [FaceTelemetry {
-            valid: 0,
-            confidence: 0.0,
-            eye_center_raw_mm: [0.0; 3],
-            eye_center_filtered_mm: [0.0; 3],
-            head_euler_deg: [0.0; 3],
-            gaze_raw_rad: [0.0; 2],
-            gaze_screen_uv: [0.0; 2],
-            gaze_confidence: 0.0,
-            blendshapes: [0.0; 52],
-        }; 4],
-        hands: [HandTelemetry {
-            valid: 0,
-            is_right_hand: 0,
-            confidence: 0.0,
-            joints_3d: [[0.0; 3]; 21],
-        }; 2],
-        raw_face_landmarks: [[0.0; 3]; 478],
-    }
+    zero_telemetry(0)
 }
 
 fn modality_label(modality: Modality) -> &'static str {
@@ -186,6 +163,86 @@ fn file_version(path: &std::path::Path) -> Option<(u16, u16, u16, u16)> {
             (ls & 0xFFFF) as u16,
         ))
     }
+}
+
+fn run_probe_models(iterations: usize) -> Result<(), String> {
+    use optic_core::engine::InferenceBackend;
+    use optic_core::ort_backend::{OrtBackend, OrtConfig};
+    use optic_core::pixel::TensorLayout;
+    let mut backend = OrtBackend::new(OrtConfig::default());
+    for modality in [Modality::Guard, Modality::HeadEye, Modality::Hand] {
+        println!("{modality:?}:");
+        let models = match backend.create_session(modality) {
+            Ok(m) => m,
+            Err(e) => {
+                println!("  unavailable: {e}");
+                continue;
+            }
+        };
+        for model in &models {
+            println!(
+                "  {} input `{}` dims {:?} outputs {:?}",
+                model.file, model.input_name, model.input_dims, model.output_names
+            );
+            let (shape, len) = match model.input_spec {
+                Some(spec) => {
+                    println!(
+                        "    spec {:?} {}x{} {:?} unit_range={}",
+                        spec.layout, spec.width, spec.height, spec.order, spec.unit_range
+                    );
+                    let shape = match spec.layout {
+                        TensorLayout::Nchw => vec![1, 3, spec.height as i64, spec.width as i64],
+                        TensorLayout::Nhwc => vec![1, spec.height as i64, spec.width as i64, 3],
+                    };
+                    (shape, spec.len())
+                }
+                None => {
+                    let dims: Vec<i64> = model
+                        .input_dims
+                        .iter()
+                        .map(|d| if *d > 0 { *d } else { 1 })
+                        .collect();
+                    let len: usize = dims.iter().map(|d| *d as usize).product();
+                    (dims, len)
+                }
+            };
+            let input = vec![0.5f32; len];
+            for _ in 0..3 {
+                model
+                    .run(&shape, &input)
+                    .map_err(|e| format!("{}: {e}", model.file))?;
+            }
+            let mut samples = Vec::with_capacity(iterations);
+            for i in 0..iterations {
+                let t = Instant::now();
+                let out = model
+                    .run(&shape, &input)
+                    .map_err(|e| format!("{}: {e}", model.file))?;
+                samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                if i == 0 {
+                    for o in &out {
+                        println!(
+                            "    output `{}` dims {:?} ({} floats)",
+                            o.name,
+                            o.dims,
+                            o.data.len()
+                        );
+                    }
+                }
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = samples.len();
+            let mean = samples.iter().sum::<f64>() / n as f64;
+            println!(
+                "    latency mean {:.2} ms  p50 {:.2} ms  p99 {:.2} ms  ({} runs)",
+                mean,
+                samples[n / 2],
+                samples[(n * 99) / 100],
+                n
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run_check_models() -> Result<(), String> {
@@ -382,15 +439,22 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
         session.exposure()
     );
 
-    let spec = TensorSpec::face_landmarker_256();
-    let mut tensor = TensorBuffer::new(spec.len());
-    let roi = Roi::new(fmt.width as f32 * 0.5, fmt.height as f32 * 0.5, 360.0, 360.0);
-    let inv = roi.inverse_affine(spec.width, spec.height);
+    let mut pipeline = VisionPipeline::new(camera_model(fmt.width, fmt.height));
+    if !pipeline.set_modality(Modality::HeadEye) {
+        return Err(format!(
+            "models unavailable: {}",
+            pipeline.last_error.as_deref().unwrap_or("unknown")
+        ));
+    }
     let mut crop_us = Vec::with_capacity(frames);
     let mut e2e_us = Vec::with_capacity(frames);
     let mut interval_us = Vec::with_capacity(frames);
     let started = Instant::now();
     let mut last_dequeue: Option<Instant> = None;
+    let mut detects = 0usize;
+    let mut landmarks = 0usize;
+    let mut valid_frames = 0usize;
+    let mut last_face: Option<FaceTelemetry> = None;
 
     let mut seen = 0usize;
     while seen < frames {
@@ -403,20 +467,35 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
         }
         last_dequeue = Some(dequeue);
 
-        let t0 = Instant::now();
-        if captured.format == FrameFormat::Nv12 && captured.data.len() >= fmt.width * fmt.height * 3 / 2 {
+        let ts_us = started.elapsed().as_micros() as u64;
+        let mut frame = zero_telemetry(ts_us);
+        if captured.format == FrameFormat::Nv12
+            && captured.data.len() >= fmt.width * fmt.height * 3 / 2
+        {
             let nv12 = nv12_frame(&captured, &fmt);
-            crop_affine_nv12(&nv12, &inv, &spec, tensor.as_mut_slice())
-                .map_err(|e| format!("crop: {e}"))?;
+            let calib = state.active_calibration();
+            frame = pipeline.process(&nv12, Modality::HeadEye, ts_us, calib.as_ref());
+            crop_us.push(pipeline.last_crop_us);
+            match pipeline.last_action {
+                "detect" => detects += 1,
+                "landmark" => landmarks += 1,
+                _ => {}
+            }
+            if frame.faces[0].valid != 0 {
+                valid_frames += 1;
+                last_face = Some(frame.faces[0]);
+            }
+        } else {
+            crop_us.push(0);
         }
-        crop_us.push(t0.elapsed().as_micros() as u64);
-
-        let mut frame = empty_telemetry();
-        frame.timestamp_us = started.elapsed().as_micros() as u64;
         frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
-        frame.faces[0].confidence = 0.0;
         state.publish(&frame, Modality::HeadEye, 0);
         e2e_us.push(dequeue.elapsed().as_micros() as u64);
+        if seen + 1 == frames {
+            if let Ok(path) = std::env::var("OPTIC_DUMP_NV12") {
+                let _ = std::fs::write(path, &captured.data[..fmt.width * fmt.height * 3 / 2]);
+            }
+        }
         seen += 1;
     }
 
@@ -425,6 +504,37 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
         Modality::HeadEye,
         acquired.lease_id,
     ));
+    println!(
+        "pipeline: {detects} detect / {landmarks} landmark frames, valid face on {valid_frames}/{seen}"
+    );
+    if let Some(face) = last_face {
+        let bs_max = face
+            .blendshapes
+            .iter()
+            .cloned()
+            .fold(0.0f32, f32::max);
+        println!(
+            "last face: conf {:.3} eye_raw_mm [{:.1}, {:.1}, {:.1}] eye_filtered_mm [{:.1}, {:.1}, {:.1}]",
+            face.confidence,
+            face.eye_center_raw_mm[0],
+            face.eye_center_raw_mm[1],
+            face.eye_center_raw_mm[2],
+            face.eye_center_filtered_mm[0],
+            face.eye_center_filtered_mm[1],
+            face.eye_center_filtered_mm[2]
+        );
+        println!(
+            "           euler_deg [{:.1}, {:.1}, {:.1}] gaze_rad [{:.3}, {:.3}] uv [{:.3}, {:.3}] blendshape_max {:.3}",
+            face.head_euler_deg[0],
+            face.head_euler_deg[1],
+            face.head_euler_deg[2],
+            face.gaze_raw_rad[0],
+            face.gaze_raw_rad[1],
+            face.gaze_screen_uv[0],
+            face.gaze_screen_uv[1],
+            bs_max
+        );
+    }
     if sla {
         let report = SlaReport::new(&crop_us, &e2e_us, &interval_us);
         print!("{}", report.format());
@@ -444,8 +554,138 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Run the pipeline on a raw NV12 frame file `N` times (offline, no camera or services).
+fn run_nv12(path: &str, width: usize, height: usize, iterations: usize, modality: Modality) -> Result<(), String> {
+    let data = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let y_len = width * height;
+    let uv_len = y_len / 2;
+    if data.len() < y_len + uv_len {
+        return Err(format!("{path}: need {} bytes, got {}", y_len + uv_len, data.len()));
+    }
+    let frame = Nv12Frame {
+        y: &data[..y_len],
+        uv: &data[y_len..y_len + uv_len],
+        width,
+        height,
+        y_stride: width,
+        uv_stride: width,
+    };
+    let mut pipeline = VisionPipeline::new(camera_model(width, height));
+    if !pipeline.set_modality(modality) {
+        return Err(format!(
+            "models unavailable: {}",
+            pipeline.last_error.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let started = Instant::now();
+    let mut last = zero_telemetry(0);
+    let mut timings = Vec::with_capacity(iterations);
+    for i in 0..iterations {
+        let ts = started.elapsed().as_micros() as u64;
+        let t0 = Instant::now();
+        last = pipeline.process(&frame, modality, ts, None);
+        timings.push(t0.elapsed().as_micros() as u64);
+        if i == 0 || i + 1 == iterations {
+            println!(
+                "iter {i}: action {} crop {} us faces {} hands {} face_valid {} hand_valid {}",
+                pipeline.last_action,
+                pipeline.last_crop_us,
+                last.face_count,
+                last.hand_count,
+                last.faces[0].valid,
+                last.hands[0].valid
+            );
+        }
+    }
+    timings.sort_unstable();
+    let mean = timings.iter().sum::<u64>() as f64 / timings.len() as f64;
+    println!(
+        "process: mean {:.0} us p50 {} us p99 {} us max {} us over {} frames",
+        mean,
+        timings[timings.len() / 2],
+        timings[(timings.len() * 99) / 100],
+        timings[timings.len() - 1],
+        timings.len()
+    );
+    let face = last.faces[0];
+    if face.valid != 0 {
+        let bs_max = face.blendshapes.iter().cloned().fold(0.0f32, f32::max);
+        println!(
+            "face: conf {:.3} eye_raw_mm [{:.1}, {:.1}, {:.1}] eye_filtered_mm [{:.1}, {:.1}, {:.1}]",
+            face.confidence,
+            face.eye_center_raw_mm[0],
+            face.eye_center_raw_mm[1],
+            face.eye_center_raw_mm[2],
+            face.eye_center_filtered_mm[0],
+            face.eye_center_filtered_mm[1],
+            face.eye_center_filtered_mm[2]
+        );
+        println!(
+            "      euler_deg [{:.1}, {:.1}, {:.1}] gaze_rad [{:.3}, {:.3}] uv [{:.3}, {:.3}] blendshape_max {:.3}",
+            face.head_euler_deg[0],
+            face.head_euler_deg[1],
+            face.head_euler_deg[2],
+            face.gaze_raw_rad[0],
+            face.gaze_raw_rad[1],
+            face.gaze_screen_uv[0],
+            face.gaze_screen_uv[1],
+            bs_max
+        );
+        if let Ok(out) = std::env::var("OPTIC_DUMP_LANDMARKS") {
+            let mut text = String::new();
+            for lm in &last.raw_face_landmarks {
+                text.push_str(&format!("{:.2} {:.2} {:.2}\n", lm[0], lm[1], lm[2]));
+            }
+            let _ = std::fs::write(out, text);
+        }
+    }
+    let hand = last.hands[0];
+    if hand.valid != 0 {
+        println!(
+            "hand: right {} conf {:.3} wrist_rel_mm [{:.1}, {:.1}, {:.1}] (joints in metres)",
+            hand.is_right_hand,
+            hand.confidence,
+            hand.joints_3d[0][0] * 1000.0,
+            hand.joints_3d[0][1] * 1000.0,
+            hand.joints_3d[0][2] * 1000.0
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--nv12") {
+        let path = args.get(pos + 1).cloned().unwrap_or_default();
+        let width = args.get(pos + 2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(1280);
+        let height = args.get(pos + 3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(720);
+        let iterations = args.get(pos + 4).and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
+        let modality = match args.iter().position(|a| a == "--modality").and_then(|p| args.get(p + 1)) {
+            Some(m) if m == "hand" => Modality::Hand,
+            Some(m) if m == "guard" => Modality::Guard,
+            _ => Modality::HeadEye,
+        };
+        match run_nv12(&path, width, height, iterations, modality) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("nv12 run failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--probe-models") {
+        let n = args
+            .get(pos + 1)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(50);
+        match run_probe_models(n) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("probe failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.iter().any(|a| a == "--check-models") {
         match run_check_models() {
             Ok(()) => std::process::exit(0),
@@ -502,8 +742,8 @@ fn main() {
 
     let mut mf: Option<MfGuard> = None;
     let mut session: Option<CameraSession> = None;
-    let mut tensor = TensorBuffer::new(TensorSpec::face_landmarker_256().len());
-    let spec = TensorSpec::face_landmarker_256();
+    let mut pipeline: Option<VisionPipeline> = None;
+    let mut model_error_logged = false;
     let started = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
@@ -520,6 +760,7 @@ fn main() {
             .unwrap_or(true);
         if modality == Modality::Idle || !capture_allowed {
             session = None;
+            pipeline = None;
             mf = None;
             std::thread::sleep(Duration::from_millis(20));
             continue;
@@ -536,6 +777,8 @@ fn main() {
                             optic_host::display::primary_monitor_hash(),
                         ));
                     }
+                    let fmt = s.format();
+                    pipeline = Some(VisionPipeline::new(camera_model(fmt.width, fmt.height)));
                     session = Some(s);
                 }
                 Err(_) => {
@@ -551,22 +794,33 @@ fn main() {
         match s.read_frame() {
             Ok(Some(captured)) => {
                 let dequeue = Instant::now();
+                let ts_us = started.elapsed().as_micros() as u64;
+                let mut frame = zero_telemetry(ts_us);
                 if captured.format == FrameFormat::Nv12
                     && captured.data.len() >= fmt.width * fmt.height * 3 / 2
                 {
-                    let nv12 = nv12_frame(&captured, &fmt);
-                    let roi = Roi::new(fmt.width as f32 * 0.5, fmt.height as f32 * 0.5, 360.0, 360.0);
-                    let inv = roi.inverse_affine(spec.width, spec.height);
-                    let _ = crop_affine_nv12(&nv12, &inv, &spec, tensor.as_mut_slice());
+                    if let Some(p) = pipeline.as_mut() {
+                        if p.set_modality(modality) {
+                            model_error_logged = false;
+                            let nv12 = nv12_frame(&captured, &fmt);
+                            let calib = state.active_calibration();
+                            frame = p.process(&nv12, modality, ts_us, calib.as_ref());
+                        } else if !model_error_logged {
+                            model_error_logged = true;
+                            eprintln!(
+                                "inference unavailable: {}",
+                                p.last_error.as_deref().unwrap_or("unknown")
+                            );
+                        }
+                    }
                 }
-                let mut frame = empty_telemetry();
-                frame.timestamp_us = started.elapsed().as_micros() as u64;
                 frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
                 state.publish(&frame, modality, 0);
             }
             Ok(None) => {}
             Err(_) => {
                 session = None;
+                pipeline = None;
                 std::thread::sleep(Duration::from_millis(200));
             }
         }

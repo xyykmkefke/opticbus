@@ -31,22 +31,22 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 
 | Block | State | Evidence |
 | --- | --- | --- |
-| A. Baseline + M1 core | done (inference half blocked on assets) | 87 tests green; AVX2 crop 120 us mean / 120 us p50 for 256x256 (533 us scalar), bit-for-bit equal to scalar |
+| A. Baseline + M1 core | done | 105 tests green; AVX2 crop 117 us mean for 256x256 NHWC (533 us scalar), bit-for-bit equal to scalar; HeadEye ~5.8 ms with real models (misses the 4 ms target, see E) |
 | B. Host IPC core | done | real shm + named pipe tests, 20k-frame torn-read test, preemption over the pipe, `read_by_timestamp` slot lookup |
 | C. Host camera + power | done | real UVC capture 1280x720@60 NV12, exposure manual -6, 16 B frame slack for the AVX2 windows; `PowerNotifier` registers S0ix + lid notifications in `main.rs` |
 | D. Host orchestration | done | `--selftest` (lease + calibration round-trip over the real pipe), `--frames N`, `--sla N` report with gate verdicts, crash-watch thread, tray icon + menu (`tray.rs`), lazy `MfGuard` |
-| E. ORT integration | skeleton landed, runtime unverified | `optic-core::ort_backend` behind `--features ort-backend` (pinned `ort`/`ort-sys` 2.0.0-rc.9 = ORT 1.20.x): session config, input layout probing, per-modality model groups, `run_image`; compiles in CI and its pure helpers are tested; `models/` and `onnxruntime.dll` still absent |
-| F. Calibration store | done (synthetic telemetry) | `gaze_calib.rs` session + 4 pipe ops (pair by timestamp, index slots, ridge fit, `OGST` persistence, clear); keyed by camera name (EDID hash deferred); real landmark input needs ORT |
-| G. Client SDK + demo | done | RAII lease + telemetry reader + calibration helpers tested; demo verified on a real desktop by screen capture (layered transparency, 3-layer card, live `frames`/`e2e` from the host); parallax shift still needs ORT landmarks |
+| E. ORT integration | done with real models (ORT 1.20.24) | `optic-core::vision` decoders (YuNet, Face Landmarker, blendshapes, palm, hand) + `optic-host::pipeline` wired into the tray loop, `--frames`, `--sla`, `--nv12`, `--probe-models`; measured YuNet 1.91 ms / Face Landmarker 4.84 ms / blendshapes 0.75 ms / palm 4.73 ms / hand 1.66 ms; HeadEye ~5.8 ms (over the 4 ms target), Hand 4.7 / 1.7 ms (under 8 ms); real face frames publish valid telemetry (110/120), mesh overlay verified |
+| F. Calibration store | done (synthetic telemetry; real gaze angles now published) | `gaze_calib.rs` session + 4 pipe ops (pair by timestamp, index slots, ridge fit, `OGST` persistence, clear); keyed by camera name (EDID hash deferred); host publishes real `gaze_raw_rad` / `head_euler_deg` for the fit |
+| G. Client SDK + demo | done | RAII lease + telemetry reader + calibration helpers tested; demo verified on a real desktop by screen capture (layered transparency, 3-layer card, live `frames`/`e2e` from the host); host now publishes real `eye_center_filtered_mm` when a face is in view |
 | H. Audit hardening | done | PE import scan on the real release binary; source + manifest + lock gates; SLA gate verdicts in `--sla` |
 | I. Docs | done | `AGENT_GUARDRAILS.md`, `VERIFICATION.md`, `OPTIMIZATION.md`, `models/README.md`, `CHANGELOG.md` up to v0.1.4 |
 
-### Next actions when assets arrive
+### Next actions (assets are in place)
 
-1. Drop the five ONNX files and `onnxruntime.dll` 1.20.x into `models/` / beside the exe.
-2. Add `ort` to `optic-core` behind a `ort-backend` feature, probe each `session.inputs[0]` layout,
-   and wire the `InferenceBackend` trait in `engine.rs` to real sessions.
-3. Measure HeadEye / Hand single-frame latency and the `< 4 ms` / `< 8 ms` gates.
+1. (done) Five ONNX files in `models/`, `onnxruntime.dll` 1.20.24 beside the exe; `--check-models` all `[ok]`.
+2. (done) `optic-core::ort_backend` wired through `optic-host::pipeline`; layout probing, decoders, geometry, telemetry.
+3. (done) HeadEye / Hand single-frame latency measured: HeadEye ~5.8 ms (over 4 ms), Hand 4.7 / 1.7 ms (under 8 ms).
+4. Next: verify the hand path with a real hand in view; re-capture the demo window with live parallax; full 5-point gaze calibration by a person; memory reduction (shared ORT thread pool / fewer sessions).
 4. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
    (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
 5. Launch `optic-parallax-demo` against the running host and verify parallax direction on screen.

@@ -12,6 +12,14 @@ pub const FACE_BLENDSHAPES: &str = "face_blendshapes.onnx";
 pub const PALM_DETECTOR: &str = "palm_detection.onnx";
 pub const HAND_LANDMARKER: &str = "hand_landmarker.onnx";
 
+/// One model output tensor copied into owned `f32` storage.
+#[derive(Clone, Debug)]
+pub struct ModelOutput {
+    pub name: String,
+    pub dims: Vec<i64>,
+    pub data: Vec<f32>,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ModelInput {
     /// Image tensor fed from the pixel pipeline; the spec is probed from the model.
@@ -24,6 +32,9 @@ pub enum ModelInput {
 pub struct ModelEntry {
     pub file: &'static str,
     pub input: ModelInput,
+    /// Canonical spec used for dynamic ONNX dims (e.g. YuNet's `[1, 3, -1, -1]`); `None` when
+    /// every spatial dim must be static.
+    pub fallback: Option<TensorSpec>,
 }
 
 /// Models loaded for a modality, in load order.
@@ -34,6 +45,7 @@ pub fn model_table(modality: Modality) -> &'static [ModelEntry] {
             order: ColorOrder::Bgr,
             unit_range: false,
         },
+        fallback: Some(TensorSpec::yunet_512x288()),
     };
     const FACE_LM: ModelEntry = ModelEntry {
         file: FACE_LANDMARKER,
@@ -41,10 +53,12 @@ pub fn model_table(modality: Modality) -> &'static [ModelEntry] {
             order: ColorOrder::Rgb,
             unit_range: true,
         },
+        fallback: Some(TensorSpec::face_landmarker_256()),
     };
     const BLENDSHAPES: ModelEntry = ModelEntry {
         file: FACE_BLENDSHAPES,
         input: ModelInput::Vector,
+        fallback: None,
     };
     const PALM: ModelEntry = ModelEntry {
         file: PALM_DETECTOR,
@@ -52,6 +66,7 @@ pub fn model_table(modality: Modality) -> &'static [ModelEntry] {
             order: ColorOrder::Rgb,
             unit_range: true,
         },
+        fallback: None,
     };
     const HAND: ModelEntry = ModelEntry {
         file: HAND_LANDMARKER,
@@ -59,10 +74,11 @@ pub fn model_table(modality: Modality) -> &'static [ModelEntry] {
             order: ColorOrder::Rgb,
             unit_range: true,
         },
+        fallback: None,
     };
     match modality {
         Modality::Guard => &[FACE_DETECT],
-        Modality::HeadEye => &[FACE_LM, BLENDSHAPES],
+        Modality::HeadEye => &[FACE_DETECT, FACE_LM, BLENDSHAPES],
         Modality::Hand => &[PALM, HAND],
         Modality::Idle => &[],
     }
@@ -70,29 +86,40 @@ pub fn model_table(modality: Modality) -> &'static [ModelEntry] {
 
 /// Build the tensor spec for a model input from its ONNX dimensions.
 ///
-/// Accepts `[1, 3, H, W]` (NCHW) and `[1, H, W, 3]` (NHWC) with static spatial dimensions and
-/// returns `None` for anything else (dynamic dims, non-3-channel input), so the caller can reject
-/// the model loudly instead of feeding it the wrong layout.
+/// Accepts `[1, 3, H, W]` (NCHW) and `[1, H, W, 3]` (NHWC). A dynamic batch dim (`<= 0`) counts
+/// as one; dynamic spatial dims (`-1`) fall back to `fallback` when it has the same layout, and
+/// are rejected otherwise. Non-3-channel inputs return `None`.
 pub fn tensor_spec_from_dims(
     dims: &[i64],
     order: ColorOrder,
     unit_range: bool,
+    fallback: Option<TensorSpec>,
 ) -> Option<TensorSpec> {
+    let nchw_fb = fallback.filter(|f| f.layout == TensorLayout::Nchw);
+    let nhwc_fb = fallback.filter(|f| f.layout == TensorLayout::Nhwc);
     match *dims {
-        [1, 3, h, w] if h > 0 && w > 0 => Some(TensorSpec {
-            width: w as usize,
-            height: h as usize,
-            layout: TensorLayout::Nchw,
-            order,
-            unit_range,
-        }),
-        [1, h, w, 3] if h > 0 && w > 0 => Some(TensorSpec {
-            width: w as usize,
-            height: h as usize,
-            layout: TensorLayout::Nhwc,
-            order,
-            unit_range,
-        }),
+        [b, 3, h, w] if (b == 1 || b <= 0) && h >= -1 && w >= -1 => {
+            let height = if h > 0 { h as usize } else { nchw_fb?.height };
+            let width = if w > 0 { w as usize } else { nchw_fb?.width };
+            Some(TensorSpec {
+                width,
+                height,
+                layout: TensorLayout::Nchw,
+                order,
+                unit_range,
+            })
+        }
+        [b, h, w, 3] if (b == 1 || b <= 0) && h >= -1 && w >= -1 => {
+            let height = if h > 0 { h as usize } else { nhwc_fb?.height };
+            let width = if w > 0 { w as usize } else { nhwc_fb?.width };
+            Some(TensorSpec {
+                width,
+                height,
+                layout: TensorLayout::Nhwc,
+                order,
+                unit_range,
+            })
+        }
         _ => None,
     }
 }
@@ -103,19 +130,38 @@ mod tests {
 
     #[test]
     fn spec_probe_accepts_nchw_and_nhwc_only() {
-        let nchw = tensor_spec_from_dims(&[1, 3, 256, 256], ColorOrder::Rgb, true).unwrap();
-        assert_eq!(nchw, TensorSpec::face_landmarker_256());
+        let nchw = tensor_spec_from_dims(&[1, 3, 256, 256], ColorOrder::Rgb, true, None).unwrap();
+        assert_eq!(nchw.layout, TensorLayout::Nchw);
+        assert_eq!((nchw.width, nchw.height), (256, 256));
 
-        let nhwc = tensor_spec_from_dims(&[1, 192, 192, 3], ColorOrder::Rgb, true).unwrap();
-        assert_eq!(nhwc.layout, TensorLayout::Nhwc);
-        assert_eq!((nhwc.width, nhwc.height), (192, 192));
+        let nhwc = tensor_spec_from_dims(&[1, 192, 192, 3], ColorOrder::Rgb, true, None).unwrap();
+        assert_eq!(nhwc, TensorSpec::palm_192());
 
-        let yunet = tensor_spec_from_dims(&[1, 3, 240, 320], ColorOrder::Bgr, false).unwrap();
-        assert_eq!(yunet, TensorSpec::yunet_320x240());
+        let yunet = tensor_spec_from_dims(&[1, 3, 288, 512], ColorOrder::Bgr, false, None).unwrap();
+        assert_eq!(yunet, TensorSpec::yunet_512x288());
 
-        assert!(tensor_spec_from_dims(&[1, 3, -1, -1], ColorOrder::Rgb, true).is_none());
-        assert!(tensor_spec_from_dims(&[1, 146, 2], ColorOrder::Rgb, true).is_none());
-        assert!(tensor_spec_from_dims(&[1, 1, 256, 256], ColorOrder::Rgb, true).is_none());
+        // Dynamic batch counts as one; dynamic spatial dims need a matching fallback layout.
+        let dyn_batch =
+            tensor_spec_from_dims(&[-1, 256, 256, 3], ColorOrder::Rgb, true, None).unwrap();
+        assert_eq!(dyn_batch, TensorSpec::face_landmarker_256());
+        let dyn_yunet = tensor_spec_from_dims(
+            &[1, 3, -1, -1],
+            ColorOrder::Bgr,
+            false,
+            Some(TensorSpec::yunet_512x288()),
+        )
+        .unwrap();
+        assert_eq!(dyn_yunet, TensorSpec::yunet_512x288());
+        assert!(tensor_spec_from_dims(
+            &[1, 3, -1, -1],
+            ColorOrder::Bgr,
+            false,
+            Some(TensorSpec::face_landmarker_256()),
+        )
+        .is_none());
+
+        assert!(tensor_spec_from_dims(&[1, 146, 2], ColorOrder::Rgb, true, None).is_none());
+        assert!(tensor_spec_from_dims(&[1, 1, 256, 256], ColorOrder::Rgb, true, None).is_none());
     }
 
     #[test]
@@ -123,9 +169,10 @@ mod tests {
         assert_eq!(model_table(Modality::Idle).len(), 0);
         assert_eq!(model_table(Modality::Guard)[0].file, FACE_DETECTOR);
         let head = model_table(Modality::HeadEye);
-        assert_eq!(head[0].file, FACE_LANDMARKER);
-        assert_eq!(head[1].file, FACE_BLENDSHAPES);
-        assert!(matches!(head[1].input, ModelInput::Vector));
+        assert_eq!(head[0].file, FACE_DETECTOR);
+        assert_eq!(head[1].file, FACE_LANDMARKER);
+        assert_eq!(head[2].file, FACE_BLENDSHAPES);
+        assert!(matches!(head[2].input, ModelInput::Vector));
         let hand = model_table(Modality::Hand);
         assert_eq!(hand[0].file, PALM_DETECTOR);
         assert_eq!(hand[1].file, HAND_LANDMARKER);

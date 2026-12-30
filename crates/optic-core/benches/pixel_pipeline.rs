@@ -47,22 +47,22 @@ fn main() {
 
     let cases: [(&str, Roi, TensorSpec); 4] = [
         (
-            "NV12 720p -> FaceLandmarker 256x256 NCHW RGB",
+            "NV12 720p -> FaceLandmarker 256x256 NHWC RGB",
             face_roi,
             TensorSpec::face_landmarker_256(),
         ),
         (
-            "NV12 720p -> YuNet 320x240 NCHW BGR",
+            "NV12 720p -> YuNet 512x288 NCHW BGR",
             Roi::new(640.0, 360.0, 1280.0, 720.0),
-            TensorSpec::yunet_320x240(),
+            TensorSpec::yunet_512x288(),
         ),
         (
-            "NV12 720p -> Palm 192x192 NCHW RGB",
+            "NV12 720p -> Palm 192x192 NHWC RGB",
             hand_roi,
             TensorSpec::palm_192(),
         ),
         (
-            "NV12 720p -> Hand 224x224 NCHW RGB",
+            "NV12 720p -> Hand 224x224 NHWC RGB",
             hand_roi,
             TensorSpec::hand_224(),
         ),

@@ -122,45 +122,45 @@ impl TensorSpec {
         self.width == 0 || self.height == 0
     }
 
-    /// YuNet face detector: BGR, `[0, 255]`, `[1, 3, 240, 320]`.
-    pub const fn yunet_320x240() -> Self {
+    /// YuNet face detector: BGR, `[0, 255]`, `[1, 3, 288, 512]` (16:9, both dims divisible by 32).
+    pub const fn yunet_512x288() -> Self {
         Self {
-            width: 320,
-            height: 240,
+            width: 512,
+            height: 288,
             layout: TensorLayout::Nchw,
             order: ColorOrder::Bgr,
             unit_range: false,
         }
     }
 
-    /// Face Landmarker: RGB, `[0, 1]`, `[1, 3, 256, 256]`.
+    /// Face Landmarker: RGB, `[0, 1]`, `[1, 256, 256, 3]` (NHWC, as the ONNX input expects).
     pub const fn face_landmarker_256() -> Self {
         Self {
             width: 256,
             height: 256,
-            layout: TensorLayout::Nchw,
+            layout: TensorLayout::Nhwc,
             order: ColorOrder::Rgb,
             unit_range: true,
         }
     }
 
-    /// Palm detector: RGB, `[0, 1]`, `[1, 3, 192, 192]`.
+    /// Palm detector: RGB, `[0, 1]`, `[1, 192, 192, 3]` (NHWC).
     pub const fn palm_192() -> Self {
         Self {
             width: 192,
             height: 192,
-            layout: TensorLayout::Nchw,
+            layout: TensorLayout::Nhwc,
             order: ColorOrder::Rgb,
             unit_range: true,
         }
     }
 
-    /// Hand landmarker: RGB, `[0, 1]`, `[1, 3, 224, 224]`.
+    /// Hand landmarker: RGB, `[0, 1]`, `[1, 224, 224, 3]` (NHWC).
     pub const fn hand_224() -> Self {
         Self {
             width: 224,
             height: 224,
-            layout: TensorLayout::Nchw,
+            layout: TensorLayout::Nhwc,
             order: ColorOrder::Rgb,
             unit_range: true,
         }
@@ -363,8 +363,7 @@ pub fn crop_affine_nv12(
         let du = (inv.m[0] * 65536.0) as i64;
         let y_need = (h - 1) * frame.y_stride + w + 15;
         let uv_need = (h / 2 - 1) * frame.uv_stride + w + 14;
-        if spec.layout == TensorLayout::Nchw
-            && spec.width >= 8
+        if spec.width >= 8
             && inv.m[0] >= 0.0
             && du <= 262_144
             && frame.y.len() >= y_need
@@ -451,7 +450,7 @@ fn crop_affine_nv12_scalar(
     }
 }
 
-/// AVX2 NV12 crop for NCHW destinations: eight destination pixels per iteration.
+/// AVX2 NV12 crop for NCHW and NHWC destinations: eight destination pixels per iteration.
 ///
 /// Each chunk samples four source bytes per pixel with two 16-byte loads per row and a
 /// `vpshufb` whose mask is built from the per-lane source offsets, so the inner loop has no
@@ -481,6 +480,7 @@ unsafe fn crop_affine_nv12_avx2(
     let y_ptr = frame.y.as_ptr();
     let uv_ptr = frame.uv.as_ptr();
 
+    let nchw = spec.layout == TensorLayout::Nchw;
     let bgr = spec.order == ColorOrder::Bgr;
     let scale = if spec.unit_range { 1.0 / 255.0 } else { 1.0 };
     let plane = spec.width * spec.height;
@@ -562,7 +562,7 @@ unsafe fn crop_affine_nv12_avx2(
                 );
                 write_rgb(
                     dst,
-                    true,
+                    nchw,
                     bgr,
                     scale,
                     plane,
@@ -731,9 +731,25 @@ unsafe fn crop_affine_nv12_avx2(
             }
 
             let idx = row_off + x;
-            _mm256_storeu_ps(dst_ptr.add(idx), r);
-            _mm256_storeu_ps(dst_ptr.add(plane + idx), g);
-            _mm256_storeu_ps(dst_ptr.add(2 * plane + idx), b);
+            if nchw {
+                _mm256_storeu_ps(dst_ptr.add(idx), r);
+                _mm256_storeu_ps(dst_ptr.add(plane + idx), g);
+                _mm256_storeu_ps(dst_ptr.add(2 * plane + idx), b);
+            } else {
+                // NHWC: interleave the three 8-lane vectors into 24 contiguous floats.
+                let mut rr = [0.0f32; 8];
+                let mut gg = [0.0f32; 8];
+                let mut bb = [0.0f32; 8];
+                _mm256_storeu_ps(rr.as_mut_ptr(), r);
+                _mm256_storeu_ps(gg.as_mut_ptr(), g);
+                _mm256_storeu_ps(bb.as_mut_ptr(), b);
+                let o = idx * 3;
+                for i in 0..8 {
+                    *dst_ptr.add(o + i * 3) = rr[i];
+                    *dst_ptr.add(o + i * 3 + 1) = gg[i];
+                    *dst_ptr.add(o + i * 3 + 2) = bb[i];
+                }
+            }
         }
 
         let tail = chunks * 8;
@@ -746,7 +762,7 @@ unsafe fn crop_affine_nv12_avx2(
             );
             write_rgb(
                 dst,
-                true,
+                nchw,
                 bgr,
                 scale,
                 plane,
@@ -1173,6 +1189,20 @@ mod tests {
                 height: 48,
                 layout: TensorLayout::Nchw,
                 order: ColorOrder::Rgb,
+                unit_range: false,
+            },
+            TensorSpec {
+                width: 37,
+                height: 29,
+                layout: TensorLayout::Nhwc,
+                order: ColorOrder::Rgb,
+                unit_range: true,
+            },
+            TensorSpec {
+                width: 64,
+                height: 48,
+                layout: TensorLayout::Nhwc,
+                order: ColorOrder::Bgr,
                 unit_range: false,
             },
         ];

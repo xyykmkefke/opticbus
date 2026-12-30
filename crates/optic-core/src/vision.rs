@@ -1,0 +1,585 @@
+//! Pure decoders for the ONNX model outputs: YuNet face boxes, Face Landmarker mesh,
+//! blendshape MLP, palm detector boxes and hand landmarks.
+//!
+//! Every decoder takes the [`ModelOutput`] slices exactly as the sessions return them and
+//! produces coordinates in the model's input pixel space; the host maps them to image pixels
+//! through the crop ROI affine.
+
+use crate::models::ModelOutput;
+
+pub const YUNET_SCORE_THRESHOLD: f32 = 0.6;
+pub const YUNET_NMS_THRESHOLD: f32 = 0.3;
+pub const YUNET_STRIDES: [usize; 3] = [8, 16, 32];
+
+pub const PALM_SCORE_THRESHOLD: f32 = 0.5;
+pub const PALM_NMS_THRESHOLD: f32 = 0.3;
+pub const PALM_ANCHOR_COUNT: usize = 2016;
+pub const PALM_KEYPOINTS: usize = 7;
+
+pub const FACE_LANDMARK_COUNT: usize = 478;
+pub const HAND_LANDMARK_COUNT: usize = 21;
+pub const BLENDSHAPE_COUNT: usize = 52;
+
+/// MediaPipe Face Landmarker landmark indices the blendshape MLP reads (146 x,y pairs),
+/// in the order of `blendshape_subset.json` from the model repository.
+pub const BLENDSHAPE_SUBSET: [usize; 146] = [
+    0, 1, 4, 5, 6, 7, 8, 10, 13, 14, 17, 21, 33, 37, 39, 40, 46, 52, 53, 54, 55, 58, 61, 63, 65,
+    66, 67, 70, 78, 80, 81, 82, 84, 87, 88, 91, 93, 95, 103, 105, 107, 109, 127, 132, 133, 136, 144, 145, 146, 148,
+    149, 150, 152, 153, 154, 155, 157, 158, 159, 160, 161, 162, 163, 168, 172, 173, 176, 178, 181, 185, 191, 195, 197, 234, 246,
+    249, 251, 263, 267, 269, 270, 276, 282, 283, 284, 285, 288, 291, 293, 295, 296, 297, 300, 308, 310, 311, 312, 314, 317, 318,
+    321, 323, 324, 332, 334, 336, 338, 356, 361, 362, 365, 373, 374, 375, 377, 378, 379, 380, 381, 382, 384, 385, 386, 387, 388,
+    389, 390, 397, 398, 400, 402, 405, 409, 415, 454, 466, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477,
+];
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn find<'a>(outputs: &'a [ModelOutput], name: &str) -> Option<&'a ModelOutput> {
+    outputs.iter().find(|o| o.name == name)
+}
+
+fn output_at(outputs: &[ModelOutput], index: usize, len: usize) -> Option<&[f32]> {
+    let out = outputs.get(index)?;
+    if out.data.len() < len {
+        return None;
+    }
+    Some(&out.data[..len])
+}
+
+// ================= YuNet face detector =================
+
+/// One decoded YuNet face box with its 5 keypoints (right eye, left eye, nose tip, right
+/// mouth corner, left mouth corner), in detector input pixels.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FaceDetection {
+    pub score: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub keypoints: [[f32; 2]; 5],
+}
+
+impl FaceDetection {
+    pub fn width(&self) -> f32 {
+        self.x2 - self.x1
+    }
+
+    pub fn height(&self) -> f32 {
+        self.y2 - self.y1
+    }
+
+    pub fn center(&self) -> [f32; 2] {
+        [(self.x1 + self.x2) * 0.5, (self.y1 + self.y2) * 0.5]
+    }
+
+    pub fn area(&self) -> f32 {
+        self.width().max(0.0) * self.height().max(0.0)
+    }
+
+    pub fn iou(&self, other: &Self) -> f32 {
+        box_iou(
+            [self.x1, self.y1, self.x2, self.y2],
+            [other.x1, other.y1, other.x2, other.y2],
+        )
+    }
+}
+
+/// Decode the 12 YuNet outputs (`cls_s`/`obj_s`/`bbox_s`/`kps_s` for strides 8/16/32) into
+/// NMS-filtered face detections. The graph already applies sigmoid to `cls`/`obj`, so the
+/// confidence is `sqrt(cls * obj)` as in OpenCV's `FaceDetectorYN`.
+pub fn decode_yunet(
+    outputs: &[ModelOutput],
+    input_w: usize,
+    input_h: usize,
+    score_threshold: f32,
+    nms_threshold: f32,
+) -> Vec<FaceDetection> {
+    let mut dets = Vec::new();
+    for stride in YUNET_STRIDES {
+        let (Some(cls), Some(obj), Some(bbox), Some(kps)) = (
+            find(outputs, &format!("cls_{stride}")),
+            find(outputs, &format!("obj_{stride}")),
+            find(outputs, &format!("bbox_{stride}")),
+            find(outputs, &format!("kps_{stride}")),
+        ) else {
+            continue;
+        };
+        let cols = input_w / stride;
+        let rows = input_h / stride;
+        let n = cols * rows;
+        if cls.data.len() < n
+            || obj.data.len() < n
+            || bbox.data.len() < n * 4
+            || kps.data.len() < n * 10
+        {
+            continue;
+        }
+        let sf = stride as f32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let score = (cls.data[idx].clamp(0.0, 1.0) * obj.data[idx].clamp(0.0, 1.0)).sqrt();
+                if score < score_threshold {
+                    continue;
+                }
+                let b = &bbox.data[idx * 4..idx * 4 + 4];
+                let cx = (b[0] + c as f32) * sf;
+                let cy = (b[1] + r as f32) * sf;
+                let w = b[2].exp() * sf;
+                let h = b[3].exp() * sf;
+                let k = &kps.data[idx * 10..idx * 10 + 10];
+                let mut keypoints = [[0.0f32; 2]; 5];
+                for (j, kp) in keypoints.iter_mut().enumerate() {
+                    *kp = [
+                        (k[2 * j] + c as f32) * sf,
+                        (k[2 * j + 1] + r as f32) * sf,
+                    ];
+                }
+                dets.push(FaceDetection {
+                    score,
+                    x1: (cx - w * 0.5).clamp(0.0, input_w as f32),
+                    y1: (cy - h * 0.5).clamp(0.0, input_h as f32),
+                    x2: (cx + w * 0.5).clamp(0.0, input_w as f32),
+                    y2: (cy + h * 0.5).clamp(0.0, input_h as f32),
+                    keypoints,
+                });
+            }
+        }
+    }
+    nms_faces(dets, nms_threshold)
+}
+
+fn nms_faces(mut dets: Vec<FaceDetection>, threshold: f32) -> Vec<FaceDetection> {
+    dets.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<FaceDetection> = Vec::with_capacity(dets.len().min(8));
+    for det in dets {
+        if kept.iter().all(|k| det.iou(k) < threshold) {
+            kept.push(det);
+        }
+    }
+    kept
+}
+
+// ================= Face Landmarker + blendshapes =================
+
+/// Decoded Face Landmarker output: 478 landmarks `(x, y, z)` in crop pixels plus the face
+/// presence probability.
+#[derive(Clone, Debug)]
+pub struct FaceMesh {
+    pub landmarks: [[f32; 3]; FACE_LANDMARK_COUNT],
+    pub presence: f32,
+    /// Second scalar head of the model (`Identity_2`), kept for diagnostics.
+    pub aux: f32,
+}
+
+/// `Identity` = 478 x (x,y,z) in crop pixels, `Identity_1` = presence logit, `Identity_2` =
+/// auxiliary scalar.
+pub fn decode_face_landmarker(outputs: &[ModelOutput]) -> Option<FaceMesh> {
+    let pts = output_at(outputs, 0, FACE_LANDMARK_COUNT * 3)?;
+    let mut landmarks = [[0.0f32; 3]; FACE_LANDMARK_COUNT];
+    for (i, lm) in landmarks.iter_mut().enumerate() {
+        *lm = [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]];
+    }
+    let presence = sigmoid(*outputs.get(1)?.data.first()?);
+    let aux = outputs
+        .get(2)
+        .and_then(|o| o.data.first().copied())
+        .map(sigmoid)
+        .unwrap_or(0.0);
+    Some(FaceMesh {
+        landmarks,
+        presence,
+        aux,
+    })
+}
+
+/// Build the `[1, 146, 2]` blendshape MLP input from image-pixel landmarks.
+pub fn blendshape_input(landmarks_img: &[[f32; 3]; FACE_LANDMARK_COUNT]) -> [f32; 146 * 2] {
+    let mut input = [0.0f32; 146 * 2];
+    for (i, &idx) in BLENDSHAPE_SUBSET.iter().enumerate() {
+        input[i * 2] = landmarks_img[idx][0];
+        input[i * 2 + 1] = landmarks_img[idx][1];
+    }
+    input
+}
+
+/// `StatefulPartitionedCall:0` = 52 blendshape scores already in `[0, 1]`.
+pub fn decode_blendshapes(outputs: &[ModelOutput]) -> [f32; BLENDSHAPE_COUNT] {
+    let mut scores = [0.0f32; BLENDSHAPE_COUNT];
+    if let Some(out) = outputs.first() {
+        for (i, s) in scores.iter_mut().enumerate() {
+            *s = out.data.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        }
+    }
+    scores
+}
+
+// ================= Palm detector =================
+
+/// One decoded palm box with its 7 keypoints, in detector input pixels.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PalmDetection {
+    pub score: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub keypoints: [[f32; 2]; PALM_KEYPOINTS],
+}
+
+impl PalmDetection {
+    pub fn center(&self) -> [f32; 2] {
+        [(self.x1 + self.x2) * 0.5, (self.y1 + self.y2) * 0.5]
+    }
+
+    pub fn iou(&self, other: &Self) -> f32 {
+        box_iou(
+            [self.x1, self.y1, self.x2, self.y2],
+            [other.x1, other.y1, other.x2, other.y2],
+        )
+    }
+}
+
+/// Anchor `(cx, cy)` for output row `index`, normalised to `[0, 1]` of the detector input:
+/// 24x24 cells with 2 anchors (stride 8) followed by 12x12 cells with 6 anchors (stride 16).
+pub fn palm_anchor(index: usize) -> [f32; 2] {
+    const S8_CELLS: usize = 24 * 24 * 2;
+    if index < S8_CELLS {
+        let cell = index / 2;
+        let col = cell % 24;
+        let row = cell / 24;
+        [(col as f32 + 0.5) / 24.0, (row as f32 + 0.5) / 24.0]
+    } else {
+        let cell = (index - S8_CELLS) / 6;
+        let col = cell % 12;
+        let row = cell / 12;
+        [(col as f32 + 0.5) / 12.0, (row as f32 + 0.5) / 12.0]
+    }
+}
+
+/// Decode the palm detector outputs (`Identity` = 2016 x 18 regressors, `Identity_1` = 2016
+/// logits) into NMS-filtered boxes in detector input pixels.
+pub fn decode_palm(
+    outputs: &[ModelOutput],
+    input_size: usize,
+    score_threshold: f32,
+    nms_threshold: f32,
+) -> Vec<PalmDetection> {
+    let (Some(reg), Some(cls)) = (outputs.first(), outputs.get(1)) else {
+        return Vec::new();
+    };
+    let n = (reg.data.len() / 18)
+        .min(cls.data.len())
+        .min(PALM_ANCHOR_COUNT);
+    let scale = input_size as f32;
+    let mut dets = Vec::new();
+    for i in 0..n {
+        let score = sigmoid(cls.data[i]);
+        if score < score_threshold {
+            continue;
+        }
+        let r = &reg.data[i * 18..i * 18 + 18];
+        let anchor = palm_anchor(i);
+        let cx = r[0] / scale;
+        let cy = r[1] / scale;
+        let w = r[2] / scale;
+        let h = r[3] / scale;
+        let mut keypoints = [[0.0f32; 2]; PALM_KEYPOINTS];
+        for (j, kp) in keypoints.iter_mut().enumerate() {
+            *kp = [
+                (r[4 + 2 * j] / scale + anchor[0]) * scale,
+                (r[4 + 2 * j + 1] / scale + anchor[1]) * scale,
+            ];
+        }
+        dets.push(PalmDetection {
+            score,
+            x1: (cx - w * 0.5 + anchor[0]) * scale,
+            y1: (cy - h * 0.5 + anchor[1]) * scale,
+            x2: (cx + w * 0.5 + anchor[0]) * scale,
+            y2: (cy + h * 0.5 + anchor[1]) * scale,
+            keypoints,
+        });
+    }
+    dets.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<PalmDetection> = Vec::with_capacity(dets.len().min(4));
+    for det in dets {
+        if kept.iter().all(|k| det.iou(k) < nms_threshold) {
+            kept.push(det);
+        }
+    }
+    kept
+}
+
+// ================= Hand landmarker =================
+
+/// Decoded hand landmarker output: 21 landmarks in 224 px crop coordinates, 21 metric world
+/// landmarks, presence confidence and the model's handedness score (`1.0` = right in the
+/// mirrored selfie convention the model was trained on).
+#[derive(Clone, Debug)]
+pub struct HandResult {
+    pub landmarks: [[f32; 3]; HAND_LANDMARK_COUNT],
+    pub world: [[f32; 3]; HAND_LANDMARK_COUNT],
+    pub confidence: f32,
+    pub handedness: f32,
+}
+
+/// `Identity` = 21 x (x,y,z) in 224 px crop space, `Identity_1` = presence confidence,
+/// `Identity_2` = handedness score, `Identity_3` = 21 metric world landmarks.
+pub fn decode_hand_landmarker(outputs: &[ModelOutput]) -> Option<HandResult> {
+    let lm = output_at(outputs, 0, HAND_LANDMARK_COUNT * 3)?;
+    let confidence = *outputs.get(1)?.data.first()?;
+    let handedness = *outputs.get(2)?.data.first()?;
+    let world = output_at(outputs, 3, HAND_LANDMARK_COUNT * 3)?;
+    let mut landmarks = [[0.0f32; 3]; HAND_LANDMARK_COUNT];
+    let mut world_lm = [[0.0f32; 3]; HAND_LANDMARK_COUNT];
+    for i in 0..HAND_LANDMARK_COUNT {
+        landmarks[i] = [lm[i * 3], lm[i * 3 + 1], lm[i * 3 + 2]];
+        world_lm[i] = [world[i * 3], world[i * 3 + 1], world[i * 3 + 2]];
+    }
+    Some(HandResult {
+        landmarks,
+        world: world_lm,
+        confidence,
+        handedness,
+    })
+}
+
+/// Whether the hand is the subject's right hand, corrected for non-mirrored camera frames.
+///
+/// MediaPipe trains handedness on mirrored selfie input: a score above 0.5 ("Right") on a
+/// non-mirrored frame is the subject's left hand, so the label is flipped here.
+pub fn is_right_hand_non_mirrored(handedness_score: f32) -> bool {
+    handedness_score < 0.5
+}
+
+/// Wrist-relative metric joints (`world[i] - world[0]`), as published in `HandTelemetry`.
+pub fn wrist_relative(world: &[[f32; 3]; HAND_LANDMARK_COUNT]) -> [[f32; 3]; HAND_LANDMARK_COUNT] {
+    let w = world[0];
+    let mut out = [[0.0f32; 3]; HAND_LANDMARK_COUNT];
+    for (dst, src) in out.iter_mut().zip(world.iter()) {
+        *dst = [src[0] - w[0], src[1] - w[1], src[2] - w[2]];
+    }
+    out
+}
+
+fn box_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let ix1 = a[0].max(b[0]);
+    let iy1 = a[1].max(b[1]);
+    let ix2 = a[2].min(b[2]);
+    let iy2 = a[3].min(b[3]);
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    let union = area_a + area_b - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(name: &str, data: Vec<f32>) -> ModelOutput {
+        ModelOutput {
+            name: name.to_string(),
+            dims: vec![1, data.len() as i64],
+            data,
+        }
+    }
+
+    #[test]
+    fn yunet_decodes_one_hot_cell_into_a_box() {
+        let stride = 16usize;
+        let (w, h) = (128usize, 64usize);
+        let cols = w / stride;
+        let rows = h / stride;
+        let n = cols * rows;
+        let cell = 3 * cols + 5; // row 3, col 5
+        let mut cls = vec![0.0f32; n];
+        let mut obj = vec![0.0f32; n];
+        let mut bbox = vec![0.0f32; n * 4];
+        let mut kps = vec![0.0f32; n * 10];
+        cls[cell] = 0.81;
+        obj[cell] = 1.0;
+        bbox[cell * 4 + 2] = 0.0; // w = exp(0) * 16
+        bbox[cell * 4 + 3] = 0.0;
+        kps[cell * 10] = 0.25;
+        kps[cell * 10 + 1] = -0.25;
+
+        let n8 = (w / 8) * (h / 8);
+        let n32 = (w / 32) * (h / 32);
+        let outputs = vec![
+            output("cls_8", vec![0.0; n8]),
+            output("obj_8", vec![0.0; n8]),
+            output("bbox_8", vec![0.0; n8 * 4]),
+            output("kps_8", vec![0.0; n8 * 10]),
+            output("cls_16", cls),
+            output("obj_16", obj),
+            output("bbox_16", bbox),
+            output("kps_16", kps),
+            output("cls_32", vec![0.0; n32]),
+            output("obj_32", vec![0.0; n32]),
+            output("bbox_32", vec![0.0; n32 * 4]),
+            output("kps_32", vec![0.0; n32 * 10]),
+        ];
+        let dets = decode_yunet(&outputs, w, h, 0.6, 0.3);
+        assert_eq!(dets.len(), 1);
+        let d = dets[0];
+        assert!((d.score - 0.9).abs() < 1e-5, "score {}", d.score);
+        assert!((d.x1 - (5.0 * 16.0 - 8.0)).abs() < 1e-4, "x1 {}", d.x1);
+        assert!((d.y1 - (3.0 * 16.0 - 8.0)).abs() < 1e-4, "y1 {}", d.y1);
+        assert!((d.x2 - (5.0 * 16.0 + 8.0)).abs() < 1e-4, "x2 {}", d.x2);
+        assert!((d.y2 - (3.0 * 16.0 + 8.0)).abs() < 1e-4, "y2 {}", d.y2);
+        assert!((d.keypoints[0][0] - (5.0 + 0.25) * 16.0).abs() < 1e-4);
+        assert!((d.keypoints[0][1] - (3.0 - 0.25) * 16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn yunet_nms_keeps_the_highest_score_of_overlapping_boxes() {
+        let stride = 16usize;
+        let (w, h) = (32usize, 16usize);
+        let n = (w / stride) * (h / stride); // 2 cells
+        let mut cls = vec![0.0f32; n];
+        let mut obj = vec![0.0f32; n];
+        let mut bbox = vec![0.0f32; n * 4];
+        let kps = vec![0.0f32; n * 10];
+        cls[0] = 0.64;
+        obj[0] = 1.0;
+        cls[1] = 0.81;
+        obj[1] = 1.0;
+        // Double the box width (32 px) so the two neighbouring boxes overlap by half.
+        for cell in 0..n {
+            bbox[cell * 4 + 2] = 2.0f32.ln();
+        }
+        let outputs = vec![
+            output("cls_16", cls),
+            output("obj_16", obj),
+            output("bbox_16", bbox),
+            output("kps_16", kps),
+        ];
+        // Clipped boxes are 24x16, one stride apart -> IoU 0.5 >= 0.3 -> only the best stays.
+        let dets = decode_yunet(&outputs, w, h, 0.5, 0.3);
+        assert_eq!(dets.len(), 1);
+        assert!((dets[0].score - 0.9).abs() < 1e-5);
+        // A stricter threshold above the IoU keeps both.
+        let both = decode_yunet(&outputs, w, h, 0.5, 0.7);
+        assert_eq!(both.len(), 2);
+    }
+
+    #[test]
+    fn face_landmarker_decodes_mesh_and_presence() {
+        let mut pts = vec![0.0f32; FACE_LANDMARK_COUNT * 3];
+        pts[0] = 10.0;
+        pts[1] = 20.0;
+        pts[2] = 3.0;
+        pts[3 * 477] = 250.0;
+        pts[3 * 477 + 1] = 240.0;
+        let outputs = vec![
+            output("Identity", pts),
+            output("Identity_1", vec![0.0]),
+            output("Identity_2", vec![-10.0]),
+        ];
+        let mesh = decode_face_landmarker(&outputs).unwrap();
+        assert_eq!(mesh.landmarks[0], [10.0, 20.0, 3.0]);
+        assert_eq!(mesh.landmarks[477], [250.0, 240.0, 0.0]);
+        assert!((mesh.presence - 0.5).abs() < 1e-6);
+        assert!(mesh.aux < 0.01);
+        assert!(decode_face_landmarker(&outputs[..1]).is_none());
+        let short = vec![output("Identity", vec![0.0; 10])];
+        assert!(decode_face_landmarker(&short).is_none());
+    }
+
+    #[test]
+    fn blendshape_input_follows_the_subset_order() {
+        let mut lm = [[0.0f32; 3]; FACE_LANDMARK_COUNT];
+        for (i, p) in lm.iter_mut().enumerate() {
+            *p = [i as f32, i as f32 + 0.5, 0.0];
+        }
+        let input = blendshape_input(&lm);
+        assert_eq!(input.len(), 292);
+        assert_eq!(input[0], 0.0);
+        assert_eq!(input[1], 0.5);
+        assert_eq!(input[2], 1.0);
+        assert_eq!(input[3], 1.5);
+        let last = BLENDSHAPE_SUBSET[145];
+        assert_eq!(input[290], last as f32);
+        assert_eq!(input[291], last as f32 + 0.5);
+        let scores = decode_blendshapes(&[output("StatefulPartitionedCall:0", (0..52).map(|i| i as f32 / 52.0).collect())]);
+        assert_eq!(scores.len(), 52);
+        assert!((scores[51] - 51.0 / 52.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn palm_anchor_grid_matches_the_reference_layout() {
+        let a0 = palm_anchor(0);
+        assert!((a0[0] - 0.5 / 24.0).abs() < 1e-6 && (a0[1] - 0.5 / 24.0).abs() < 1e-6);
+        let a2 = palm_anchor(2);
+        assert!((a2[0] - 1.5 / 24.0).abs() < 1e-6 && (a2[1] - 0.5 / 24.0).abs() < 1e-6);
+        let a1152 = palm_anchor(1152);
+        assert!((a1152[0] - 0.5 / 12.0).abs() < 1e-6 && (a1152[1] - 0.5 / 12.0).abs() < 1e-6);
+        let a_last = palm_anchor(PALM_ANCHOR_COUNT - 1);
+        assert!((a_last[0] - 11.5 / 12.0).abs() < 1e-6 && (a_last[1] - 11.5 / 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn palm_decode_scales_deltas_from_the_anchor() {
+        let mut reg = vec![0.0f32; PALM_ANCHOR_COUNT * 18];
+        let mut cls = vec![-20.0f32; PALM_ANCHOR_COUNT];
+        // anchor 0 sits at (0.5/24, 0.5/24); a 96 px box centred on the anchor.
+        reg[0] = 0.0;
+        reg[1] = 0.0;
+        reg[2] = 96.0;
+        reg[3] = 96.0;
+        reg[4] = 192.0; // keypoint 0 x delta -> +1 normalised
+        reg[5] = 0.0;
+        cls[0] = 4.0;
+        let outputs = vec![output("Identity", reg), output("Identity_1", cls)];
+        let dets = decode_palm(&outputs, 192, 0.5, 0.3);
+        assert_eq!(dets.len(), 1);
+        let d = dets[0];
+        let ax = 0.5 / 24.0 * 192.0;
+        assert!((d.score - sigmoid(4.0)).abs() < 1e-5);
+        assert!((d.x1 - (ax - 48.0)).abs() < 1e-3, "x1 {}", d.x1);
+        assert!((d.y1 - (ax - 48.0)).abs() < 1e-3, "y1 {}", d.y1);
+        assert!((d.x2 - (ax + 48.0)).abs() < 1e-3, "x2 {}", d.x2);
+        assert!((d.y2 - (ax + 48.0)).abs() < 1e-3, "y2 {}", d.y2);
+        assert!((d.keypoints[0][0] - (ax + 192.0)).abs() < 1e-3);
+        assert!((d.keypoints[0][1] - ax).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hand_landmarker_decodes_outputs_and_flips_handedness() {
+        let lm: Vec<f32> = (0..63).map(|i| i as f32).collect();
+        let world: Vec<f32> = (0..63).map(|i| (i as f32) * 0.001).collect();
+        let outputs = vec![
+            output("Identity", lm),
+            output("Identity_1", vec![0.9]),
+            output("Identity_2", vec![0.8]),
+            output("Identity_3", world),
+        ];
+        let hand = decode_hand_landmarker(&outputs).unwrap();
+        assert_eq!(hand.landmarks[0], [0.0, 1.0, 2.0]);
+        assert_eq!(hand.landmarks[20], [60.0, 61.0, 62.0]);
+        assert!((hand.confidence - 0.9).abs() < 1e-6);
+        assert!((hand.handedness - 0.8).abs() < 1e-6);
+        assert!(is_right_hand_non_mirrored(0.2));
+        assert!(!is_right_hand_non_mirrored(0.8));
+        let rel = wrist_relative(&hand.world);
+        assert_eq!(rel[0], [0.0, 0.0, 0.0]);
+        assert!((rel[20][0] - 0.06).abs() < 1e-6);
+        assert!(decode_hand_landmarker(&outputs[..3]).is_none());
+    }
+
+    #[test]
+    fn box_iou_handles_disjoint_and_identical_boxes() {
+        assert_eq!(box_iou([0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]), 0.0);
+        assert!((box_iou([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]) - 1.0).abs() < 1e-6);
+        assert_eq!(box_iou([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]), 0.0);
+    }
+}

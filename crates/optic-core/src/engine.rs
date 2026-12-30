@@ -219,6 +219,11 @@ impl<B: InferenceBackend> Engine<B> {
         self.session.is_some()
     }
 
+    /// The loaded session of the active modality, if any.
+    pub fn session(&self) -> Option<&B::Session> {
+        self.session.as_ref().map(|(_, s)| s)
+    }
+
     pub fn events(&self) -> &[EngineEvent] {
         &self.events
     }

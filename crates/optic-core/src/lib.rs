@@ -7,3 +7,4 @@ pub mod models;
 #[cfg(feature = "ort-backend")]
 pub mod ort_backend;
 pub mod pixel;
+pub mod vision;

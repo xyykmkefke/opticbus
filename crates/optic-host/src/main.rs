@@ -436,7 +436,8 @@ fn main() {
                 Ok(s) => {
                     if let Some(dev) = enumerate_devices().ok().and_then(|d| d.into_iter().next()) {
                         state.set_calibration_key(optic_host::calibration_store::device_key(
-                            &dev.name, 0,
+                            &dev.name,
+                            optic_host::display::primary_monitor_hash(),
                         ));
                     }
                     session = Some(s);

@@ -94,6 +94,54 @@ impl OpticClient {
         }
     }
 
+    /// Begin a gaze calibration session. Only the current lease holder is accepted.
+    pub fn start_gaze_calibration(&self, lease_id: u64) -> Result<(), ClientError> {
+        self.calibration_op(ControlOp::StartGazeCalibration, lease_id)?;
+        Ok(())
+    }
+
+    /// Submit one calibration sample paired with the telemetry frame at `frame_timestamp_us`
+    /// (`0` pairs with the newest frame). Returns the timestamp of the frame actually paired.
+    pub fn submit_gaze_sample(
+        &self,
+        lease_id: u64,
+        sample_index: u8,
+        target_uv: [f32; 2],
+        frame_timestamp_us: u64,
+    ) -> Result<u64, ClientError> {
+        let mut req = request(ControlOp::SubmitGazeSample, Modality::HeadEye, lease_id);
+        req.sample_index = sample_index;
+        req.target_uv = target_uv;
+        req.frame_timestamp_us = frame_timestamp_us;
+        let resp = self.pipe.call(&req)?;
+        if resp.status != control_status::OK {
+            return Err(ClientError::InvalidRequest);
+        }
+        Ok(resp.frame_timestamp_us)
+    }
+
+    /// Fit the collected samples and persist the calibration.
+    pub fn commit_gaze_calibration(&self, lease_id: u64) -> Result<(), ClientError> {
+        self.calibration_op(ControlOp::CommitGazeCalibration, lease_id)?;
+        Ok(())
+    }
+
+    /// Drop the active calibration and remove the persisted record.
+    pub fn clear_gaze_calibration(&self, lease_id: u64) -> Result<(), ClientError> {
+        self.calibration_op(ControlOp::ClearGazeCalibration, lease_id)?;
+        Ok(())
+    }
+
+    fn calibration_op(&self, op: ControlOp, lease_id: u64) -> Result<ControlResponse, ClientError> {
+        let resp = self
+            .pipe
+            .call(&request(op, Modality::HeadEye, lease_id))?;
+        if resp.status != control_status::OK {
+            return Err(ClientError::InvalidRequest);
+        }
+        Ok(resp)
+    }
+
     fn heartbeat(&self, lease_id: u64, modality: Modality) -> Result<bool, ClientError> {
         let resp = self.pipe.call(&request(ControlOp::Heartbeat, modality, lease_id))?;
         Ok(resp.status == control_status::OK)
@@ -129,6 +177,32 @@ impl<'a> LeaseGuard<'a> {
             self.released = true;
         }
         Ok(ok)
+    }
+
+    /// Begin a gaze calibration session bound to this lease.
+    pub fn start_gaze_calibration(&self) -> Result<(), ClientError> {
+        self.client.start_gaze_calibration(self.lease_id)
+    }
+
+    /// Submit one calibration sample for this lease; see [`OpticClient::submit_gaze_sample`].
+    pub fn submit_gaze_sample(
+        &self,
+        sample_index: u8,
+        target_uv: [f32; 2],
+        frame_timestamp_us: u64,
+    ) -> Result<u64, ClientError> {
+        self.client
+            .submit_gaze_sample(self.lease_id, sample_index, target_uv, frame_timestamp_us)
+    }
+
+    /// Fit and persist the calibration for this lease.
+    pub fn commit_gaze_calibration(&self) -> Result<(), ClientError> {
+        self.client.commit_gaze_calibration(self.lease_id)
+    }
+
+    /// Clear the calibration for this lease.
+    pub fn clear_gaze_calibration(&self) -> Result<(), ClientError> {
+        self.client.clear_gaze_calibration(self.lease_id)
     }
 
     /// Release explicitly; dropping the guard does the same.
@@ -256,6 +330,78 @@ mod tests {
             Err(e) => panic!("expected Yielded, got error {e:?}"),
             Ok(_) => panic!("expected Yielded, got a lease"),
         }
+    }
+
+    fn gaze_frame(ts: u64, gx: f32) -> VisionTelemetry {
+        let mut f = VisionTelemetry {
+            timestamp_us: ts,
+            e2e_latency_us: 0,
+            face_count: 1,
+            hand_count: 0,
+            intruder_alert: 0,
+            _pad0: 0,
+            faces: [optic_protocol::FaceTelemetry {
+                valid: 1,
+                confidence: 1.0,
+                eye_center_raw_mm: [0.0; 3],
+                eye_center_filtered_mm: [0.0; 3],
+                head_euler_deg: [0.0; 3],
+                gaze_raw_rad: [gx, 0.02],
+                gaze_screen_uv: [0.0; 2],
+                gaze_confidence: 1.0,
+                blendshapes: [0.0; 52],
+            }; 4],
+            hands: [optic_protocol::HandTelemetry {
+                valid: 0,
+                is_right_hand: 0,
+                confidence: 0.0,
+                joints_3d: [[0.0; 3]; 21],
+            }; 2],
+            raw_face_landmarks: [[0.0; 3]; 478],
+        };
+        f.faces[0].valid = 1;
+        f
+    }
+
+    #[test]
+    fn calibration_helpers_drive_the_pipe_ops() {
+        let (pipe, shm) = names("calib");
+        let (state, _stop) = spawn_test_host(&pipe, &shm);
+        let dir = std::env::temp_dir().join(format!("opticbus_client_calib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("calibration.bin");
+        let key = optic_host::calibration_store::device_key("client-test", 0);
+        state.configure_calibration(Some(path.clone()), key);
+
+        let client = OpticClient::connect_to(&pipe).expect("connect");
+        let guard = client.acquire(Modality::HeadEye).expect("acquire");
+        guard.start_gaze_calibration().expect("start");
+        for i in 0..5u8 {
+            let gx = i as f32 * 0.05 - 0.1;
+            let ts = 10_000 + i as u64 * 16_666;
+            state.publish(&gaze_frame(ts, gx), Modality::HeadEye, 0);
+            let paired = guard
+                .submit_gaze_sample(i, [0.5 + gx, 0.52], ts)
+                .expect("submit");
+            assert_eq!(paired, ts);
+        }
+        guard.commit_gaze_calibration().expect("commit");
+        assert!(state.active_calibration().is_some());
+        assert!(optic_host::calibration_store::CalibrationStore::load(&path)
+            .unwrap()
+            .get(key)
+            .is_some());
+
+        guard.clear_gaze_calibration().expect("clear");
+        assert!(state.active_calibration().is_none());
+
+        // Without the lease the host rejects the op.
+        guard.release();
+        assert!(matches!(
+            client.start_gaze_calibration(1),
+            Err(ClientError::InvalidRequest)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

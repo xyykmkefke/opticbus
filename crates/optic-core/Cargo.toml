@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# ONNX Runtime backend (needs models/*.onnx + onnxruntime.dll at runtime, see models/README.md).
+ort-backend = ["dep:ort", "dep:ort-sys"]
+
 [dependencies]
 optic-protocol.workspace = true
+ort = { workspace = true, optional = true }
+ort-sys = { workspace = true, optional = true }
 
 [[bench]]
 name = "pixel_pipeline"

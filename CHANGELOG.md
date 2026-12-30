@@ -2,6 +2,25 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.5 — 2026-12-30
+
+### Added
+
+- `optic-core`：`ort_backend.rs`（`ort-backend` feature，默认关闭）——`OrtBackend` 实现 `InferenceBackend`，按模态加载模型组（Guard = YuNet；HeadEye = Face Landmarker + blendshape MLP；Hand = palm + hand landmarker），会话配置为 2 intra-op / 1 inter-op 线程、关闭 memory pattern、顺序执行、`GraphOptimizationLevel::Level3`；从 `session.inputs[0]` 的 `ValueType::Tensor.dimensions` 探测 NCHW/NHWC 并生成 `TensorSpec`，不支持的维度直接返回 `EngineError::BackendFailure`；`LoadedModel::run_image` 校验输入长度后运行并把输出拷成自有 `f32` 缓冲。`EngineError` 新增 `BackendFailure(String)`。
+- `optic-host`：`display.rs`——`primary_monitor_id()` / `primary_monitor_hash()`（`EnumDisplayDevicesW` + `EDD_GET_DEVICE_INTERFACE_NAME`，FNV-1a），托盘循环打开相机时用 `device_key(摄像头名, 监视器哈希)` 更新标定键。
+- `optic-client`：标定便捷方法——`OpticClient::{start_gaze_calibration, submit_gaze_sample, commit_gaze_calibration, clear_gaze_calibration}` 与 `LeaseGuard` 上的同名封装；`submit_gaze_sample` 返回宿主实际配对的帧时间戳。
+- 依赖版本锁定：`ort = "=2.0.0-rc.9"` 且 `ort-sys = "=2.0.0-rc.9"`（caret 会解析到 rc.15 / 要求 ORT 1.31；ort-sys rc.10 与 ort rc.9 在当前 rustc 下无法编译）。CI Linux 任务新增 `cargo check -p optic-core --features ort-backend`。
+- 测试：`ort_backend` 3 项（NCHW/NHWC 探测与拒绝、模型表、缺资产返回 `BackendUnavailable`）、`display` 2 项（FNV-1a、探测确定性）、`optic-client` 标定辅助方法走真实管道的完整往返。
+
+### Tests
+
+- 90 项通过：protocol 3、core 33（启用 `ort-backend` 时 36）、host 40、client 5、demo 3、audit 6。
+
+### Verification
+
+- `cargo check -p optic-core --features ort-backend` 通过（`ort 2.0.0-rc.9` + `ort-sys 2.0.0-rc.9`，无 ONNX Runtime 运行时）；`cargo test -p optic-core --features ort-backend` 36 项通过。
+- 运行时推理仍不可验证：`models/` 无权重且无 `onnxruntime.dll`。
+
 ## v0.1.4 — 2026-12-30
 
 ### Added

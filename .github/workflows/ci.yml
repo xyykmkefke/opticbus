@@ -15,6 +15,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Protocol, core and audit gates
         run: cargo test -p optic-protocol -p optic-core -p opticbus-audit
+      - name: ORT backend feature compiles without runtime assets
+        run: cargo check -p optic-core --features ort-backend
       - name: Pixel pipeline benchmark
         run: cargo bench -p optic-core
 

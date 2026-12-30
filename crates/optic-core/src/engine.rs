@@ -161,12 +161,15 @@ impl RoiTracker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineError {
     BackendUnavailable(Modality),
+    /// The backend loaded but failed to build or run a session.
+    BackendFailure(String),
 }
 
 impl core::fmt::Display for EngineError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             EngineError::BackendUnavailable(m) => write!(f, "backend unavailable for {m:?}"),
+            EngineError::BackendFailure(why) => write!(f, "backend failure: {why}"),
         }
     }
 }

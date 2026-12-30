@@ -27,7 +27,10 @@ optic-core = { path = "crates/optic-core" }
 optic-client = { path = "crates/optic-client" }
 
 # 纯算力（严格禁用任何网络或 C++ OpenCV 特性）
-ort = { version = "2.0.0-rc.9", default-features = false, features = ["load-dynamic"] }
+# 必须锁死到 rc.9（含 ort-sys）：rc.9 对应 ONNX Runtime 1.20.x（ORT_API_VERSION 22），caret 会解析到 rc.15
+# （要求 ORT 1.31）；ort-sys 若解析到 rc.10 则 ort rc.9 自身无法编译（ortsys! 宏不匹配）。
+ort = { version = "=2.0.0-rc.9", default-features = false, features = ["load-dynamic"] }
+ort-sys = { version = "=2.0.0-rc.9", default-features = false, features = ["load-dynamic"] }
 
 # Win32 原生系统与 Media Foundation 接口。
 # 相对交接报告补齐：Win32_Media_DirectShow（IAMCameraControl）、

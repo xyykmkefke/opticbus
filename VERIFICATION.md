@@ -10,12 +10,12 @@ Command: `cargo test --workspace`
 | Crate / target | Tests | Result |
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine) | 33 | pass |
-| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray) | 38 | pass |
-| `optic-client` (RAII lease, preemption, telemetry reader) | 4 | pass |
+| `optic-core` (pixel, filter, geometry, engine; +3 `ort_backend` with `--features ort-backend`) | 33 | pass |
+| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display) | 40 | pass |
+| `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers) | 5 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **87** | **pass** |
+| **Total** | **90** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -112,9 +112,9 @@ Foreground layer shifts left when the head moves right and down when the head mo
 
 | Item | Status | Reason |
 | --- | --- | --- |
-| ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | not measured | `models/` is empty and no `onnxruntime.dll` is present; `ort` is not wired into `optic-core` yet |
+| ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | not measured | `models/` is empty and no `onnxruntime.dll` is present; `optic-core::ort_backend` compiles against `ort 2.0.0-rc.9`/`ort-sys 2.0.0-rc.9` (ORT 1.20.x) behind `--features ort-backend` and its pure helpers are tested, but no session has been created |
 | 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe (5 samples -> fit -> `OGST` store -> clear) in `--selftest`; real landmark input still needs ORT |
-| Monitor EDID hash in the calibration key | not implemented | `device_key(camera_name, 0)` uses the camera name only; EDID parsing is deferred |
+| Monitor identity in the calibration key | implemented, unverified on real hardware | `display::primary_monitor_hash()` hashes the primary display's interface path (`EnumDisplayDevicesW` + `EDD_GET_DEVICE_INTERFACE_NAME`); the probe returned `None` in this agent session, so the key stays `device_key(camera_name, 0)` here |
 | Total RSS `< 45 MB` | not measured | requires ORT sessions |
 | Tray icon and layered demo window rendering | compile-verified only | not launched interactively in this session |
 | Crash-reclaim `< 2 ms` end-to-end | watcher wired into `main.rs`, tested with a real child process | poll interval is 20 ms, so detection is bounded by the poll, not yet sub-2 ms |

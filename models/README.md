@@ -21,3 +21,8 @@ Notes:
 - MediaPipe handedness assumes a mirrored selfie input; swap left/right for non-mirrored frames.
 - `onnxruntime.dll` version must match the `ort` crate's target (rc.9 -> ORT 1.20). Do not pair it
   with 1.3x.
+- The workspace pins **both** `ort = "=2.0.0-rc.9"` and `ort-sys = "=2.0.0-rc.9"`: with a caret
+  range `ort` resolves to rc.15 (which wants ORT 1.31), and `ort-sys` rc.10 does not compile
+  against `ort` rc.9 on current rustc. The backend lives in `optic-core::ort_backend` behind the
+  `ort-backend` feature (`cargo check -p optic-core --features ort-backend` is in CI); it probes
+  each model's first input for NCHW/NHWC and rejects unsupported dims loudly.

@@ -8,7 +8,7 @@ from the handoff report.
 | Stage | Current | Budget (HeadEye < 4 ms) | Action |
 | --- | --- | --- | --- |
 | NV12 -> 256x256 NCHW RGB crop | 120 us mean / 120 us p50 (AVX2) | <= 400 us | done: P0-1 AVX2 kernel (target 150-200 us) |
-| Face Landmarker inference | not measured (no model/ORT) | ~2.5-3.0 ms | P0-2 ORT session config + single-thread pinning |
+| Face Landmarker inference | not measured (no model/ORT) | ~2.5-3.0 ms | P0-2 session config + layout probing implemented in `ort_backend.rs` (feature `ort-backend`); measurement blocked on assets |
 | Blendshape MLP | not measured | <= 0.2 ms | P0-2 same session config |
 | Geometry + 1e filter + calibration | < 20 us (unit scale) | <= 100 us | none |
 | Seqlock publish (7.3 KB) | < 10 us | <= 50 us | none |
@@ -37,16 +37,21 @@ variants measured badly on this CPU:
 - Measured: Face 256x256 120 us (was 533), YuNet 320x240 144 us, Palm 192x192 71 us, Hand 224x224
   95 us, full 720p frame 1658 us; real UVC 60 fps stream 127.5-133.3 us mean over 120 frames.
 
-### P0-2. ORT session configuration (when assets land)
-- `SessionBuilder`: `intra_op_num_threads = 2`, `inter_op_num_threads = 1`,
-  `enable_cpu_mem_arena = false`, `enable_mem_pattern = false`, `graph_optimization_level =
-  Level3`, `execution_mode = Sequential`.
-- Pin the worker thread to a P-core (`SetThreadAffinityMask`) to avoid E-core migration jitter;
-  measure p99, not just mean.
-- Probe `session.inputs[0]` dimensions at load and select `TensorLayout::{Nchw, Nhwc}` and
-  `ColorOrder` from the real model instead of hard-coding the report table.
-- Load both Face Landmarker graphs (478-pt + blendshape MLP) into one session group; drop the
-  whole group on modality switch (already enforced by `engine.rs`).
+### P0-2. ORT session configuration (when assets land) — code landed, runtime unverified
+- `ort_backend.rs` (`--features ort-backend`, default off) builds sessions with
+  `with_intra_threads(2)`, `with_inter_threads(1)`, `with_memory_pattern(false)`,
+  `with_parallel_execution(false)`, `GraphOptimizationLevel::Level3`.
+- Input layout is probed from `session.inputs[0]` (`ValueType::Tensor { dimensions }`):
+  `[1,3,H,W]` -> NCHW, `[1,H,W,3]` -> NHWC; unsupported dims (dynamic, non-3-channel) are rejected
+  as `EngineError::BackendFailure` instead of silently mis-feeding the model. Colour order and
+  range come from the asset table (`ModelInput::Image { order, unit_range }`).
+- Modality groups: Guard = YuNet; HeadEye = landmarker + blendshape MLP (the MLP input is a
+  vector, `ModelInput::Vector`, no image spec); Hand = palm + hand landmarker. `Engine` drops the
+  old group before creating the new one.
+- Still open: `SetThreadAffinityMask` pinning to a P-core, RSS/arena tuning, and the
+  HeadEye < 4 ms / Hand < 8 ms measurement — all need `onnxruntime.dll` 1.20.x and the ONNX files.
+- Version pin: `ort = "=2.0.0-rc.9"` and `ort-sys = "=2.0.0-rc.9"` (caret resolves to rc.15 /
+  ORT 1.31, and ort-sys rc.10 does not compile with ort rc.9).
 
 ### P0-3. Capture / e2e latency hygiene
 - Timestamp at `ReadSample` return (dequeue), publish `e2e_latency_us = publish_ts - dequeue_ts`.

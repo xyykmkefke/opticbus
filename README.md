@@ -36,7 +36,7 @@
 | 路径 | 说明 |
 | --- | --- |
 | `crates/optic-protocol` | `#![no_std]` 零依赖冻结 ABI：`TelemetryMailbox`（原子头 + 4 槽 Seqlock）、`VisionTelemetry`、`FaceTelemetry`、`HandTelemetry`、管道控制请求/响应、SDDL 常量；`const` 尺寸断言 + 布局测试锁定偏移 |
-| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 NCHW 路径含运行时分派的 AVX2 8 像素内核，与标量逐位一致）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影/头部欧拉角/视线角/5-7 特征岭回归校准 + 72 B `OGCL` 记录、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
+| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 NCHW 路径含运行时分派的 AVX2 8 像素内核，与标量逐位一致）、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 输入布局探测，运行时待资产）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影/头部欧拉角/视线角/5-7 特征岭回归校准 + 72 B `OGCL` 记录、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
 | `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 崩溃回收监视线程、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（帧缓冲带 16 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`main.rs`（`--selftest` / `--frames N` / `--sla N` / 常驻托盘） |
 | `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器 |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--selftest` 无头校验视差方向与抖动统计 |
@@ -78,7 +78,7 @@
 ## 快速开始
 
 ```bash
-# 1. 全量测试（87 项）
+# 1. 全量测试（90 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -106,7 +106,7 @@ bash scripts/check.sh
 
 ## 验收记录
 
-- `cargo test --workspace`：**87 项通过**（protocol 3、core 33、host 38、client 4、demo 3、audit 6）。
+- `cargo test --workspace`：**90 项通过**（protocol 3、core 33、host 40、client 5、demo 3、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 3 项 ORT 后端纯逻辑测试。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms），120 帧裁剪均值 127.5–133.3 µs（AVX2 内核）；`--sla 120` 判定 PASS（crop 132.4 µs / e2e 135.1 µs 均值）。
 - 托盘宿主：空闲工作集 12.8 MB / 私有 3.5 MB；`OpticBusTrayWindow` 存在，`WM_COMMAND` 退出命令使宿主干净退出。
@@ -128,9 +128,9 @@ bash scripts/check.sh
 
 ## 已知限制
 
-- `models/` 为空且未提供 `onnxruntime.dll`，ORT 推理后端尚未接入；HeadEye < 4 ms / Hand < 8 ms 的推理半程未实测。
+- `models/` 为空且未提供 `onnxruntime.dll`：`optic-core::ort_backend`（`ort-backend` feature）已按 `ort 2.0.0-rc.9` / ORT 1.20.x 写好并通过编译与纯逻辑测试，但没有任何会话真正运行过；HeadEye < 4 ms / Hand < 8 ms 的推理半程未实测。
 - 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
-- 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除），真实关键点输入仍待 ORT 接入；标定键暂用摄像头名（EDID 哈希未实现）。
+- 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除），真实关键点输入仍待 ORT 接入；标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，但显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
 - 演示窗仅完成编译与无头自检，未做交互式目视验证。
 - 崩溃回收监视线程轮询间隔 20 ms，尚未达到 < 2 ms 的检测延迟。
 
@@ -138,6 +138,7 @@ bash scripts/check.sh
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.5 | 2026-12-30 | `ort-backend` 后端骨架（会话配置、输入布局探测、模态模型组，版本锁死 rc.9）；显示器身份哈希；客户端标定便捷方法 |
 | v0.1.4 | 2026-12-30 | 托盘图标与右键菜单（模态提示、状态气泡、退出）；无 shell 时退回无托盘运行 |
 | v0.1.3 | 2026-12-30 | `--sla N` 延迟报告与门禁判定；标定管道 4 个 op（配对/拟合/落盘/清除）+ 真实管道 selftest；修复 MF 守卫每帧释放 |
 | v0.1.2 | 2026-12-30 | AVX2 8 像素裁剪内核（16 字节窗口 + `vpshufb`），256×256 裁剪 533 → 120 µs；采集缓冲 16 B 行尾余量 |

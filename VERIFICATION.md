@@ -378,8 +378,17 @@ The full physical coefficient (k = 1) helped run 8 (14.5% -> 9.8%) but overcorre
 13.6%): PnP yaw carries 1-2 deg run-to-run noise, so only half of it is applied (`HEAD_GAZE_GAIN =
 0.5`, v0.1.18; live `--verify` for k = 0.5 not yet re-measured).
 
+Fourth live round (run 10, k = 0.5 model, invalid session):
+
+| Stage | Result |
+| --- | --- |
+| Calibration run 10 | `COMMIT ok` (54 samples) but no gaze signal: iris x stayed in -0.03..-0.07 rad for every target (right-left column difference -0.048 rad vs 0.26-0.31 rad in good runs), head yaw +4..+15 deg and roll -3..-11 deg the whole time |
+| Offline least-squares residual | 0.384 (good runs: 0.079 and 0.121); vertical drop bottom-top +0.043 rad (good: -0.04..-0.08) |
+| `--verify` | mean 49.6%, max 89.7% - expected for a map fitted to noise |
+| Follow-up | the bad calibration was deleted from `%LOCALAPPDATA%\OpticBus\calibration.bin`; `GazeCalibration::fit` now rejects such sessions (`Degenerate` / `PoorFit`, v0.1.22) and the calibration window shows the reason |
+
 Verdict: usable as a coarse "which part of the screen" attention signal (horizontal ~1/8 screen,
-vertical ~1/5 screen); not pointer-grade. Mean error across the three live rounds is 13.7% / 19.9% /
+vertical ~1/5 screen); not pointer-grade. Mean error across the three valid live rounds is 13.7% / 19.9% /
 16.6% - the run-to-run spread is dominated by the vertical signal amplitude and the PnP head-pose
 noise, not by the model. Accuracy work stops here; the remaining levers are sensor-grade (IR camera)
 or an appearance-based gaze network, neither of which fits the current asset budget.

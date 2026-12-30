@@ -424,6 +424,16 @@ pub fn gaze_angles(
 pub const CALIB_MIN_CONFIDENCE: f32 = 0.5;
 pub const CALIB_MIN_SAMPLES: usize = 5;
 pub const CALIB_RIDGE_LAMBDA: f32 = 1e-3;
+/// Fit residual above this means the samples do not describe a screen map (run 9 good: 0.079,
+/// run 7 good: 0.121, a session where the user did not look at the targets: 0.384).
+pub const CALIB_MAX_RMS: f32 = 0.22;
+/// Looking at the left vs the right column must move the head-compensated gaze by at least this
+/// much (good sessions: 0.26-0.31 rad; a session without real gaze movement: -0.05 rad).
+pub const CALIB_MIN_H_SEPARATION_RAD: f32 = 0.08;
+/// The bottom row must sit at least this far below the top row in head-compensated gaze
+/// (good sessions: 0.04-0.08 rad; a session without real gaze movement: +0.04 rad).
+pub const CALIB_MIN_V_DROP_RAD: f32 = 0.02;
+const CALIB_GROUP_EDGE: f32 = 0.34;
 
 const CALIB_MAGIC: [u8; 4] = *b"OGCL";
 // v6: HEAD_GAZE_GAIN changed the meaning of the world-gaze features, so v5 fits are stale.
@@ -445,9 +455,11 @@ pub struct CalibrationSample {
     pub confidence: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CalibError {
     TooFewSamples { got: usize, need: usize },
+    Degenerate(&'static str),
+    PoorFit { rms: f32 },
     Singular,
     BadFormat(&'static str),
 }
@@ -457,6 +469,12 @@ impl core::fmt::Display for CalibError {
         match self {
             CalibError::TooFewSamples { got, need } => {
                 write!(f, "need at least {need} confident samples, got {got}")
+            }
+            CalibError::Degenerate(axis) => {
+                write!(f, "samples do not move with the {axis} targets - look at each dot")
+            }
+            CalibError::PoorFit { rms } => {
+                write!(f, "fit residual {rms:.2} is too high - look at each dot and keep the head still")
             }
             CalibError::Singular => write!(f, "normal equations are singular"),
             CalibError::BadFormat(why) => write!(f, "invalid calibration payload: {why}"),
@@ -588,6 +606,49 @@ impl GazeCalibration {
         }
         let p = CALIB_FEATURES;
 
+        // Reject sessions where the gaze never moved across the grid (e.g. the user was not
+        // looking at the dots): the fit would otherwise save a map that predicts noise.
+        let mut groups = [(0.0f64, 0usize); 4];
+        for s in &good {
+            let world = world_gaze_rad(s.gaze_raw_rad, s.head_euler_deg);
+            let x_group = if s.target_uv[0] <= CALIB_GROUP_EDGE {
+                Some(0)
+            } else if s.target_uv[0] >= 1.0 - CALIB_GROUP_EDGE {
+                Some(1)
+            } else {
+                None
+            };
+            let y_group = if s.target_uv[1] <= CALIB_GROUP_EDGE {
+                Some(2)
+            } else if s.target_uv[1] >= 1.0 - CALIB_GROUP_EDGE {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(g) = x_group {
+                groups[g].0 += world[0] as f64;
+                groups[g].1 += 1;
+            }
+            if let Some(g) = y_group {
+                groups[g].0 += world[1] as f64;
+                groups[g].1 += 1;
+            }
+        }
+        if groups[0].1 > 0 && groups[1].1 > 0 {
+            let left = (groups[0].0 / groups[0].1 as f64) as f32;
+            let right = (groups[1].0 / groups[1].1 as f64) as f32;
+            if right - left < CALIB_MIN_H_SEPARATION_RAD {
+                return Err(CalibError::Degenerate("horizontal"));
+            }
+        }
+        if groups[2].1 > 0 && groups[3].1 > 0 {
+            let top = (groups[2].0 / groups[2].1 as f64) as f32;
+            let bottom = (groups[3].0 / groups[3].1 as f64) as f32;
+            if top - bottom < CALIB_MIN_V_DROP_RAD {
+                return Err(CalibError::Degenerate("vertical"));
+            }
+        }
+
         let mut feat_min = [f32::INFINITY; CALIB_RAW_FEATURES];
         let mut feat_max = [f32::NEG_INFINITY; CALIB_RAW_FEATURES];
         let mut xtx = [[0.0f32; CALIB_FEATURES]; CALIB_FEATURES];
@@ -648,6 +709,11 @@ impl GazeCalibration {
             sum += dx * dx + dy * dy;
         }
         calib.rms_residual = (sum / n as f64).sqrt() as f32;
+        if calib.rms_residual > CALIB_MAX_RMS {
+            return Err(CalibError::PoorFit {
+                rms: calib.rms_residual,
+            });
+        }
         Ok(calib)
     }
 
@@ -954,12 +1020,13 @@ mod tests {
     }
 
     fn linear_ground_truth(gaze: [f32; 2], head: [f32; 3], blend: [f32; 5]) -> [f32; 2] {
+        // Physically signed: +gaze y (eyes up) maps to a smaller screen v (higher on screen).
         let w = [
             [0.5f32, 0.5],
             [1.2, 0.0],
-            [0.0, 1.2],
+            [0.0, -1.2],
             [0.15, 0.0],
-            [0.0, 0.15],
+            [0.0, -0.15],
             [0.1, 0.2],
             [-0.08, 0.06],
             [0.12, -0.05],
@@ -1150,5 +1217,51 @@ mod tests {
         corrupt[20] ^= 0xFF;
         assert!(GazeCalibration::from_bytes(&corrupt).is_err());
         assert!(GazeCalibration::from_bytes(&bytes[..10]).is_err());
+    }
+
+    #[test]
+    fn calibration_rejects_sessions_where_the_gaze_did_not_follow_the_grid() {
+        // Same (noise) gaze at every target: the horizontal separation check must reject it.
+        let mut samples = Vec::new();
+        for t in 0..9u8 {
+            let uv = [0.1 + 0.4 * (t % 3) as f32, 0.1 + 0.4 * (t / 3) as f32];
+            for k in 0..6 {
+                let jitter = k as f32 * 0.002;
+                let mut s = sample([-0.05 + jitter, 0.09 - jitter], [0.0; 3], [0.1, 0.0, 0.2, 0.3, 0.4]);
+                s.target_uv = uv;
+                samples.push(s);
+            }
+        }
+        assert!(matches!(
+            GazeCalibration::fit(&samples),
+            Err(CalibError::Degenerate("horizontal"))
+        ));
+    }
+
+    #[test]
+    fn calibration_rejects_a_poor_fit_residual() {
+        // Gaze moves left/right with the columns, but the centre column's targets jump between
+        // the two edges, so no affine map explains them and the residual must trip the gate.
+        let mut samples = Vec::new();
+        for t in 0..9u8 {
+            let col = (t % 3) as f32;
+            let row = (t / 3) as f32;
+            let target_u = if col == 1.0 {
+                if row < 1.5 { 0.0 } else { 1.0 }
+            } else {
+                0.1 + 0.4 * col
+            };
+            let gaze_x = (0.1 + 0.4 * col - 0.5) * 0.3;
+            for k in 0..6 {
+                let jitter = k as f32 * 0.001;
+                let mut s = sample([gaze_x + jitter, 0.0], [0.0; 3], [0.0; 5]);
+                s.target_uv = [target_u, 0.5];
+                samples.push(s);
+            }
+        }
+        assert!(matches!(
+            GazeCalibration::fit(&samples),
+            Err(CalibError::PoorFit { .. })
+        ));
     }
 }

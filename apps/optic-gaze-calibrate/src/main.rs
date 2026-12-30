@@ -515,9 +515,9 @@ impl AppState {
                 "Calibration saved - the crosshair now shows your calibrated gaze. ESC closes."
                     .to_string(),
             ),
-            Err(_) => self.flow.finish(
+            Err(e) => self.flow.finish(
                 false,
-                "Commit failed (need 5 confident targets) - press R to retry, ESC quits".to_string(),
+                format!("Commit failed: {e} - press R to retry, ESC quits"),
             ),
         }
     }

@@ -2,6 +2,29 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.22 — 2026-12-30
+
+### Added
+
+- 标定拟合质量门禁（`GazeCalibration::fit`）：样本必须真的随目标移动，否则拒绝保存——
+  `CalibError::Degenerate("horizontal")`（左右两列的头姿补偿注视差 < `CALIB_MIN_H_SEPARATION_RAD` = 0.08 rad）、
+  `Degenerate("vertical")`（底排相对顶排的下降 < `CALIB_MIN_V_DROP_RAD` = 0.02 rad）、
+  `PoorFit { rms }`（拟合残差 > `CALIB_MAX_RMS` = 0.22）。标定窗失败时把原因显示出来（例如
+  “samples do not move with the horizontal targets - look at each dot”）。
+
+### Verification
+
+- 第 10 轮实景标定（用户未看目标点）：`COMMIT ok` 但数据无信号——54 个样本的虹膜水平角全在 −0.03…−0.07 rad
+  （左右列差 −0.048 rad，正常 0.26–0.31 rad），离线最小二乘残差 0.384（正常 0.079–0.121），
+  `--verify` 平均误差 49.6% / 最大 89.7%。新门禁会直接拒绝这次标定；该轮写入的坏标定已从
+  `%LOCALAPPDATA%\OpticBus\calibration.bin` 删除。另发现个别帧的 `raw_face_landmarks` 全零（blendshape 输出 NaN），
+  `fit` 的非有限值过滤已把它剔除。
+
+### Tests
+
+- 119 项通过（新增 `calibration_rejects_sessions_where_the_gaze_did_not_follow_the_grid`、
+  `calibration_rejects_a_poor_fit_residual`；`linear_ground_truth` 的垂直符号改为物理方向）。
+
 ## v0.1.21 — 2026-12-30
 
 ### Added

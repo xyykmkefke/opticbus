@@ -74,11 +74,16 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 11. (done, v0.1.21) `scripts/install.ps1` / `scripts/uninstall.ps1`: installs host + ORT DLL + models
    to `%LOCALAPPDATA%\OpticBuspp`, optional `-Autostart` HKCU Run entry, start menu shortcut,
    verified by `--check-models` + `--selftest` from the installed copy.
-12. Next: HeadEye 4 ms gap (blocked on the landmarker model; threads 4/6/8 all ~4.4 ms); optional
-   YUY2 AVX2 kernel (this camera negotiates NV12, no local benefit).
-13. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
+12. (done, v0.1.22) Calibration quality gate: `fit` rejects sessions whose gaze did not follow the
+   grid (`Degenerate` horizontal/vertical separation, `PoorFit` residual > 0.22); the calibrate window
+   shows the reason. Run 10 (user not looking at the dots) was rejected offline and its stored
+   calibration deleted; the k = 0.5 live `--verify` still needs one valid round.
+13. Next: one valid calibration + verify round for the k = 0.5 model; HeadEye 4 ms gap (blocked on
+   the landmarker model; threads 4/6/8 all ~4.4 ms); optional YUY2 AVX2 kernel (this camera
+   negotiates NV12, no local benefit).
+14. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
    (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
-14. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
+15. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
 
 ## Risks and fallbacks
 

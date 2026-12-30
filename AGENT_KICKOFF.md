@@ -39,7 +39,20 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 | F. Calibration store | done (synthetic telemetry; real gaze angles now published) | `gaze_calib.rs` session + 4 pipe ops (pair by timestamp, index slots, ridge fit, `OGST` persistence, clear); keyed by camera name (EDID hash deferred); host publishes real `gaze_raw_rad` / `head_euler_deg` for the fit |
 | G. Client SDK + demo | done | RAII lease + telemetry reader + calibration helpers tested; demo verified on a real desktop by screen capture (layered transparency, 3-layer card, live `frames`/`e2e` from the host); host now publishes real `eye_center_filtered_mm` when a face is in view |
 | H. Audit hardening | done | PE import scan on the real release binary; source + manifest + lock gates; SLA gate verdicts in `--sla` |
-| I. Docs | done | `AGENT_GUARDRAILS.md`, `VERIFICATION.md`, `OPTIMIZATION.md`, `models/README.md`, `CHANGELOG.md` up to v0.1.15 |
+| I. Docs | done | `AGENT_GUARDRAILS.md`, `VERIFICATION.md`, `OPTIMIZATION.md`, `models/README.md`, `CHANGELOG.md` up to v0.1.29, `README.md` with the mermaid data-flow diagram + client SDK API table, `PLAN_15H.md` (second 15 h round) |
+
+## Second round (PLAN_15H.md, 2026-12-30)
+
+| Track | State | Evidence |
+| --- | --- | --- |
+| 1. HeadEye 4 ms via quantization | closed (negative) | int8 is 2.5-6x slower than fp32 on ORT CPU; see OPTIMIZATION.md |
+| 2. YUY2 AVX2 crop kernel | done (v0.1.24) | 2.8-3.3x over scalar, within ~15% of NV12; randomized bit-exact tests caught a chroma-window wrap and capped the step at 2.666x |
+| 3. Robustness tests + soak script | done (v0.1.25) | fixed an invalid-enum UB on malformed pipe messages; 12 new host tests (57 total); `scripts/soak.ps1` committed |
+| 4. Offline gaze-model evaluation | done (v0.1.26) | `scripts/eval_gaze.py` mirrors the Rust math (raw <= 0.004 deg vs trace); no candidate feature set passed the adoption rule, model unchanged |
+| 5. Product surface | done (v0.1.27) | `optic-host --status`, `optic-parallax-demo --region` (3x3 grid, 6-frame dwell hysteresis), `examples/minimal_client.rs` |
+| 6. CI + packaging | done (v0.1.28) | CI: `--status`, demo/calibrate selftests, install smoke; `scripts/package.ps1` builds `dist/OpticBus-v<ver>.zip` + sha256 |
+| 7. Docs | done (v0.1.29) | README architecture diagram + SDK API table, `models/README.md` int8 note, docs synced |
+| 8. `[live]` re-tests | pending user | new-build 3-minute soak (8.3); no model change so 8.1/8.2 are closed |
 
 ### Next actions (assets are in place)
 

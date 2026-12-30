@@ -14,10 +14,10 @@ Command: `cargo test --workspace`
 | `optic-core` integration: PnP head pose vs. 5 real 1280x720 landmark recordings | 1 | pass |
 | `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 57 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers) | 5 | pass |
-| `optic-parallax-demo` (parallax math) | 3 | pass |
+| `optic-parallax-demo` (parallax math + gaze region mapping/hysteresis) | 5 | pass |
 | `optic-gaze-calibrate` (calibration flow state machine) | 5 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **135** (134 in a default-features run) | **pass** |
+| **Total** | **137** (136 in a default-features run) | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 

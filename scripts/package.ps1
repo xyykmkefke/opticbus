@@ -90,7 +90,7 @@ try {
         $src = Join-Path $root "scripts\$s"
         if (Test-Path $src) { Copy-Item -Force $src (Join-Path $stage "scripts\$s") }
     }
-    foreach ($d in @("README.md", "CHANGELOG.md", "VERIFICATION.md", "OPTIMIZATION.md", "LICENSE")) {
+    foreach ($d in @("README.md", "RELEASE_NOTES.md", "CHANGELOG.md", "VERIFICATION.md", "OPTIMIZATION.md", "LICENSE")) {
         $src = Join-Path $root $d
         if (Test-Path $src) { Copy-Item -Force $src (Join-Path $stage $d) }
     }

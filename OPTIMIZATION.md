@@ -61,8 +61,6 @@ Shipped as `crop_affine_yuy2_avx2` (v0.1.24), same structure as the NV12 kernel 
   asserting raw `f32` bit equality against `crop_affine_yuy2_scalar`.
 
 ### P0-2. ORT session configuration — DONE, measured with the real models (ORT 1.20.24)
-
-### P0-2. ORT session configuration — DONE, measured with the real models (ORT 1.20.24)
 - `ort_backend.rs` (`--features ort-backend`; the host enables it, so `optic-host` always builds
   with it) builds sessions with `with_intra_threads(4)` (`OPTIC_ORT_INTRA` overrides),
   `with_inter_threads(1)`, `with_memory_pattern(false)`, `with_parallel_execution(false)`,
@@ -100,13 +98,6 @@ Shipped as `crop_affine_yuy2_avx2` (v0.1.24), same structure as the NV12 kernel 
   `session.use_env_allocators=1`. HeadEye threads 32 -> 24; latencies YuNet 1.91 -> 1.68, Face
   Landmarker 4.84 -> 4.38, blendshapes 0.75 -> 0.63, palm 4.73 -> 4.19, hand 1.66 -> 1.27 ms;
   HeadEye landmark frame ~5.8 -> ~5.2 ms; `--sla 60` e2e 7.2 -> 5.56 ms mean, p99 11.2 -> 10.26 ms.
-- Tried and rejected (v0.1.24): int8 quantization of the Face Landmarker to close the 4 ms gap.
-  Measured on ORT 1.32 CPU (4 threads, dummy 256x256x3 NHWC input, 40 runs):
-  fp32 **3.73 ms** mean; `quantize_dynamic` QInt8 **23.41 ms**, QUInt8 **9.22 ms**; static QDQ
-  (per-channel, MinMax calibration) QUInt8 **10.45 ms**, QInt8 **13.10 ms**. The graph is a mix of
-  ops without int8 kernels (QDQ inserts dequant/quant around each), so quantization is 2.5-6x slower
-  than fp32 here. fp16 was not tried (no CPU SIMD benefit, extra casts). Closing the 4 ms gap needs
-  a smaller landmarker model or a GPU EP (DirectML is on the forbidden list).
 - Still open: `SetThreadAffinityMask` pinning to a P-core (tested with `ProcessorAffinity = 0xFFFF`
   on the i9-14900HX: no change); a lite landmarker (the 4.38 ms landmarker is the whole HeadEye
   gap); the blendshape MLPMixer has ~42 M MACs so a hand-written kernel would be slower than the
@@ -114,6 +105,15 @@ Shipped as `crop_affine_yuy2_avx2` (v0.1.24), same structure as the NV12 kernel 
 - Version pin: `ort = "=2.0.0-rc.9"` and `ort-sys = "=2.0.0-rc.9"` (caret resolves to rc.15 /
   ORT 1.31, and ort-sys rc.10 does not compile with ort rc.9). Runtime needs `onnxruntime.dll`
   1.20.x next to the exe (measured: 1.20.24 from NuGet `microsoft.ml.onnxruntime.1.20.1`).
+
+### P0-2b. int8 quantization of the Face Landmarker — TRIED AND REJECTED (v0.1.24)
+- Goal: close the 4 ms HeadEye gap by swapping fp32 weights for int8.
+  Measured on ORT 1.32 CPU (4 threads, dummy 256x256x3 NHWC input, 40 runs):
+  fp32 **3.73 ms** mean; `quantize_dynamic` QInt8 **23.41 ms**, QUInt8 **9.22 ms**; static QDQ
+  (per-channel, MinMax calibration) QUInt8 **10.45 ms**, QInt8 **13.10 ms**. The graph is a mix of
+  ops without int8 kernels (QDQ inserts dequant/quant around each), so quantization is 2.5-6x slower
+  than fp32 here. fp16 was not tried (no CPU SIMD benefit, extra casts). Closing the 4 ms gap needs
+  a smaller landmarker model or a GPU EP (DirectML is on the forbidden list).
 
 ### P0-3. Capture / e2e latency hygiene
 - Timestamp at `ReadSample` return (dequeue), publish `e2e_latency_us = publish_ts - dequeue_ts`.

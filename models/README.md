@@ -40,3 +40,12 @@ Notes:
   handshake, so put the 1.20.x DLL **next to `optic-host.exe`** (the loader searches the exe
   directory before `PATH`). `optic-host --check-models` lists every expected file and prints the
   version of the DLL it would load.
+
+## Quantized variants (evaluated, not adopted)
+
+On 2026-12-30 `face_landmarker_v2.onnx` was quantized to int8 (dynamic `quantize_dynamic` QInt8 and
+QUInt8, and static per-channel QDQ MinMax) to try to fit HeadEye into the 4 ms budget. On ONNX
+Runtime 1.32 CPU (4 threads, 256x256x3 NHWC input) fp32 runs in 3.73 ms while dynamic int8 takes
+9.2-23.4 ms and static QDQ 10.5-13.1 ms: most operators in this graph have no int8 kernels, so the
+quantize/dequantize pairs cost more than they save. The int8 artifacts are not shipped and
+`models/` stays fp32; measurements are in `OPTIMIZATION.md` (section "P0-2b").

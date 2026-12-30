@@ -49,13 +49,13 @@
 
 - [x] 6.1 CI（`.github/workflows/ci.yml`）：Linux job 已有 `cargo test -p opticbus-audit`（含 `cargo tree -e normal`），新增 `eval_gaze.py` 语法检查；Windows job 新增 `--status` 无宿主退出码 1 检查、demo + gaze-calibrate `--selftest`、`scripts/install.ps1 -Dest $env:TEMP\optic-install -NoShortcut` 冒烟（桩资产 + 校验安装文件 + 清理）。YAML 解析通过；安装冒烟已本地实跑。
 - [x] 6.2 `scripts/package.ps1`：版本取 CHANGELOG 最新标题 → release 构建 → 全量测试 + PE 门禁 + 宿主自检 → 组装 `dist/OpticBus-v<ver>/`（exe、dll、5 模型、5 脚本、5 文档）→ zip + `<zip>.sha256`；实测 18 文件 26.2 MB → 12.9 MB zip，sha256 复核一致；`dist/` 已进 .gitignore。
-- [ ] 6.3 `git tag v1.0.0` + 发布说明（汇总四轮实景、浸泡、性能/内存数字与已知限制）——所有轨道收尾后执行（轨道 7 之后）。
+- [x] 6.3 `git tag v1.0.0` + `RELEASE_NOTES.md`（交付内容、四轮实景、浸泡、性能/内存数字、已知限制、校验方法）+ CHANGELOG v1.0.0 标题；`scripts/package.ps1` 产出 `dist/OpticBus-v1.0.0.zip` 与 `.sha256`。
 
 ## 轨道 7 — 文档（纯离线）
 
-- [ ] 7.1 README：mermaid 架构图（相机 → 裁剪 → ORT → 几何/滤波/标定 → Seqlock → 客户端）、客户端 SDK API 表（租约 op、遥测字段、标定 op）。
-- [ ] 7.2 `models/README.md`：补 int8 变体说明（若 1.4 通过）与获取方式。
-- [ ] 7.3 每项落地后更新 CHANGELOG / VERIFICATION / AGENT_KICKOFF / 本文件状态。
+- [x] 7.1 README：mermaid 数据流架构图（相机 → 裁剪 → ORT → 解码 → 几何/滤波/校准 → Seqlock → 客户端；控制管道 → 租约 → 引擎；calibration_store 双向）；客户端 SDK 章节（可运行示例 + API 表 + `VisionTelemetry` 字段 + 状态字/flags）。
+- [x] 7.2 `models/README.md`：int8 变体说明（1.4 为负面结果 → 写明已评估未采纳及实测数字，产物不入库）。
+- [x] 7.3 CHANGELOG（v0.1.24–v0.1.30）/ VERIFICATION（5e soak 脚本、5f 离线评估、测试数 135/134）/ AGENT_KICKOFF（第二轮状态表）/ OPTIMIZATION（P0-1b、P0-2b、去重）/ 本文件状态均已同步。
 
 ## 轨道 8 — 实景确认（`[live]`，等用户说开始）
 
@@ -86,3 +86,5 @@
 - 2026-12-30：轨道 4 完成（v0.1.26）——`scripts/eval_gaze.py` + 4 轮 LOTO / 8 组跨轮候选评估；无候选满足采纳规则，模型不改。下一步轨道 5（`--status`、demo 区域模式、最小客户端示例）。
 - 2026-12-30：轨道 5 完成（v0.1.27）——`--status`、`--region`（6 帧滞回 + 截图确认）、`examples/minimal_client.rs`。下一步轨道 6（CI 增项 + 打包脚本）。
 - 2026-12-30：轨道 6 完成（v0.1.28）——CI 增项（Linux 语法检查 / Windows `--status`、demo+标定 selftest、install 冒烟）+ `scripts/package.ps1`（zip 12.9 MB + sha256 已复核）。6.3 的 v1.0.0 标签留到轨道 7 之后。
+- 2026-12-30：轨道 7 完成（v0.1.29）——README 架构图 + 客户端 SDK API 表、`models/README.md` int8 说明、`AGENT_KICKOFF.md` 第二轮状态表、`OPTIMIZATION.md` 去重与 P0-2b 章节。
+- 2026-12-30：收尾（v1.0.0）——`RELEASE_NOTES.md` + CHANGELOG v1.0.0 + 标签；`cargo test --workspace` 136 项通过、`scripts/check.sh` 全绿、`scripts/package.ps1` 产出 `dist/OpticBus-v1.0.0.zip`（19 文件 26.2 MB → 12.9 MB，sha256 `2f03ab72…7dff`）。剩余：轨道 8.3 新构建 3 分钟浸泡复测（等用户在场）。

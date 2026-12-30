@@ -2,6 +2,28 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.0.0 — 2026-12-30
+
+首个正式版，汇总 v0.1.0–v0.1.29 的全部内容；发布说明（交付内容、实测数据、已知限制、校验方法）见
+`RELEASE_NOTES.md`。第二轮 15 小时计划的 8 条轨道中，轨道 1（量化）以负面结果关闭、轨道 2–7 全部落地
+（v0.1.24–v0.1.29），轨道 8 的 `[live]` 项（新构建 3 分钟浸泡复测）等用户在场时执行。
+
+## v0.1.29 — 2026-12-30
+
+### Added
+
+- README：mermaid 数据流架构图（相机 → AVX2 裁剪 → ORT → 解码 → 几何/滤波/校准 → Seqlock → 客户端，
+  以及控制管道 → 租约仲裁 → 引擎、`calibration_store` 双向）；客户端 SDK 章节（6 行可运行示例 +
+  API 表：连接/查询/租约/心跳/释放/标定四步/遥测读取）+ `VisionTelemetry` 字段清单 + 状态字与 flags 说明。
+- `models/README.md`：int8 量化变体说明（已评估未采纳：动态 9.2–23.4 ms、静态 QDQ 10.5–13.1 ms vs fp32 3.73 ms，
+  产物不入库）。
+- `AGENT_KICKOFF.md`：第二轮 15 小时（轨道 1–8）状态表。
+- `OPTIMIZATION.md`：整理 P0-1b（YUY2 内核）与 P0-2b（量化负面结果）章节，去掉重复标题。
+
+### Verification
+
+- 文档改动，无代码变化；`cargo test --workspace` 136 项通过，`scripts/check.sh` 全绿。
+
 ## v0.1.28 — 2026-12-30
 
 ### Added

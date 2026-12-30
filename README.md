@@ -58,6 +58,7 @@
 | `AGENT_GUARDRAILS.md` | 禁用依赖/API、协议冻结规则、坐标系约定、已核实的模型与运行时事实 |
 | `VERIFICATION.md` | 测试、基准、真实摄像头采集与演示自检的实测输出 |
 | `OPTIMIZATION.md` | 基于实测基线的性能与功能优化方案 |
+| `RELEASE_NOTES.md` | v1.0.0 发布说明：交付内容、实测数据、已知限制、校验方法 |
 
 ## 核心设计
 
@@ -71,6 +72,62 @@
 | 安全边界 | DACL `D:(A;;GA;;;OW)(A;;GA;;;SY)` + 强制标签 `S:(ML;;NWNR;;;ME)`；管道客户端身份取自 `GetNamedPipeClientProcessId` |
 | 像素与网络红线 | 零像素外泄、零网络符号；`tests/audit_static.rs` 扫描 release 二进制 PE 导入表 |
 
+### 数据流（架构图）
+
+```mermaid
+flowchart LR
+    CAM["UVC 相机<br/>MF 1280x720 NV12 / YUY2"] --> CROP["optic-core::pixel<br/>AVX2 仿射裁剪 + BT.601"]
+    CROP --> ORT["optic-core::ort_backend<br/>ORT 1.20 纯 CPU · 4 intra<br/>YuNet / Face Landmarker / blendshapes / palm / hand"]
+    ORT --> DEC["optic-core::vision<br/>纯函数解码器"]
+    DEC --> GEO["optic-core::geometry<br/>IPD 反投影 · 6-DoF PnP 头姿 · 视线角<br/>8 特征岭回归校准"]
+    GEO --> FIL["optic-core::filter<br/>一欧元滤波"]
+    FIL --> ENG["optic-core::engine<br/>互斥模态状态机 · 30 帧 ROI 接力"]
+    ENG --> PUB["optic-host::ipc_shm<br/>4 槽 Seqlock 遥测<br/>Local OpticBus_Telemetry_v1"]
+    PUB --> READER["optic-client::TelemetryReader<br/>无锁读取 latest / by_timestamp"]
+    APPS["optic-parallax-demo · optic-gaze-calibrate<br/>或你的应用"] --> READER
+    APPS -- "AcquireLease / Heartbeat / ReleaseLease<br/>QueryStatus / 标定 4 op" --> PIPE["命名管道<br/>pipe OpticBus_Control_v1"]
+    PIPE --> LEASE["optic-host::lease<br/>优先级租约仲裁 Guard < HeadEye < Hand<br/>+ 句柄等待式崩溃回收"]
+    LEASE --> ENG
+    STORE["calibration_store<br/>OGST + CRC32<br/>LOCALAPPDATA OpticBus calibration.bin"] <--> GEO
+```
+
+### 客户端 SDK（`crates/optic-client`）
+
+```rust
+use optic_client::{OpticClient, TelemetryReader};
+use optic_protocol::Modality;
+
+let client = OpticClient::connect()?;                  // 控制管道，内部重试 ~500 ms
+let status = client.query_status()?;                   // 当前 active modality / lease id
+let mut lease = client.acquire(Modality::HeadEye)?;    // RAII：Drop 自动 ReleaseLease
+let reader = TelemetryReader::open()?;                 // 共享内存
+if let Some(t) = reader.latest() {                     // 无锁 Seqlock 读最新帧
+    println!("{} {:?}", t.timestamp_us, t.faces[0].gaze_screen_uv);
+}
+if !lease.heartbeat()? { /* 被抢占或过期 */ }
+lease.release();                                       // 也可等 Drop
+```
+
+完整可运行示例见 `crates/optic-client/examples/minimal_client.rs`（`cargo run -p optic-client --example minimal_client`）。
+
+| API | 作用 |
+| --- | --- |
+| `OpticClient::connect()` / `connect_to(pipe)` | 连接 `\\.\pipe\OpticBus_Control_v1`（或测试管道） |
+| `query_status()` | `QueryStatus` → `ControlResponse { status, active_modality, lease_id }` |
+| `acquire(Modality)` → `LeaseGuard` | 申请租约：`OK` / `Yielded`（高优先级在持）/ `Busy`（同优先级他人持） |
+| `LeaseGuard::heartbeat()` | 续约；宿主 2 s 无心跳回收，被抢占/过期返回 `false` |
+| `LeaseGuard::release()` / `Drop` | 显式释放或离开作用域自动释放 |
+| `LeaseGuard::start_gaze_calibration()` / `submit_gaze_sample(index, target_uv, ts)` / `commit_gaze_calibration()` / `clear_gaze_calibration()` | 标定四步（仅当前租约持有者被接受；`ts = 0` 配对最新帧） |
+| `TelemetryReader::open()` / `open_name(name)` | 打开共享内存 `Local\OpticBus_Telemetry_v1` |
+| `latest()` / `by_timestamp(ts)` / `status()` | 读最新帧 / 读 4 槽窗口内指定时间戳的帧 / `(protocol_version, modality, status_flags)` |
+
+遥测字段（`VisionTelemetry`，7360 B）：`timestamp_us`、`e2e_latency_us`、`face_count`、`hand_count`、
+`intruder_alert`、`faces[4]`（`valid`、`confidence`、`eye_center_raw_mm` / `eye_center_filtered_mm`、
+`head_euler_deg`、`gaze_raw_rad`、`gaze_screen_uv`、`gaze_confidence`、`blendshapes[52]`）、
+`hands[2]`（`valid`、`is_right_hand`、`confidence`、`joints_3d[21]`）、`raw_face_landmarks[478][3]`。
+状态字 `TelemetryMailbox::status` 打包 `(protocol_version: u16, modality: u8, flags: u8)`，flags 为
+`MODALITY_YIELDED | LID_CLOSED | CAMERA_RECOVERING | GAZE_CALIBRATED`。
+
 ### 相对交接报告的修正（均已实测）
 
 - 协议字符串常量修正为合法 Rust 转义；邮箱头改为原子（`magic` / 打包 `status` / `write_index`）；跨进程布尔字段用 `u8`；新增 `QueryStatus` 与 `frame_timestamp_us`。
@@ -83,7 +140,7 @@
 ## 快速开始
 
 ```bash
-# 1. 全量测试（134 项）
+# 1. 全量测试（136 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -136,7 +193,7 @@ bash scripts/check.sh
 
 ## 验收记录
 
-- `cargo test --workspace`：**134 项通过**（protocol 3、core 54 + PnP 真实关键点回归 1、host 57、client 5、demo 5、gaze-calibrate 5、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 55 项）。
+- `cargo test --workspace`：**136 项通过**（protocol 3、core 54 + PnP 真实关键点回归 1、host 57、client 5、demo 5、gaze-calibrate 5、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 55 项，共 137）。
 - 注视标定实测（1280×720 笔记本摄像头、戴眼镜、`--verify` 9 点，四轮有效）：平均误差 **13.7% / 19.9% / 16.6% / 9.9%** 屏幕（最大 22.8% / 30.6% / 32.4% / 23.1%），最终 k=0.5 世界注视模型 **9.9%**；模型为 8 特征世界注视（眼内角 + 0.5×头姿，blink/squint/brow 通道，`OGCL` v6），离线留一目标 CV 9.8–15.8%。垂直是物理短板（虹膜垂直信号被眼睑跟随压扁，轮间幅度差 20–30%），结论是“屏幕区域级”可用，未达指针级，详见 VERIFICATION 5d。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实模型推理（ORT 1.20.24 + 5 个 ONNX，`--probe-models 60`）：YuNet 512×288 1.91 ms、Face Landmarker 256×256 4.84 ms、blendshape 0.75 ms、palm 192×192 4.73 ms、hand landmarker 224×224 1.66 ms；HeadEye 单帧约 5.8 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。

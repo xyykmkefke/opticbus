@@ -2,6 +2,24 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.2 — 2026-12-31
+
+### Added
+
+- `scripts/eval_gaze.py --adopt-check`：在跨会话矩阵上对每个候选特征集套用 `AGENT_GUARDRAILS` 采纳规则
+  （LOTO 至少 2 轮更好且 8 对跨会话无一更差），输出 better/worse 计数、最差增量、区域命中与判定。
+  实测全部候选 reject（base8 保持：LOTO 区域 32/36、跨轮 59/72；最接近的 nohead k=0 仍有 2/8 对更差）。
+- 4 项测试（155 → 159）：`gaze_calib` 重启保留已提交标定并清空采样、非有限视线/头姿与越界目标被拒、
+  `set_key` 按设备键切换已存标定、无存储路径时 `commit` 只留在内存；`pipeline::camera_model` 使用内置相机偏移
+  （面板顶边下 85 mm）且 1280×720@78° 时 fx ≈ 790 px。
+
+### Verification
+
+- 空闲托盘宿主（不打开相机）实测 `--status --json`：`{"running":true,"modality":"Idle","lease_id":0,"pipe_status":0,
+  "mailbox_modality":"Idle","protocol":1,"flags":[],"fps":0.00,"telemetry":null}`，退出码 0，`ConvertFrom-Json` 解析通过；
+  同一宿主经 `WM_COMMAND 2` 退出码 0，无残留进程。见 `VERIFICATION.md` §8.9。
+- `cargo test --workspace` 159 项通过；`cargo clippy --workspace --all-targets -- -D warnings` 退出 0。
+
 ## v1.1.1 — 2026-12-31
 
 ### Changed

@@ -46,7 +46,7 @@
 | `scripts/check.sh` | 一键检查：全量测试、像素基准、release 宿主构建与 PE 门禁、宿主/演示/标定 `--selftest` |
 | `scripts/soak.ps1` | 浸泡测试：跑 `optic-host --sla N` 并按间隔采样工作集/私有内存/线程数写 CSV，结束时打印漂移与 SLA verdict（`-Frames -IntervalSec -Modality -Csv -RequirePass`，会打开真实相机） |
 | `scripts/package.ps1` | 发布打包：release 构建 → 全量测试 + PE 审计门禁 + 宿主自检 → 组装 `dist/OpticBus-v<ver>/`（exe + onnxruntime.dll + 5 个模型 + 脚本 + 文档）→ zip + SHA-256（`-OutDir -Version -SkipBuild -SkipTests -NoZip`） |
-| `scripts/eval_gaze.py` | 离线注视模型评估（Python + numpy + onnxruntime）：从标定/验证 dump 复算宿主同款特征（虹膜角 + 16 点 PnP 头姿 + blendshape + 8 特征岭回归），输出留一目标 CV、跨轮误差、候选特征集 / k / λ 扫描，每行带 3×3 区域命中 `region hits h/9`；`--matrix-calib ... --matrix-verify ...` 打印跨会话矩阵（误差 + 区域命中）与采纳规则摘要；用于模型回归评估 |
+| `scripts/eval_gaze.py` | 离线注视模型评估（Python + numpy + onnxruntime）：从标定/验证 dump 复算宿主同款特征（虹膜角 + 16 点 PnP 头姿 + blendshape + 8 特征岭回归），输出留一目标 CV、跨轮误差、候选特征集 / k / λ 扫描，每行带 3×3 区域命中 `region hits h/9`；`--matrix-calib ... --matrix-verify ...` 打印跨会话矩阵（误差 + 区域命中），`--adopt-check` 按采纳规则逐个候选给出判定；用于模型回归评估 |
 | `scripts/install.ps1` / `uninstall.ps1` | 安装到 `%LOCALAPPDATA%\OpticBus\app`（exe + ORT DLL + 5 个模型）、开始菜单快捷方式、可选 `-Autostart`；卸载保留标定（`-All` 全删） |
 | `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁、ORT feature 编译、像素基准与 `eval_gaze.py` 语法检查；Windows 任务跑全量测试、release 构建、PE 门禁、宿主 `--selftest`/`--status`、演示与标定 `--selftest`、`install.ps1` 冒烟（桩资产 + 临时目录） |
 
@@ -141,7 +141,7 @@ lease.release();                                       // 也可等 Drop
 ## 快速开始
 
 ```bash
-# 1. 全量测试（155 项）
+# 1. 全量测试（159 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -259,6 +259,7 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v1.1.2 | 2026-12-31 | `eval_gaze.py --adopt-check`（矩阵上逐候选采纳判定，全部 reject）；空闲托盘宿主实测 `--status --json`（`{"running":true,...}`，退出码 0，托盘退出码 0）；`gaze_calib` / `pipeline` 4 项新测试（155 → 159） |
 | v1.1.1 | 2026-12-31 | PnP LM 收敛阈值 1e-9 → 1e-5（每帧几何阶段 2.34 → 2.0 µs，最坏 9.1 → 5.2 µs，回放输出逐位不变）；`eval_gaze.py` 跨会话矩阵模式（误差 + 区域命中）；CI 校验 `--status --json` 与 `region_hits=9/9`；4000 帧离线回放浸泡（工作集 53.4 → 53.6 MB） |
 | v1.1.0 | 2026-12-31 | 第三轮发布（汇总 v0.1.30–v0.1.34）：YUY2 相机端到端、clippy 0 并进 CI、解码/滤波/管道 NaN 加固与 12 项边界测试、几何管线基准（2.34 µs/帧）、`--status --json`、`--verify` 3×3 区域命中统计、`eval_gaze.py` 区域列、`wait_for_frame` |
 | v0.1.34 | 2026-12-31 | `--status --json`；`--verify` 区域命中统计（`region hits h/9`）；`eval_gaze.py` 区域列（实测 calib11→verify6 9/9）；`TelemetryReader::wait_for_frame` |

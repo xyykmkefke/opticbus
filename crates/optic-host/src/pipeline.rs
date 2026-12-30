@@ -784,6 +784,26 @@ mod tests {
     }
 
     #[test]
+    fn camera_model_uses_the_builtin_camera_offset() {
+        let cam = camera_model(1280, 720);
+        assert_eq!((cam.width, cam.height), (1280, 720));
+        assert!((cam.hfov_deg - CameraModel::DEFAULT_HFOV_DEG).abs() < 1e-6);
+        assert!((cam.ipd_mm - CameraModel::DEFAULT_IPD_MM).abs() < 1e-6);
+        assert_eq!(
+            cam.offset_mm,
+            CameraModel::builtin_offset_mm(SCREEN_HEIGHT_MM, BEZEL_INSET_MM)
+        );
+        assert!(
+            cam.offset_mm[1] > 0.0 && cam.offset_mm[1] < SCREEN_HEIGHT_MM * 0.5,
+            "the built-in camera sits below the panel top edge: {:?}",
+            cam.offset_mm
+        );
+        let fx = cam.fx();
+        assert!(fx.is_finite() && (750.0..850.0).contains(&fx), "fx {fx}");
+        assert_eq!(fx, cam.fy());
+    }
+
+    #[test]
     fn empty_telemetry_is_zeroed_except_the_timestamp() {
         let t = empty_telemetry(1234);
         assert_eq!(t.timestamp_us, 1234);

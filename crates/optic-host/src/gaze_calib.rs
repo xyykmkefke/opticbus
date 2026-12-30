@@ -271,6 +271,88 @@ mod tests {
     }
 
     #[test]
+    fn start_drops_samples_but_keeps_the_active_calibration() {
+        let path = temp_path("restart");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let key = device_key("cam-restart", 1);
+        let mut s = GazeCalibrationSession::new();
+        s.configure(Some(path.clone()), key);
+        s.start();
+        for i in 0..7u8 {
+            let gx = i as f32 * 0.05 - 0.15;
+            let f = frame(100 + i as u64, [gx, 0.02], [0.0, 0.0, 0.0], 1.0, 1);
+            s.submit(i, &f, [0.5 + gx, 0.52]).unwrap();
+        }
+        assert_eq!(s.sample_count(), 7);
+        s.commit().expect("fit");
+        assert!(s.active().is_some());
+
+        s.start();
+        assert_eq!(s.sample_count(), 0, "a new session starts without samples");
+        assert!(s.is_started());
+        assert!(s.active().is_some(), "the committed calibration stays active");
+        s.submit(0, &frame(1, [0.0, 0.0], [0.0; 3], 1.0, 1), [0.5, 0.5]).unwrap();
+        assert_eq!(s.sample_count(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn submit_rejects_non_finite_gaze_and_out_of_range_targets() {
+        let mut s = GazeCalibrationSession::new();
+        s.start();
+        let good = frame(1, [0.1, 0.0], [0.0; 3], 1.0, 1);
+        assert_eq!(s.submit(0, &good, [0.5, 0.5]), Ok(()));
+        let bad_gaze = frame(2, [f32::NAN, 0.0], [0.0; 3], 1.0, 1);
+        assert_eq!(s.submit(1, &bad_gaze, [0.5, 0.5]), Err(SubmitError::InvalidFrame));
+        let bad_head = frame(3, [0.0, 0.0], [0.0, f32::INFINITY, 0.0], 1.0, 1);
+        assert_eq!(s.submit(1, &bad_head, [0.5, 0.5]), Err(SubmitError::InvalidFrame));
+        assert_eq!(s.submit(1, &good, [f32::NAN, 0.5]), Err(SubmitError::InvalidTarget));
+        assert_eq!(s.submit(1, &good, [-0.01, 0.5]), Err(SubmitError::InvalidTarget));
+        assert_eq!(s.submit(1, &good, [0.5, 1.01]), Err(SubmitError::InvalidTarget));
+        assert_eq!(s.submit(1, &good, [0.0, 1.0]), Ok(()), "target edges are valid");
+        assert_eq!(s.sample_count(), 2);
+    }
+
+    #[test]
+    fn set_key_switches_the_active_calibration_and_commit_without_path_stays_in_memory() {
+        // No store file: commit keeps the calibration active in memory only.
+        let mut mem = GazeCalibrationSession::new();
+        mem.configure(None, 42);
+        mem.start();
+        for i in 0..7u8 {
+            let gx = i as f32 * 0.05 - 0.15;
+            let f = frame(100 + i as u64, [gx, 0.02], [0.0, 0.0, 0.0], 1.0, 1);
+            mem.submit(i, &f, [0.5 + gx, 0.52]).unwrap();
+        }
+        mem.commit().expect("fit");
+        assert!(mem.active().is_some());
+        assert_eq!(mem.key(), 42);
+
+        // Store path: the calibration is keyed; another key hides it, switching back reloads it.
+        let path = temp_path("keys");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let key_a = device_key("cam-a", 1);
+        let key_b = device_key("cam-b", 2);
+        assert_ne!(key_a, key_b);
+        let mut s = GazeCalibrationSession::new();
+        s.configure(Some(path.clone()), key_a);
+        s.start();
+        for i in 0..7u8 {
+            let gx = i as f32 * 0.05 - 0.15;
+            let f = frame(100 + i as u64, [gx, 0.02], [0.0, 0.0, 0.0], 1.0, 1);
+            s.submit(i, &f, [0.5 + gx, 0.52]).unwrap();
+        }
+        s.commit().expect("fit");
+        assert!(s.active().is_some());
+        s.set_key(key_b);
+        assert_eq!(s.key(), key_b);
+        assert!(s.active().is_none(), "key B has no saved calibration");
+        s.set_key(key_a);
+        assert!(s.active().is_some(), "key A reloads its calibration");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn commit_rejects_too_few_samples() {
         let path = temp_path("few");
         let mut s = GazeCalibrationSession::new();

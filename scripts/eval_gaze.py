@@ -27,6 +27,7 @@ Usage:
   python scripts/eval_gaze.py --calib calib_lm9.txt --verify verify_lm4.txt --candidates
   python scripts/eval_gaze.py --matrix-calib calib_lm7.txt calib_lm8.txt calib_lm9.txt calib_lm11.txt \
                               --matrix-verify verify_lm4.txt verify_lm6.txt   (cross-session matrix)
+  python scripts/eval_gaze.py --matrix-calib ... --matrix-verify ... --adopt-check  (+ adoption rule table)
 
 Requires numpy and onnxruntime (only for the blendshape model).
 """
@@ -603,18 +604,19 @@ def report_lambda_sweep(cal, ver, k):
         print(line)
 
 
-def report_matrix(cal_paths, ver_paths, model_path, k, lam):
-    """Cross-session matrix: fit each calibration dump, predict each verify dump."""
-    names = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
-
-    def load(label, path):
+def load_runs(paths, model_path, k):
+    runs = []
+    for path in paths:
         rows = load_landmarks(path)
         if not rows:
             raise SystemExit(f"no landmark rows in {path}")
-        return Run(label, rows, blendshape_features(rows, model_path), k)
+        runs.append(Run(os.path.basename(path), rows, blendshape_features(rows, model_path), k))
+    return runs
 
-    cal_runs = [load(os.path.basename(p), p) for p in cal_paths]
-    ver_runs = [load(os.path.basename(p), p) for p in ver_paths]
+
+def report_matrix_runs(cal_runs, ver_runs, k, lam):
+    """Cross-session matrix: fit each calibration run, predict each verify run."""
+    names = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
     print(f"\n-- cross-session matrix (k={k}, lambda={lam:g}; cell = target-mean / worst target, region hits) --")
     print("  fit \\ verify      " + "".join(f"{v.label:>30s}" for v in ver_runs))
     cells = []
@@ -639,6 +641,52 @@ def report_matrix(cal_paths, ver_paths, model_path, k, lam):
     )
 
 
+def adopt_check(cal_runs, ver_runs, lam):
+    """Apply the AGENT_GUARDRAILS model-adoption rule to every candidate feature set.
+
+    A candidate is adopted only if its LOTO target-mean error is better than base8 on at least two
+    calibration runs and its cross-session target-mean error is never worse on any calib x verify
+    pair. Region hits are printed next to the errors.
+    """
+    def loto(run, names_u, names_v, k):
+        cu = _with_k(run, k) if k is not None else run
+        Xu, Xv = matrix(cu, names_u), matrix(cu, names_v if names_v else names_u)
+        _se, tm, _tmax, preds = fit_predict_cv(cu.T, cu.U, cu.V, Xu, Xv, lam)
+        hits, total = target_region_hits(cu.T, cu.U, cu.V, preds[:, 0], preds[:, 1])
+        return tm, hits, total
+
+    def cross(cal, ver, names_u, names_v, k):
+        _se, per = cross_errors(cal, ver, names_u, names_v, lam, k)
+        tm = float(np.mean([e for (_, _, _, e) in per]))
+        worst = max(e for (_, _, _, e) in per)
+        hits, total = per_target_hits(per)
+        return tm, worst, hits, total
+
+    base_label, base_u, base_v = CANDIDATES[0]
+    base_loto = [loto(r, base_u, base_v, None)[0] for r in cal_runs]
+    base_cross = [cross(c, v, base_u, base_v, None)[0] for c in cal_runs for v in ver_runs]
+    print(f"\n-- adoption rule check (baseline {base_label}; better on >= 2 calib runs, never worse on any cross-session pair) --")
+    for label, names_u, names_v in CANDIDATES:
+        k = 0.0 if label.startswith("nohead") else None
+        loto_res = [loto(r, names_u, names_v, k) for r in cal_runs]
+        cross_res = [cross(c, v, names_u, names_v, k) for c in cal_runs for v in ver_runs]
+        better = sum(1 for a, b in zip(loto_res, base_loto) if a[0] < b - 1e-9)
+        worse = sum(1 for a, b in zip(cross_res, base_cross) if a[0] > b + 1e-9)
+        worst_delta = max(a[0] - b for a, b in zip(cross_res, base_cross))
+        adopted = better >= 2 and worse == 0
+        verdict = "baseline" if label == base_label else ("ADOPT" if adopted else "reject")
+        loto_hits = sum(x[1] for x in loto_res)
+        loto_total = sum(x[2] for x in loto_res)
+        cross_hits = sum(x[2] for x in cross_res)
+        cross_total = sum(x[3] for x in cross_res)
+        print(
+            f"  {label:46s} better on {better}/{len(cal_runs)} runs | cross worse on {worse}/{len(cross_res)} pairs "
+            f"(worst delta {worst_delta * 100:+5.1f}%) | region LOTO {loto_hits}/{loto_total} cross {cross_hits}/{cross_total} "
+            f"| {verdict}"
+        )
+    print("  (deltas are target-mean error vs the baseline; a candidate needs >= 2 runs better and 0 pairs worse)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calib", nargs="+", metavar=("LM", "TRACE"), help="calibration landmark dump + optional trace")
@@ -649,6 +697,7 @@ def main():
     ap.add_argument("--candidates", action="store_true", help="feature-set / k / lambda sweeps")
     ap.add_argument("--matrix-calib", nargs="+", default=None, help="calibration landmark dumps for the cross-session matrix")
     ap.add_argument("--matrix-verify", nargs="+", default=None, help="verify landmark dumps for the cross-session matrix")
+    ap.add_argument("--adopt-check", action="store_true", help="apply the model-adoption rule to every candidate on the matrix")
     args = ap.parse_args()
     if not args.calib and not args.verify and not (args.matrix_calib and args.matrix_verify):
         ap.error("pass --calib and/or --verify, or --matrix-calib with --matrix-verify")
@@ -659,7 +708,11 @@ def main():
         raise SystemExit(f"blendshape model not found: {model_path} (pass --model)")
 
     if args.matrix_calib and args.matrix_verify:
-        report_matrix(args.matrix_calib, args.matrix_verify, model_path, args.k, args.lam)
+        cal_runs = load_runs(args.matrix_calib, model_path, args.k)
+        ver_runs = load_runs(args.matrix_verify, model_path, args.k)
+        report_matrix_runs(cal_runs, ver_runs, args.k, args.lam)
+        if args.adopt_check:
+            adopt_check(cal_runs, ver_runs, args.lam)
         return
 
     def make_run(label, spec, k):

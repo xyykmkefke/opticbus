@@ -12,13 +12,13 @@ Command: `cargo test --workspace`
 | `optic-protocol` (layout) | 3 | pass |
 | `optic-core` (pixel, filter, geometry, engine, models, vision; 63 without the feature, 64 when `ort-backend` is unified in from `optic-host`) | 64 | pass |
 | `optic-core` integration: PnP head pose vs. 5 real 1280x720 landmark recordings | 1 | pass |
-| `optic-host` lib (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 57 | pass |
+| `optic-host` lib (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 61 | pass |
 | `optic-host` bin (`--status --json` formatting and escaping) | 3 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers, error paths, `wait_for_frame`) | 9 | pass |
 | `optic-parallax-demo` (parallax math + gaze region mapping/hysteresis) | 5 | pass |
 | `optic-gaze-calibrate` (calibration flow state machine, verify region statistics) | 7 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **155** (154 with `cargo test -p optic-core` standalone: no `ort_backend` test) | **pass** |
+| **Total** | **159** (158 with `cargo test -p optic-core` standalone: no `ort_backend` test) | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -641,7 +641,7 @@ the same laptop without the live camera; the `[live]` items wait for the user (P
 
 - `cargo clippy --workspace --all-targets -- -D warnings` -> exit 0 (28 warnings at the start of
   the round, v0.1.31). Both CI jobs run clippy (Linux: protocol/core/audit; Windows: workspace).
-- `cargo test --workspace` -> 155 tests (137 at v1.0.0), all green.
+- `cargo test --workspace` -> 159 tests (137 at v1.0.0), all green.
 - `bash scripts/check.sh` -> all checks passed (tests, pixel bench, release host + PE gate,
   host/demo/gaze-calibrate selftests).
 
@@ -699,7 +699,8 @@ had an empty body); it now breaks.
 - `TelemetryReader::wait_for_frame(timeout)` blocks for a frame newer than the last one returned.
 - `scripts/eval_gaze.py --matrix-calib ... --matrix-verify ...` prints the full cross-session
   matrix (target-mean / worst error and region hits per pair) plus the summary used by the
-  adoption rule. On the recorded dumps:
+  adoption rule; `--adopt-check` applies the `AGENT_GUARDRAILS` rule to every candidate feature
+  set on the matrix. On the recorded dumps:
 
 ```
 -- cross-session matrix (k=0.5, lambda=0.001; cell = target-mean / worst target, region hits) --
@@ -710,6 +711,25 @@ had an empty body); it now breaks.
   calib_lm11.txt                 23.3% / 31.8% 3/9              9.8% / 24.8% 9/9
   pairs 8: all-9 region hits 5, >= 8/9 hits 6; worst pair calib_lm8.txt -> verify_lm4.txt ( 23.0% mean /  40.5% worst, 3/9 regions)
 ```
+
+Adoption check on the same matrix (`--adopt-check`, baseline base8, k = 0.5, lambda = 1e-3):
+
+| Candidate | LOTO better on | Cross-session worse on | Worst delta | Region LOTO / cross | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| base8 (current) | - | - | - | 32/36 / 59/72 | baseline |
+| base8 + wx^2, wy^2 | 3/4 runs | 5/8 pairs | +8.3% | 32/36 / 61/72 | reject |
+| base8 + wx^2, wy^2, wx*wy | 2/4 runs | 5/8 pairs | +8.5% | 32/36 / 62/72 | reject |
+| gaze only (wx, wy) | 0/4 runs | 7/8 pairs | +13.0% | 23/36 / 47/72 | reject |
+| gaze + look (4) | 1/4 runs | 8/8 pairs | +10.7% | 31/36 / 49/72 | reject |
+| gaze + lids (5) | 0/4 runs | 4/8 pairs | +13.5% | 31/36 / 62/72 | reject |
+| base8 + yaw, pitch | 2/4 runs | 8/8 pairs | +7.4% | 31/36 / 52/72 | reject |
+| per-axis (u: wx, look_x; v: wy, look_y, squint, brow) | 3/4 runs | 5/8 pairs | +5.6% | 33/36 / 63/72 | reject |
+| per-axis (u: wx, look_x, blink; v: wy, look_y, blink) | 0/4 runs | 7/8 pairs | +6.0% | 31/36 / 62/72 | reject |
+| nohead (gx, gy, ...), k = 0 | 2/4 runs | 2/8 pairs | +2.0% | 31/36 / 65/72 | reject |
+
+No candidate meets the rule (>= 2 runs better and 0 pairs worse); the model stays base8 / OGCL v6 /
+k = 0.5 / lambda = 1e-3. The automation reproduces the round-2 conclusion with the region column
+attached.
 
 ### 8.7 Headless replay soak (v1.1.1, no camera)
 
@@ -733,6 +753,30 @@ soak (track 7).
   the gaze-calibrate selftest output must contain `region_hits=9/9`.
 - Linux job: the benchmark step now runs both `pixel_pipeline` and `geometry_pipeline` (the
   geometry budget assertion runs in CI).
+- Verified by run 52803701215 on `main` (v1.1.1): both jobs green with the new steps.
+
+### 8.9 Live (no camera) checks (v1.1.2)
+
+The idle tray host does not open the camera, so `--status --json` against a running host was
+exercised without a live camera session:
+
+```
+start target/release/optic-host.exe   (idle, no lease -> Media Foundation not started)
+optic-host.exe --status --json
+{"running":true,"modality":"Idle","lease_id":0,"pipe_status":0,"mailbox_modality":"Idle","protocol":1,"flags":[],"fps":0.00,"telemetry":null}
+exit code 0; ConvertFrom-Json parsed running=True, telemetry_null=True
+optic-host.exe --status
+optic-host: running | modality Idle | lease none | pipe status 0 | mailbox modality Idle protocol v1 flags []
+  telemetry: no frame published yet (camera idle or models missing)
+PostMessageW(OpticBusTrayWindow, WM_COMMAND, 2, 0) -> host exited with code 0 within ~1 s
+optic-host processes left: 0
+```
+
+Additional unit tests (v1.1.2, 155 -> 159): `gaze_calib` restart keeps the committed calibration
+while dropping collected samples, non-finite gaze/head and out-of-range targets are rejected,
+`set_key` switches between per-key saved calibrations and `commit` without a store path keeps the
+calibration in memory; `pipeline::camera_model` uses the built-in camera offset (85 mm below the
+panel top edge) and fx ~ 790 px for 1280x720 at 78 deg HFOV.
 
 ### 8.6 Not verified live in this round
 

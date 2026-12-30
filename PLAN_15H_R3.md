@@ -64,6 +64,10 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - [x] 8.3 CI：Windows 校验 `--status --json`（无宿主时 `{"running":false}` + 退出码 1）与标定 selftest 的 `region_hits=9/9`；Linux 基准步骤同时跑像素与几何基准（预算断言进 CI）。
 - [x] 8.4 离线回放浸泡（无相机）：`--nv12 exp_auto.nv12 1280 720 4000`（release + 真实模型）22.7 s、5.7 ms/帧、p99 8.3 ms、工作集 53.4 → 53.6 MB、私有 54.8 → 55.0 MB、4000/4000 帧有效。记入 VERIFICATION §8.7。
 - [x] 8.5 文档与发布：CHANGELOG v1.1.1、RELEASE_NOTES v1.1.1、README 基准表与迭代记录、重新出包 `dist/OpticBus-v1.1.1.zip`（sha256 `b666e2a70519e71ac1407706cb4281d0c07a4b49249755e45301b6db1ac20800`，`Get-FileHash` 复核）、标签 `v1.1.1`。
+- [x] 8.6 `eval_gaze.py --adopt-check`：在 8 对跨会话矩阵上逐候选套用采纳规则（LOTO ≥ 2 轮更好且 0 对更差）——全部 reject；base8 LOTO 区域 32/36、跨轮 59/72；最接近的 nohead k=0 仍有 2/8 对更差（区域 65/72 但规则不通过）。
+- [x] 8.7 空闲托盘宿主（不打开相机）实测 `--status --json`：`{"running":true,"modality":"Idle",...}`，退出码 0，`ConvertFrom-Json` 通过；`WM_COMMAND 2` 退出码 0，无残留进程。轨道 7.4 的离线部分完成。
+- [x] 8.8 `gaze_calib` / `pipeline` 补 4 项测试（重启保留已提交标定、非有限输入与越界目标、`set_key` 切换、无路径 commit；`camera_model` 偏移与 fx）→ 测试 155 → 159。
+- [x] 8.9 文档与发布 v1.1.2：CHANGELOG v1.1.2、RELEASE_NOTES v1.1.2、VERIFICATION §8.5/§8.8/§8.9、README 迭代记录、重新出包 `dist/OpticBus-v1.1.2.zip`、标签 `v1.1.2`。
 
 ## 执行顺序与时间预算（累计 ~15 h）
 
@@ -87,3 +91,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 5 完成（v0.1.34）——`--status --json`（3 测试）、`--verify` 区域命中统计（2 测试 + selftest）、`eval_gaze.py` 区域列（实测 calib11→verify6：9/9）、`TelemetryReader::wait_for_frame`（1 测试）；测试 149 → 155。下一步轨道 6（文档、CHANGELOG v1.1.0、打包、标签）。
 - 2026-12-31：轨道 6 完成（v1.1.0）——文档/守卫/发布说明、`dist/OpticBus-v1.1.0.zip`（sha256 6647ab28…cb166d，`Get-FileHash` 复核）、标签 `v1.1.0` 已推送。剩余仅轨道 7 `[live]`（等用户在场）。
 - 2026-12-31：轨道 8 完成（v1.1.1）——PnP LM 阈值 1e-5（几何阶段 2.0 µs / 最坏 5.2 µs，回放不变）、`eval_gaze.py` 矩阵模式、CI 断言、4000 帧离线浸泡、重新出包并打标签 v1.1.1。
+- 2026-12-31：轨道 8 追加完成（v1.1.2）——`--adopt-check`（全部 reject）、空闲托盘宿主 `--status --json` 实测、`gaze_calib`/`pipeline` 4 项测试（155 → 159）、重新出包并打标签 v1.1.2。

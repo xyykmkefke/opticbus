@@ -40,10 +40,10 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 
 ## 轨道 5 — 产品面小件
 
-- [ ] 5.1 `optic-host --status --json`：单行 JSON（手写，无 serde）供脚本/托盘读取。
-- [ ] 5.2 `optic-gaze-calibrate --verify` 增加**区域级命中统计**：9 个目标里预测落进正确 3×3 区域的个数（+ 平均/最大误差），输出到 `VERIFY` 行与完成消息；状态机测试覆盖。
-- [ ] 5.3 `scripts/eval_gaze.py` 增加区域命中率（每轮/跨轮的 `region hits x/9`），把"区域级可用"量化。
-- [ ] 5.4 `TelemetryReader::wait_for_frame(timeout)` 便捷方法 + 测试（用 `spawn_test_host`）。
+- [x] 5.1 `optic-host --status --json`：单行 JSON（手写 `status_json` / `json_escape` / `json_f64`，无 serde），字段 `running/modality/lease_id/pipe_status/mailbox_modality/protocol/flags/fps/telemetry{faces,face_valid,face_conf,gaze_uv,e2e_ms,hands,intruder,frame_ts_us}`；未运行 `{"running":false}`、管道错误带 `error`；3 项单元测试（单行与转义、NaN → 0.0）。
+- [x] 5.2 `optic-gaze-calibrate --verify` 区域级命中统计：`region_of`（行主序 3×3，非有限值归 0）、`summarize_verify` → 每目标 `VERIFY ... region=w->g hit=0/1 n=6` 行 + `VERIFY summary points=9 region_hits=h/9 mean_err=.. max_err=..` + 完成消息 `region hits h/9 (3x3)`；2 项新测试（区域映射含边界/越界/NaN，汇总含 6/9 命中、完美 9/9、空集），`--selftest` 增加 `region_hits=9/9`。
+- [x] 5.3 `scripts/eval_gaze.py` 增加 `region_of` / `target_region_hits` / `per_target_hits`：LOTO、跨轮、候选特征集、k 扫描、λ 扫描每行都带 `region hits h/9`，跨轮每目标行带 `region w->g hit/miss`。已有实测（calib_lm11 → verify_lm6）：LOTO 9/9、跨轮 9/9（平均 9.8% / 最差 24.8% 屏幕）——“屏幕区域级可用”的量化证据。
+- [x] 5.4 `TelemetryReader::wait_for_frame(timeout)`（返回比上一次更新的帧，2 ms 轮询，超时 `None`）+ `wait_for_frame_returns_new_frames_and_times_out`（无帧超时、首帧、旧时间戳不算新帧、另一线程发布唤醒）。
 
 ## 轨道 6 — 文档与发布
 
@@ -76,3 +76,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 2 完成（v0.1.31）——clippy 28 → 0 并进 CI（Linux 可编译三包 + Windows 全 workspace）。下一步轨道 3（几何/解码/滤波/引擎/客户端边界测试）。
 - 2026-12-31：轨道 3 完成（v0.1.32）——解码器/滤波器 NaN 加固 + 管道停止断开，新增 12 项边界与随机化测试（137 → 149）。下一步轨道 4（几何管线基准）。
 - 2026-12-31：轨道 4 完成（v0.1.33）——`geometry_pipeline` 基准：每帧几何阶段 2.34 µs 均值 / 2.4 µs p99（预算 20 µs），PnP 主导；发现并修正 LM 收敛判据空分支；最坏情况 9.1 µs。下一步轨道 5（`--status --json`、区域命中统计、`eval_gaze` 区域列、`wait_for_frame`）。
+- 2026-12-31：轨道 5 完成（v0.1.34）——`--status --json`（3 测试）、`--verify` 区域命中统计（2 测试 + selftest）、`eval_gaze.py` 区域列（实测 calib11→verify6：9/9）、`TelemetryReader::wait_for_frame`（1 测试）；测试 149 → 155。下一步轨道 6（文档、CHANGELOG v1.1.0、打包、标签）。

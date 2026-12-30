@@ -16,8 +16,9 @@ and reports:
 
   1. data summary (+ an optional cross-check against the host trace's SAMPLE raw/head values)
   2. leave-one-target-out CV on the calibration dump: sample error, per-target mean error,
-     worst target (all in percent of screen)
-  3. cross-run error: fit on the calibration dump, predict the verify dump
+     worst target (all in percent of screen) and 3x3 region hits (mean prediction in the
+     same screen cell as the target)
+  3. cross-run error: fit on the calibration dump, predict the verify dump (+ region hits)
   4. optional candidates: other feature sets, k sweep, lambda sweep, per-axis feature sets
 
 Usage:
@@ -443,6 +444,37 @@ def pct(x):
     return f"{x * 100:5.1f}%"
 
 
+def region_of(u, v):
+    """Row-major 3x3 screen region index (0..8), matching optic-gaze-calibrate::region_of."""
+    def cell(x):
+        if not math.isfinite(x):
+            return 0
+        return int(min(max(math.floor(x * 3.0), 0), 2))
+    return cell(v) * 3 + cell(u)
+
+
+def target_region_hits(T, U, V, pu, pv):
+    """Targets whose mean prediction lands in the same 3x3 cell as the target."""
+    hits = 0
+    total = 0
+    for t in np.unique(T):
+        m = T == t
+        total += 1
+        want = (float(U[m][0]), float(V[m][0]))
+        got = (float(np.mean(pu[m])), float(np.mean(pv[m])))
+        if region_of(*got) == region_of(*want):
+            hits += 1
+    return hits, total
+
+
+def per_target_hits(per):
+    return sum(1 for (_, want, got, _) in per if region_of(*got) == region_of(*want)), len(per)
+
+
+def region_tag(hits, total):
+    return f"region hits {hits}/{total}"
+
+
 # ---- reporting ----
 
 
@@ -507,12 +539,20 @@ def report_candidates(cal, ver, lam):
         cu = _with_k(cal, 0.0) if label.startswith("nohead") else cal
         k = 0.0 if label.startswith("nohead") else None
         Xu, Xv = matrix(cu, names_u), matrix(cu, names_v if names_v else names_u)
-        se, tm, tmax, _ = fit_predict_cv(cu.T, cu.U, cu.V, Xu, Xv, lam)
-        line = f"  {label:46s} LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)}"
+        se, tm, tmax, preds = fit_predict_cv(cu.T, cu.U, cu.V, Xu, Xv, lam)
+        hits, total = target_region_hits(cu.T, cu.U, cu.V, preds[:, 0], preds[:, 1])
+        line = (
+            f"  {label:46s} LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)} "
+            f"{region_tag(hits, total)}"
+        )
         if ver is not None:
             cse, per = cross_errors(cal, ver, names_u, names_v, lam, k)
             worst = max(e for (_, _, _, e) in per)
-            line += f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} worst {pct(worst)}"
+            ch, ct = per_target_hits(per)
+            line += (
+                f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} "
+                f"worst {pct(worst)} {region_tag(ch, ct)}"
+            )
         print(line)
 
 
@@ -522,12 +562,20 @@ def report_k_sweep(cal, ver, lam):
     for k in [0.0, 0.25, 0.5, 0.75, 1.0]:
         ck = _with_k(cal, k)
         X = matrix(ck, names)
-        se, tm, tmax, _ = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam)
-        line = f"  k={k:4.2f}  LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)}"
+        se, tm, tmax, preds = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam)
+        hits, total = target_region_hits(ck.T, ck.U, ck.V, preds[:, 0], preds[:, 1])
+        line = (
+            f"  k={k:4.2f}  LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)} "
+            f"{region_tag(hits, total)}"
+        )
         if ver is not None:
             cse, per = cross_errors(cal, ver, names, None, lam, k)
             worst = max(e for (_, _, _, e) in per)
-            line += f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} worst {pct(worst)}"
+            ch, ct = per_target_hits(per)
+            line += (
+                f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} "
+                f"worst {pct(worst)} {region_tag(ch, ct)}"
+            )
         print(line)
 
 
@@ -537,12 +585,20 @@ def report_lambda_sweep(cal, ver, k):
     ck = _with_k(cal, k)
     X = matrix(ck, names)
     for lam in [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]:
-        se, tm, tmax, _ = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam)
-        line = f"  lambda={lam:7.0e}  LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)}"
+        se, tm, tmax, preds = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam)
+        hits, total = target_region_hits(ck.T, ck.U, ck.V, preds[:, 0], preds[:, 1])
+        line = (
+            f"  lambda={lam:7.0e}  LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)} "
+            f"{region_tag(hits, total)}"
+        )
         if ver is not None:
             cse, per = cross_errors(cal, ver, names, None, lam, None)
             worst = max(e for (_, _, _, e) in per)
-            line += f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} worst {pct(worst)}"
+            ch, ct = per_target_hits(per)
+            line += (
+                f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} "
+                f"worst {pct(worst)} {region_tag(ch, ct)}"
+            )
         print(line)
 
 
@@ -585,9 +641,10 @@ def main():
     if cal is not None:
         X = matrix(cal, names)
         se, tm, tmax, preds = fit_predict_cv(cal.T, cal.U, cal.V, X, X, args.lam)
+        hits, total = target_region_hits(cal.T, cal.U, cal.V, preds[:, 0], preds[:, 1])
         print(
             f"\nLOTO CV (calib, k={args.k}, lambda={args.lam:g}): sample err {pct(se)} "
-            f"target-mean {pct(tm)} worst target {pct(tmax)}"
+            f"target-mean {pct(tm)} worst target {pct(tmax)} {region_tag(hits, total)}"
         )
         w, lo, hi = fit(X, np.column_stack([cal.U, cal.V]), args.lam)
         print("  weights u:", np.round(w[1:, 0], 3).tolist())
@@ -598,12 +655,17 @@ def main():
         se, per = cross_errors(cal, ver, names, None, args.lam)
         tm = float(np.mean([e for (_, _, _, e) in per]))
         worst = max(e for (_, _, _, e) in per)
+        hits, total = per_target_hits(per)
         print(
             f"\nCross-run (fit calib -> verify, k={args.k}, lambda={args.lam:g}): sample err {pct(se)} "
-            f"target-mean {pct(tm)} worst target {pct(worst)}"
+            f"target-mean {pct(tm)} worst target {pct(worst)} {region_tag(hits, total)}"
         )
         for t, want, got, e in per:
-            print(f"  t{t} want=({want[0]:.2f},{want[1]:.2f}) got=({got[0]:.3f},{got[1]:.3f}) err {pct(e)}")
+            hit = "hit" if region_of(*got) == region_of(*want) else "miss"
+            print(
+                f"  t{t} want=({want[0]:.2f},{want[1]:.2f}) got=({got[0]:.3f},{got[1]:.3f}) err {pct(e)} "
+                f"region {region_of(*want)}->{region_of(*got)} {hit}"
+            )
 
     if args.candidates:
         if cal is not None:

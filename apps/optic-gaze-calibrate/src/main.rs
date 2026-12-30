@@ -230,6 +230,95 @@ impl Default for Flow {
     }
 }
 
+/// Index of the 3x3 screen region (0..8, row-major) a normalised `uv` falls into.
+pub fn region_of(uv: [f32; 2]) -> u8 {
+    let cell = |v: f32| -> u8 {
+        if !v.is_finite() {
+            return 0;
+        }
+        (v * 3.0).floor().clamp(0.0, 2.0) as u8
+    };
+    cell(uv[1]) * 3 + cell(uv[0])
+}
+
+/// One verify target: the mean predicted `uv` over its samples and the error vs the target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifyPoint {
+    pub target: usize,
+    pub want: [f32; 2],
+    pub got: [f32; 2],
+    pub ex: f32,
+    pub ey: f32,
+    pub n: usize,
+    pub want_region: u8,
+    pub got_region: u8,
+}
+
+impl VerifyPoint {
+    pub fn region_hit(&self) -> bool {
+        self.want_region == self.got_region
+    }
+
+    pub fn error(&self) -> f32 {
+        (self.ex * self.ex + self.ey * self.ey).sqrt()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VerifySummary {
+    pub points: Vec<VerifyPoint>,
+    pub hits: usize,
+    pub mean_err: f32,
+    pub max_err: f32,
+}
+
+/// Fold `(sample_index, target_uv, predicted_uv)` verify samples into per-target means, screen
+/// errors and 3x3 region hits. Sample index `t * SAMPLES_PER_TARGET + k` belongs to target `t`.
+pub fn summarize_verify(samples: &[(u8, [f32; 2], [f32; 2])]) -> VerifySummary {
+    let mut points = Vec::new();
+    for (t, want) in TARGETS.iter().enumerate() {
+        let got: Vec<[f32; 2]> = samples
+            .iter()
+            .filter(|(i, _, _)| *i as u32 / SAMPLES_PER_TARGET == t as u32)
+            .map(|(_, _, uv)| *uv)
+            .collect();
+        if got.is_empty() {
+            continue;
+        }
+        let mut mean = [0.0f32; 2];
+        for uv in &got {
+            mean[0] += uv[0];
+            mean[1] += uv[1];
+        }
+        mean[0] /= got.len() as f32;
+        mean[1] /= got.len() as f32;
+        let want = *want;
+        points.push(VerifyPoint {
+            target: t,
+            want,
+            got: mean,
+            ex: mean[0] - want[0],
+            ey: mean[1] - want[1],
+            n: got.len(),
+            want_region: region_of(want),
+            got_region: region_of(mean),
+        });
+    }
+    let hits = points.iter().filter(|p| p.region_hit()).count();
+    let mean_err = if points.is_empty() {
+        0.0
+    } else {
+        points.iter().map(|p| p.error()).sum::<f32>() / points.len() as f32
+    };
+    let max_err = points.iter().map(|p| p.error()).fold(0.0f32, f32::max);
+    VerifySummary {
+        points,
+        hits,
+        mean_err,
+        max_err,
+    }
+}
+
 /// Confidence the host uses when fitting: `gaze_confidence` when published, else face confidence.
 pub fn face_confidence(face: &FaceTelemetry) -> f32 {
     if face.gaze_confidence > 0.0 {
@@ -445,53 +534,40 @@ impl AppState {
 
     fn commit(&mut self) {
         if self.verify {
-            let n = TARGETS.len() as u8;
-            let mut errs = Vec::new();
-            for t in 0..n {
-                let got: Vec<[f32; 2]> = self
-                    .verify_samples
-                    .iter()
-                    .filter(|(i, _, _)| *i as u32 / SAMPLES_PER_TARGET == t as u32)
-                    .map(|(_, _, uv)| *uv)
-                    .collect();
-                if got.is_empty() {
-                    continue;
-                }
-                let mut mean = [0.0f32; 2];
-                for uv in &got {
-                    mean[0] += uv[0];
-                    mean[1] += uv[1];
-                }
-                mean[0] /= got.len() as f32;
-                mean[1] /= got.len() as f32;
-                let want = TARGETS[t as usize];
-                let ex = mean[0] - want[0];
-                let ey = mean[1] - want[1];
-                errs.push((t, want, mean, ex, ey));
+            let summary = summarize_verify(&self.verify_samples);
+            for p in &summary.points {
                 self.log_line(&format!(
-                    "VERIFY target={t} want=({:.2},{:.2}) got=({:.3},{:.3}) err=({:+.3},{:+.3}) n={}",
-                    want[0], want[1], mean[0], mean[1], ex, ey, got.len()
+                    "VERIFY target={} want=({:.2},{:.2}) got=({:.3},{:.3}) err=({:+.3},{:+.3}) region={}->{} hit={} n={}",
+                    p.target,
+                    p.want[0],
+                    p.want[1],
+                    p.got[0],
+                    p.got[1],
+                    p.ex,
+                    p.ey,
+                    p.want_region,
+                    p.got_region,
+                    u8::from(p.region_hit()),
+                    p.n
                 ));
             }
-            let mean_err = if errs.is_empty() {
-                0.0
-            } else {
-                errs.iter()
-                    .map(|(_, _, _, ex, ey)| (ex * ex + ey * ey).sqrt())
-                    .sum::<f32>()
-                    / errs.len() as f32
-            };
-            let max_err = errs
-                .iter()
-                .map(|(_, _, _, ex, ey)| (ex * ex + ey * ey).sqrt())
-                .fold(0.0f32, f32::max);
+            self.log_line(&format!(
+                "VERIFY summary points={} region_hits={}/{} mean_err={:.3} max_err={:.3}",
+                summary.points.len(),
+                summary.hits,
+                TARGETS.len(),
+                summary.mean_err,
+                summary.max_err
+            ));
             self.flow.finish(
                 true,
                 format!(
-                    "Verify: {} points, mean error {:.1}% of screen, max {:.1}% (ESC closes)",
-                    errs.len(),
-                    mean_err * 100.0,
-                    max_err * 100.0
+                    "Verify: {} points, region hits {}/{} (3x3), mean error {:.1}% of screen, max {:.1}% (ESC closes)",
+                    summary.points.len(),
+                    summary.hits,
+                    TARGETS.len(),
+                    summary.mean_err * 100.0,
+                    summary.max_err * 100.0
                 ),
             );
             return;
@@ -857,12 +933,26 @@ fn run_selftest() {
     assert_eq!(stuck.target, 0, "a target without samples must not advance");
     assert!(stuck.retries >= 1, "a target without samples must retry");
 
+    // Verify summary: a perfect run hits every 3x3 region.
+    let perfect: Vec<(u8, [f32; 2], [f32; 2])> = (0..TARGETS.len() as u8)
+        .flat_map(|t| {
+            (0..SAMPLES_PER_TARGET as u8).map(move |k| {
+                (t * SAMPLES_PER_TARGET as u8 + k, TARGETS[t as usize], TARGETS[t as usize])
+            })
+        })
+        .collect();
+    let summary = summarize_verify(&perfect);
+    assert_eq!(summary.hits, TARGETS.len());
+    assert!(summary.max_err < 1e-6, "selftest verify error {}", summary.max_err);
+
     println!(
-        "gaze-calibrate selftest ok: targets={} samples_per_target={} total_samples={} retries_on_miss={}",
+        "gaze-calibrate selftest ok: targets={} samples_per_target={} total_samples={} retries_on_miss={} region_hits={}/{}",
         TARGETS.len(),
         SAMPLES_PER_TARGET,
         submits.iter().sum::<u32>(),
-        stuck.retries
+        stuck.retries,
+        summary.hits,
+        TARGETS.len()
     );
 }
 
@@ -964,6 +1054,70 @@ mod tests {
             }
         }
         assert_eq!(flow.target, 1, "partial samples still advance the target");
+    }
+
+    #[test]
+    fn region_of_maps_uv_into_a_row_major_3x3_grid() {
+        assert_eq!(region_of(TARGETS[0]), 0);
+        assert_eq!(region_of(TARGETS[4]), 4);
+        assert_eq!(region_of(TARGETS[8]), 8);
+        for (t, uv) in TARGETS.iter().enumerate() {
+            assert_eq!(region_of(*uv) as usize, t, "target {t}");
+        }
+        assert_eq!(region_of([0.0, 0.0]), 0);
+        assert_eq!(region_of([1.0, 1.0]), 8);
+        assert_eq!(region_of([-0.5, 2.0]), 6, "out-of-range uv clamps to the edge cell");
+        assert_eq!(region_of([f32::NAN, 0.5]), 3, "non-finite u falls in column 0");
+        assert_eq!(region_of([0.5, f32::INFINITY]), 1, "non-finite v falls in row 0");
+        // Cell boundaries: 1/3 belongs to column 1, just below belongs to column 0.
+        assert_eq!(region_of([1.0 / 3.0, 0.5]), 4);
+        assert_eq!(region_of([0.333, 0.5]), 3);
+    }
+
+    #[test]
+    fn summarize_verify_counts_region_hits_and_errors() {
+        let mut samples = Vec::new();
+        for (t, target) in TARGETS.iter().enumerate() {
+            let want = *target;
+            for k in 0..SAMPLES_PER_TARGET {
+                // Targets 0..6 land in their own cell; 6, 7, 8 are shifted up by one row.
+                let uv = if t >= 6 {
+                    [want[0], want[1] - 0.4]
+                } else {
+                    [want[0] + 0.02, want[1] - 0.01]
+                };
+                samples.push((t as u8 * SAMPLES_PER_TARGET as u8 + k as u8, want, uv));
+            }
+        }
+        let s = summarize_verify(&samples);
+        assert_eq!(s.points.len(), 9);
+        assert_eq!(s.hits, 6, "targets 0..6 hit their region, 6..9 miss: {:?}", s.points);
+        assert!(s.points.iter().all(|p| p.n == SAMPLES_PER_TARGET as usize));
+        for p in &s.points {
+            assert_eq!(p.want_region as usize, p.target);
+            assert_eq!(p.region_hit(), p.target < 6);
+        }
+        // Targets 0..6: error is hypot(0.02, 0.01) = 0.02236. Targets 6..9: vertical 0.4 error.
+        assert!((s.points[0].error() - 0.02f32.hypot(0.01)).abs() < 1e-5);
+        assert!((s.points[6].error() - 0.4).abs() < 1e-5);
+        assert!((s.max_err - 0.4).abs() < 1e-5);
+        let expect_mean = (6.0 * 0.02f32.hypot(0.01) + 3.0 * 0.4) / 9.0;
+        assert!((s.mean_err - expect_mean).abs() < 1e-5, "{}", s.mean_err);
+
+        // A perfect run hits all 9 with zero error; an empty run yields zeros.
+        let perfect: Vec<(u8, [f32; 2], [f32; 2])> = (0..9u8)
+            .flat_map(|t| {
+                (0..SAMPLES_PER_TARGET as u8).map(move |k| {
+                    (t * SAMPLES_PER_TARGET as u8 + k, TARGETS[t as usize], TARGETS[t as usize])
+                })
+            })
+            .collect();
+        let p = summarize_verify(&perfect);
+        assert_eq!(p.hits, 9);
+        assert!(p.mean_err < 1e-6, "perfect run mean error {}", p.mean_err);
+        assert!(p.max_err < 1e-6, "perfect run max error {}", p.max_err);
+        let empty = summarize_verify(&[]);
+        assert_eq!((empty.points.len(), empty.hits, empty.mean_err, empty.max_err), (0, 0, 0.0, 0.0));
     }
 
     #[test]

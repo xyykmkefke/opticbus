@@ -2,6 +2,27 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.34 — 2026-12-31
+
+### Added
+
+- `optic-host --status --json`：与 `--status` 同一次采样，输出单行 JSON（手写，无 serde）供脚本与托盘读取：
+  `{"running":true,"modality":"HeadEye","lease_id":7,"pipe_status":0,"mailbox_modality":"HeadEye","protocol":1,"flags":["gaze_calibrated"],"fps":59.83,"telemetry":{"faces":1,"face_valid":1,"face_conf":0.980,"gaze_uv":[0.478,0.526],"e2e_ms":5.630,"hands":2,"intruder":0,"frame_ts_us":123456}}`；
+  未运行 → `{"running":false}`（退出码 1），管道错误 → `{"running":false,"error":"..."}`；非有限浮点写作 0.0。
+- `optic-gaze-calibrate --verify` 区域级命中统计：`region_of`（行主序 3×3）与 `summarize_verify`；每个目标的
+  `VERIFY` 行带 `region=w->g hit=0/1`，新增 `VERIFY summary points=9 region_hits=h/9 mean_err=.. max_err=..`，
+  完成消息为 `Verify: 9 points, region hits h/9 (3x3), mean error X% of screen, max Y%`；`--selftest` 输出 `region_hits=9/9`。
+- `scripts/eval_gaze.py` 区域命中率：LOTO、跨轮、候选特征集、k 扫描、λ 扫描每行追加 `region hits h/9`，
+  跨轮每目标行追加 `region w->g hit/miss`。已有实测（calib_lm11 → verify_lm6，9 目标）：LOTO 区域 9/9，
+  跨轮区域 9/9（样本 11.5% / 目标均值 9.8% / 最差 24.8% 屏幕）。
+- `TelemetryReader::wait_for_frame(timeout)`：阻塞等待比上一次返回更新的帧（2 ms 轮询，超时 `None`）。
+
+### Verification
+
+- 新增 6 项测试（149 → 155）：host 二进制 3 项 JSON 格式/转义，gaze-calibrate 2 项区域统计，
+  optic-client 1 项 `wait_for_frame`；`cargo test --workspace` 155 项通过，`cargo clippy --workspace --all-targets -- -D warnings`
+  退出 0，`bash scripts/check.sh` 全部通过；`optic-host --status --json` 无宿主时输出 `{"running":false}`、退出码 1。
+
 ## v0.1.33 — 2026-12-31
 
 ### Added

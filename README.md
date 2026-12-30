@@ -37,16 +37,16 @@
 | --- | --- |
 | `crates/optic-protocol` | `#![no_std]` 零依赖冻结 ABI：`TelemetryMailbox`（原子头 + 4 槽 Seqlock）、`VisionTelemetry`、`FaceTelemetry`、`HandTelemetry`、管道控制请求/响应、SDDL 常量；`const` 尺寸断言 + 布局测试锁定偏移 |
 | `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 与 YUY2 的 NCHW/NHWC 路径都有运行时分派的 AVX2 8 像素内核，与标量逐位一致，YUY2 内核支持到 2.666× 下采样；`FrameRef` 统一两种像素格式供管线调用）、`models.rs` 模型资产表与布局探测、`vision.rs` 五个模型输出的纯函数解码器（含 `blendshape_gaze`：eyeLook* 通道合成的注视代理，`blendshape_calib_features`：+ blink/squint/brow 共 5 维标定特征）、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 布局探测 + 4 intra 线程）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影 / 6-DoF PnP 头姿（MediaPipe canonical face 16 点 + LM 迭代）/ 视线角 / 8 特征列归一化岭回归校准（世界注视 = 眼内角 + 0.5×头姿，136 B `OGCL` v6 记录，含特征限幅范围）、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 与 `benches/geometry_pipeline.rs` 无 criterion 基准 |
-| `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 句柄等待式崩溃回收、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（NV12 优先，YUY2 回退也走通全链路；帧缓冲带 32 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`pipeline.rs` 推理管线（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes；palm → hand landmarker；多脸与 `intruder_alert`）、`main.rs`（`--selftest` / `--status` / `--frames N` / `--sla N` / `--check-models` / `--probe-models` / `--nv12` / `--yuy2` / 常驻托盘） |
+| `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 句柄等待式崩溃回收、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（NV12 优先，YUY2 回退也走通全链路；帧缓冲带 32 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`pipeline.rs` 推理管线（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes；palm → hand landmarker；多脸与 `intruder_alert`）、`main.rs`（`--selftest` / `--status [--json]` / `--frames N` / `--sla N` / `--check-models` / `--probe-models` / `--nv12` / `--yuy2` / 常驻托盘；`--status --json` 手写单行 JSON，不依赖 serde） |
 | `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器；`examples/minimal_client.rs` 是最小接入示例（acquire → 读遥测 → 心跳 → 释放） |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--region` 用 `gaze_screen_uv` 高亮 3×3 屏幕区域（6 帧驻留滞回，防边界抖动）；`--selftest` 无头校验视差方向、抖动统计与区域映射/滞回 |
-| `apps/optic-gaze-calibrate` | 全屏 9 点（3×3）注视标定窗：头姿稳定性门限（≤1.5°/450 ms）后才采样、每点 6 帧 → 54 样本 → 8 特征拟合；`--verify` 只测不写标定并输出平均/最大误差百分比；`--check` 仅显示实时十字准星；`--selftest` 跑状态机 |
+| `apps/optic-gaze-calibrate` | 全屏 9 点（3×3）注视标定窗：头姿稳定性门限（≤1.5°/450 ms）后才采样、每点 6 帧 → 54 样本 → 8 特征拟合；`--verify` 只测不写标定并输出平均/最大误差百分比与 3×3 区域命中（`region hits h/9`，每个目标的 `VERIFY` 行带 `region=w->g hit=0/1`）；`--check` 仅显示实时十字准星；`--selftest` 跑状态机并验证区域命中统计 |
 | `tests/audit_static.rs` | 静态门禁：`cargo tree -e normal` 正常依赖图黑名单、清单依赖、源码禁用 API、PE 导入表与延迟导入扫描（对真实 `optic-host.exe` 生效） |
 | `models/README.md` | 离线模型资产清单（权重与 `onnxruntime.dll` 不入库，见 `.gitignore`） |
 | `scripts/check.sh` | 一键检查：全量测试、像素基准、release 宿主构建与 PE 门禁、宿主/演示/标定 `--selftest` |
 | `scripts/soak.ps1` | 浸泡测试：跑 `optic-host --sla N` 并按间隔采样工作集/私有内存/线程数写 CSV，结束时打印漂移与 SLA verdict（`-Frames -IntervalSec -Modality -Csv -RequirePass`，会打开真实相机） |
 | `scripts/package.ps1` | 发布打包：release 构建 → 全量测试 + PE 审计门禁 + 宿主自检 → 组装 `dist/OpticBus-v<ver>/`（exe + onnxruntime.dll + 5 个模型 + 脚本 + 文档）→ zip + SHA-256（`-OutDir -Version -SkipBuild -SkipTests -NoZip`） |
-| `scripts/eval_gaze.py` | 离线注视模型评估（Python + numpy + onnxruntime）：从标定/验证 dump 复算宿主同款特征（虹膜角 + 16 点 PnP 头姿 + blendshape + 8 特征岭回归），输出留一目标 CV、跨轮误差、候选特征集 / k / λ 扫描；用于模型回归评估 |
+| `scripts/eval_gaze.py` | 离线注视模型评估（Python + numpy + onnxruntime）：从标定/验证 dump 复算宿主同款特征（虹膜角 + 16 点 PnP 头姿 + blendshape + 8 特征岭回归），输出留一目标 CV、跨轮误差、候选特征集 / k / λ 扫描，每行带 3×3 区域命中 `region hits h/9`；用于模型回归评估 |
 | `scripts/install.ps1` / `uninstall.ps1` | 安装到 `%LOCALAPPDATA%\OpticBus\app`（exe + ORT DLL + 5 个模型）、开始菜单快捷方式、可选 `-Autostart`；卸载保留标定（`-All` 全删） |
 | `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁、ORT feature 编译、像素基准与 `eval_gaze.py` 语法检查；Windows 任务跑全量测试、release 构建、PE 门禁、宿主 `--selftest`/`--status`、演示与标定 `--selftest`、`install.ps1` 冒烟（桩资产 + 临时目录） |
 
@@ -120,6 +120,7 @@ lease.release();                                       // 也可等 Drop
 | `LeaseGuard::start_gaze_calibration()` / `submit_gaze_sample(index, target_uv, ts)` / `commit_gaze_calibration()` / `clear_gaze_calibration()` | 标定四步（仅当前租约持有者被接受；`ts = 0` 配对最新帧） |
 | `TelemetryReader::open()` / `open_name(name)` | 打开共享内存 `Local\OpticBus_Telemetry_v1` |
 | `latest()` / `by_timestamp(ts)` / `status()` | 读最新帧 / 读 4 槽窗口内指定时间戳的帧 / `(protocol_version, modality, status_flags)` |
+| `wait_for_frame(timeout)` | 阻塞等待直到出现比上一次返回更新的帧（超时返回 `None`，2 ms 轮询） |
 
 遥测字段（`VisionTelemetry`，7360 B）：`timestamp_us`、`e2e_latency_us`、`face_count`、`hand_count`、
 `intruder_alert`、`faces[4]`（`valid`、`confidence`、`eye_center_raw_mm` / `eye_center_filtered_mm`、
@@ -140,7 +141,7 @@ lease.release();                                       // 也可等 Drop
 ## 快速开始
 
 ```bash
-# 1. 全量测试（149 项）
+# 1. 全量测试（155 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -150,6 +151,7 @@ cargo bench -p optic-core
 cargo build --release -p optic-host
 target/release/optic-host.exe --selftest
 target/release/optic-host.exe --status
+target/release/optic-host.exe --status --json      # 单行 JSON：{"running":true,"modality":"HeadEye",...,"fps":59.8,"telemetry":{...}}
 
 # 3b. 安装到 %LOCALAPPDATA%\OpticBus\app（exe + onnxruntime.dll + 5 个模型 + 开始菜单快捷方式）
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1            # 加 -Autostart 注册开机自启

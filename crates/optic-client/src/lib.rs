@@ -238,6 +238,7 @@ fn request(op: ControlOp, modality: Modality, lease_id: u64) -> ControlRequest {
 
 pub struct TelemetryReader {
     mailbox: SharedMailbox,
+    last_waited_ts: Option<u64>,
 }
 
 impl TelemetryReader {
@@ -248,11 +249,30 @@ impl TelemetryReader {
     pub fn open_name(name: &str) -> Result<Self, ClientError> {
         Ok(Self {
             mailbox: SharedMailbox::open(name)?,
+            last_waited_ts: None,
         })
     }
 
     pub fn latest(&self) -> Option<VisionTelemetry> {
         self.mailbox.read_latest()
+    }
+
+    /// Block up to `timeout` for a frame newer than the last one this method returned.
+    /// Returns `None` when no new frame was published in time.
+    pub fn wait_for_frame(&mut self, timeout: std::time::Duration) -> Option<VisionTelemetry> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(frame) = self.mailbox.read_latest() {
+                if self.last_waited_ts != Some(frame.timestamp_us) {
+                    self.last_waited_ts = Some(frame.timestamp_us);
+                    return Some(frame);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// Read the retained frame with `timestamp_us == ts` (4-slot window), e.g. to pair a gaze
@@ -450,6 +470,37 @@ mod tests {
         assert_eq!(reader.status().1, Modality::HeadEye as u8);
         assert_eq!(reader.by_timestamp(4242).expect("by ts").timestamp_us, 4242);
         assert!(reader.by_timestamp(9999).is_none());
+    }
+
+    #[test]
+    fn wait_for_frame_returns_new_frames_and_times_out() {
+        let (pipe, shm) = names("wait");
+        let (state, _stop) = spawn_test_host(&pipe, &shm);
+        let mut reader = TelemetryReader::open_name(&shm).expect("open reader");
+        let short = std::time::Duration::from_millis(30);
+        assert!(reader.wait_for_frame(short).is_none(), "no frame published yet");
+
+        state.publish(&gaze_frame(1_000, 0.1), Modality::HeadEye, 0);
+        let first = reader
+            .wait_for_frame(std::time::Duration::from_millis(200))
+            .expect("first frame");
+        assert_eq!(first.timestamp_us, 1_000);
+        assert!(
+            reader.wait_for_frame(short).is_none(),
+            "the same timestamp is not a new frame"
+        );
+
+        // A frame published from another thread wakes the wait.
+        let st = Arc::clone(&state);
+        let publisher = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            st.publish(&gaze_frame(2_000, 0.2), Modality::HeadEye, 0);
+        });
+        let second = reader
+            .wait_for_frame(std::time::Duration::from_millis(1_000))
+            .expect("second frame");
+        assert_eq!(second.timestamp_us, 2_000);
+        publisher.join().expect("publisher thread");
     }
 
     #[test]

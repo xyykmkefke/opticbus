@@ -10,6 +10,7 @@
 //!   optic-host --nv12 PATH W H [N] run the pipeline on a raw NV12 file (no camera)
 //!   optic-host --yuy2 PATH W H [N] same on a packed YUY2 file (no camera)
 //!   optic-host --status        query the running host (pipe QueryStatus + shared mailbox)
+//!   optic-host --status --json same, as one line of JSON for scripts
 //!
 //! Tray mode shows an icon whose tooltip tracks the active modality; right-click gives a menu
 //! with "显示状态" (balloon) and "退出 OpticBus" (sets the stop flag).
@@ -604,13 +605,17 @@ fn parse_modality(args: &[String]) -> Modality {
 /// `--status`: query the running host over the control pipe and the shared mailbox.
 ///
 /// Exit code 0 when a host answered, 1 when no host is running or the pipe/shm failed.
-fn run_status() -> i32 {
+fn run_status(json: bool) -> i32 {
     use optic_protocol::status_flags;
     let pipe_name = PIPE_NAME.trim_end_matches('\0');
     let client = match PipeClient::connect(pipe_name) {
         Ok(c) => c,
         Err(_) => {
-            println!("optic-host: not running (no control pipe {pipe_name})");
+            if json {
+                println!("{}", status_json_unavailable(None));
+            } else {
+                println!("optic-host: not running (no control pipe {pipe_name})");
+            }
             return 1;
         }
     };
@@ -628,7 +633,14 @@ fn run_status() -> i32 {
     let resp = match client.call(&req) {
         Ok(r) => r,
         Err(e) => {
-            println!("optic-host: pipe error: {e}");
+            if json {
+                println!(
+                    "{}",
+                    status_json_unavailable(Some(&format!("pipe error: {e}")))
+                );
+            } else {
+                println!("optic-host: pipe error: {e}");
+            }
             return 1;
         }
     };
@@ -678,6 +690,22 @@ fn run_status() -> i32 {
         }
     }
 
+    if json {
+        println!(
+            "{}",
+            status_json(
+                modality_name(resp.active_modality),
+                resp.lease_id,
+                resp.status,
+                modality_name(mb_modality),
+                version,
+                &flag_names,
+                fps,
+                latest.as_ref(),
+            )
+        );
+        return 0;
+    }
     let lease = if resp.lease_id == 0 {
         "none".to_string()
     } else {
@@ -712,6 +740,90 @@ fn run_status() -> i32 {
         None => println!("  telemetry: no frame published yet (camera idle or models missing)"),
     }
     0
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_f64(v: f64, prec: usize) -> String {
+    if v.is_finite() {
+        format!("{v:.prec$}")
+    } else {
+        "0.0".to_string()
+    }
+}
+
+fn status_json_unavailable(error: Option<&str>) -> String {
+    match error {
+        Some(e) => format!("{{\"running\":false,\"error\":\"{}\"}}", json_escape(e)),
+        None => "{\"running\":false}".to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn status_json(
+    modality: &str,
+    lease_id: u64,
+    pipe_status: u8,
+    mailbox_modality: &str,
+    protocol: u16,
+    flags: &[&str],
+    fps: f64,
+    telemetry: Option<&VisionTelemetry>,
+) -> String {
+    let mut out = String::from("{\"running\":true");
+    out.push_str(&format!(",\"modality\":\"{}\"", json_escape(modality)));
+    out.push_str(&format!(",\"lease_id\":{lease_id}"));
+    out.push_str(&format!(",\"pipe_status\":{pipe_status}"));
+    out.push_str(&format!(
+        ",\"mailbox_modality\":\"{}\"",
+        json_escape(mailbox_modality)
+    ));
+    out.push_str(&format!(",\"protocol\":{protocol}"));
+    out.push_str(",\"flags\":[");
+    for (i, f) in flags.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(&json_escape(f));
+        out.push('"');
+    }
+    out.push(']');
+    out.push_str(&format!(",\"fps\":{}", json_f64(fps, 2)));
+    match telemetry {
+        Some(t) => {
+            let face = t.faces[0];
+            out.push_str(&format!(
+                ",\"telemetry\":{{\"faces\":{},\"face_valid\":{},\"face_conf\":{},\"gaze_uv\":[{},{}],\"e2e_ms\":{},\"hands\":{},\"intruder\":{},\"frame_ts_us\":{}}}",
+                t.face_count,
+                face.valid,
+                json_f64(face.confidence as f64, 3),
+                json_f64(face.gaze_screen_uv[0] as f64, 3),
+                json_f64(face.gaze_screen_uv[1] as f64, 3),
+                json_f64(t.e2e_latency_us as f64 / 1000.0, 3),
+                t.hand_count,
+                t.intruder_alert,
+                t.timestamp_us,
+            ));
+        }
+        None => out.push_str(",\"telemetry\":null"),
+    }
+    out.push('}');
+    out
 }
 
 fn modality_name(m: Modality) -> &'static str {
@@ -930,7 +1042,7 @@ fn main() {
         }
     }
     if args.iter().any(|a| a == "--status") {
-        std::process::exit(run_status());
+        std::process::exit(run_status(args.iter().any(|a| a == "--json")));
     }
     let capture_mode = args
         .iter()
@@ -1056,5 +1168,63 @@ fn main() {
     }
     if let Some(notifier) = notifier {
         notifier.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_telemetry() -> VisionTelemetry {
+        let mut t = zero_telemetry(123_456);
+        t.face_count = 1;
+        t.hand_count = 2;
+        t.intruder_alert = 0;
+        t.e2e_latency_us = 5_630;
+        t.faces[0].valid = 1;
+        t.faces[0].confidence = 0.98;
+        t.faces[0].gaze_screen_uv = [0.478, 0.526];
+        t
+    }
+
+    #[test]
+    fn status_json_is_single_line_and_escapes_strings() {
+        let t = sample_telemetry();
+        let line = status_json(
+            "HeadEye",
+            7,
+            0,
+            "HeadEye",
+            1,
+            &["gaze_calibrated"],
+            59.83,
+            Some(&t),
+        );
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert_eq!(
+            line,
+            "{\"running\":true,\"modality\":\"HeadEye\",\"lease_id\":7,\"pipe_status\":0,\"mailbox_modality\":\"HeadEye\",\"protocol\":1,\"flags\":[\"gaze_calibrated\"],\"fps\":59.83,\"telemetry\":{\"faces\":1,\"face_valid\":1,\"face_conf\":0.980,\"gaze_uv\":[0.478,0.526],\"e2e_ms\":5.630,\"hands\":2,\"intruder\":0,\"frame_ts_us\":123456}}"
+        );
+        let idle = status_json("Idle", 0, 0, "Idle", 1, &[], 0.0, None);
+        assert!(idle.ends_with(",\"telemetry\":null}"), "{idle}");
+        assert!(idle.contains("\"flags\":[]"));
+        let nan = status_json("Idle", 0, 0, "Idle", 1, &[], f64::NAN, None);
+        assert!(nan.contains("\"fps\":0.0"), "{nan}");
+        assert!(!nan.contains("NaN"));
+    }
+
+    #[test]
+    fn status_json_unavailable_reports_absence_or_error() {
+        assert_eq!(status_json_unavailable(None), "{\"running\":false}");
+        assert_eq!(
+            status_json_unavailable(Some("pipe error: \"broken\"\nline")),
+            "{\"running\":false,\"error\":\"pipe error: \\\"broken\\\"\\nline\"}"
+        );
+    }
+
+    #[test]
+    fn json_escape_covers_control_characters() {
+        assert_eq!(json_escape("a\\b\"c\nd\te"), "a\\\\b\\\"c\\nd\\te");
+        assert_eq!(json_escape("\u{1}"), "\\u0001");
     }
 }

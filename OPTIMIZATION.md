@@ -72,9 +72,15 @@ variants measured badly on this CPU:
   the old group before creating the new one. The pipeline lives in `optic-host::pipeline`.
 - `models/` is resolved next to the exe first (`optic_core::models::default_model_dir`), then the
   working directory, so a shortcut started elsewhere still finds the weights.
+- DONE (v0.1.19): one process-global ORT thread pool (`ort::init().with_global_thread_pool`, intra
+  = `OPTIC_ORT_INTRA`, inter = 1, spin on; sessions then run with `DisablePerSessionThreads`) plus
+  `session.use_env_allocators=1`. HeadEye threads 32 -> 24; latencies YuNet 1.91 -> 1.68, Face
+  Landmarker 4.84 -> 4.38, blendshapes 0.75 -> 0.63, palm 4.73 -> 4.19, hand 1.66 -> 1.27 ms;
+  HeadEye landmark frame ~5.8 -> ~5.2 ms; `--sla 60` e2e 7.2 -> 5.56 ms mean, p99 11.2 -> 10.26 ms.
 - Still open: `SetThreadAffinityMask` pinning to a P-core (tested with `ProcessorAffinity = 0xFFFF`
-  on the i9-14900HX: no change); sharing one ORT thread pool across the
-  three HeadEye sessions (`with_thread_manager`) to cut per-session arena memory; a lite landmarker.
+  on the i9-14900HX: no change); a lite landmarker (the 4.38 ms landmarker is the whole HeadEye
+  gap); the blendshape MLPMixer has ~42 M MACs so a hand-written kernel would be slower than the
+  0.63 ms ORT session.
 - Version pin: `ort = "=2.0.0-rc.9"` and `ort-sys = "=2.0.0-rc.9"` (caret resolves to rc.15 /
   ORT 1.31, and ort-sys rc.10 does not compile with ort rc.9). Runtime needs `onnxruntime.dll`
   1.20.x next to the exe (measured: 1.20.24 from NuGet `microsoft.ml.onnxruntime.1.20.1`).
@@ -115,13 +121,15 @@ variants measured badly on this CPU:
 - RSS: MF starts lazily on the first camera open and is dropped when the modality returns to
   `Idle` or the power policy stops capture. Measured idle tray host (no lease, no ORT sessions):
   12.8 MB working set / 3.5 MB private bytes / 10 threads.
-- With real models the memory is dominated by ONNX Runtime, not by the host: Guard (one YuNet
-  session) 36.8 MB working set / 29.6 MB private / 7 threads; HeadEye (YuNet + landmarker +
-  blendshapes) 55.3 MB / 56.4 MB / 13 threads; HeadEye plus the live camera pipeline 70.3 MB /
-  58.8 MB / 34 threads. The 45 MB sketch budget is exceeded. The per-session cost is ~9-13 MB
-  (arena + weights, Level1/2/3 identical), so the levers are fewer sessions (share one session
-  group, or drop the blendshape MLP to a hand-written matmul), a shared ORT thread manager, and
-  arena control (not exposed by `ort` rc.9's builder).
+- With real models the memory is dominated by ONNX Runtime, not by the host. Measured with the
+  shared thread pool (v0.1.19, `--frames 24`, peak): Guard 56.0 MB working set / 39.0 MB private /
+  25 threads; HeadEye 73.1 MB / 62.4 MB / 24 threads; Hand 71.2 MB / 64.7 MB / 25 threads;
+  `--probe-models 5` (all models, no camera) 47.7 MB / 47.4 MB / 7 threads. Before the shared pool:
+  Guard 56.0 / 37.7 / 24, HeadEye 74.3 / 65.2 / 32, Hand 72.2 / 66.3 / 28. The 45 MB sketch budget
+  is **not reachable with ONNX Runtime CPU** - the runtime plus its per-session CPU arenas alone
+  exceed it (models-only peak 47.4 MB private), and the host itself is ~13 MB idle. The levers
+  left are structural: drop ORT for hand-written kernels (the blendshape MLPMixer alone is ~42 M
+  MACs, slower in Rust than the 0.63 ms ORT session) or a smaller landmarker.
 - Telemetry slot: 7.36 KB/slot x 4 = 29.4 KB total, writes ~430 KB/s at 60 fps. Only
   `faces[0].blendshapes` is used; shrinking `faces[1..4]` would save 2.5 KB/slot if ABI v2 happens.
 - Audit: add a `cargo tree -e normal` check so dev-only crates cannot trip the lock gate; keep the

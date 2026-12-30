@@ -14,10 +14,12 @@ pub use crate::models::ModelOutput;
 use crate::models::{model_table, tensor_spec_from_dims, ModelEntry, ModelInput};
 use crate::pixel::{TensorLayout, TensorSpec};
 use optic_protocol::Modality;
+use ort::environment::GlobalThreadPoolOptions;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::ValueType;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Clone, Debug)]
 pub struct OrtConfig {
@@ -98,6 +100,31 @@ impl LoadedModel {
     }
 }
 
+/// Commit the process-global ORT environment once with a shared intra-op thread pool.
+///
+/// Without it every session spawns its own intra/inter threads (HeadEye = 3 sessions x 5 threads);
+/// with a global pool ort disables the per-session threads and all sessions share one pool.
+fn init_shared_thread_pool(intra: usize, inter: usize) -> Result<(), String> {
+    static DONE: OnceLock<Result<(), String>> = OnceLock::new();
+    DONE.get_or_init(|| {
+        let options = GlobalThreadPoolOptions::default()
+            .with_intra_threads(intra.max(1))
+            .map_err(|e| format!("thread pool intra: {e}"))?
+            .with_inter_threads(inter.max(1))
+            .map_err(|e| format!("thread pool inter: {e}"))?
+            .with_spin_control(true)
+            .map_err(|e| format!("thread pool spin: {e}"))?;
+        ort::init()
+            .with_name("opticbus")
+            .with_telemetry(false)
+            .with_global_thread_pool(options)
+            .commit()
+            .map(|_| ())
+            .map_err(|e| format!("ort environment: {e}"))
+    })
+    .clone()
+}
+
 /// Engine backend that loads ONNX Runtime sessions from `models/`.
 pub struct OrtBackend {
     config: OrtConfig,
@@ -112,15 +139,20 @@ impl OrtBackend {
         &self.config
     }
 
-    fn build_session(&self, path: &Path) -> Result<Session, ort::Error> {
-        Session::builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_intra_threads(self.config.intra_threads)?
-            .with_inter_threads(self.config.inter_threads)?
-            .with_memory_pattern(false)?
-            .with_parallel_execution(false)?
-            .with_intra_op_spinning(true)?
-            .commit_from_file(path)
+    fn build_session(&self, path: &Path) -> Result<Session, String> {
+        init_shared_thread_pool(self.config.intra_threads, self.config.inter_threads)?;
+        let build = || -> Result<Session, ort::Error> {
+            Ok(Session::builder()?
+                .with_optimization_level(GraphOptimizationLevel::Level3)?
+                .with_intra_threads(self.config.intra_threads)?
+                .with_inter_threads(self.config.inter_threads)?
+                .with_memory_pattern(false)?
+                .with_parallel_execution(false)?
+                .with_intra_op_spinning(true)?
+                .with_config_entry("session.use_env_allocators", "1")?
+                .commit_from_file(path)?)
+        };
+        build().map_err(|e| e.to_string())
     }
 
     fn open(&self, modality: Modality, entry: &ModelEntry) -> Result<LoadedModel, EngineError> {

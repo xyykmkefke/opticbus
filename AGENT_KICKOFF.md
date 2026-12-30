@@ -65,12 +65,15 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
    `OGCL` v5 136 B; offline LOTO 9.8% and cross-run 8-10% on run 9). Vertical accuracy is limited by
    the sensor (iris vertical moves ~1 px across the screen), so further gains need IR or an
    appearance network. `--verify` summary filter fixed in 7124983.
-9. Next (engineering backlog, no camera needed): memory reduction to the 45 MB budget (shared ORT
-   thread pool / fewer sessions / blendshape MLP without an ORT session); HeadEye 4 ms gap (lite
-   landmarker); optional YUY2 AVX2 kernel; `cargo tree -e normal` audit check (P2).
-10. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
+9. (done, v0.1.19) Shared ORT global thread pool + `session.use_env_allocators=1`: HeadEye threads
+   32 -> 24, landmarker 4.84 -> 4.38 ms, blendshapes 0.75 -> 0.63 ms, HeadEye frame ~5.8 -> ~5.2 ms,
+   `--sla 60` e2e 5.56 ms mean / p99 10.26 ms PASS. The 45 MB memory budget is documented as
+   unreachable with ONNX Runtime CPU (models-only peak 47.4 MB private, HeadEye 62.4 MB private).
+10. Next: HeadEye 4 ms gap (needs a lite landmarker or an iGPU EP); optional YUY2 AVX2 kernel;
+   `cargo tree -e normal` audit check (P2).
+11. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
    (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
-11. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
+12. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
 
 ## Risks and fallbacks
 

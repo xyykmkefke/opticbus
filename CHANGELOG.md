@@ -2,6 +2,35 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.19 — 2026-12-30
+
+### Changed
+
+- `ort_backend` 改为**共享全局线程池**：`ort::init().with_global_thread_pool(...)` 在进程内提交一次
+  （intra = `OPTIC_ORT_INTRA`、inter = 1、spin = true），会话不再各开自己的线程池（ort 自动
+  `DisablePerSessionThreads`）；另加 `session.use_env_allocators=1` 让会话复用环境分配器。
+
+### Verification (real camera, `--frames 24` / `--sla 60`, 同一台机器)
+
+| Metric | Before | After |
+| --- | --- | --- |
+| HeadEye peak threads | 32 | 24 |
+| Guard peak threads | 24 | 25 |
+| HeadEye peak WS / private | 74.3 / 65.2 MB | 73.1 / 62.4 MB |
+| Guard peak WS / private | 56.0 / 37.7 MB | 56.0 / 39.0 MB |
+| YuNet / Face Landmarker / blendshapes latency | 1.91 / 4.84 / 0.75 ms | 1.68 / 4.38 / 0.63 ms |
+| palm / hand landmarker latency | 4.73 / 1.66 ms | 4.19 / 1.27 ms |
+| HeadEye frame latency (landmark frame) | ~5.8 ms | ~5.2 ms |
+| `--sla 60` (HeadEye) | e2e 7.2 ms mean / p99 11.2 ms | e2e 5.56 ms mean / p99 10.26 ms, 60/60 valid, PASS |
+
+### Known limits
+
+- The 45 MB memory sketch budget is **not reachable with ONNX Runtime CPU**: loading the models
+  alone (`--probe-models 5`, no camera) peaks at 47.7 MB WS / 47.4 MB private, Guard with the live
+  camera at 39.0 MB private, HeadEye at 62.4 MB private / 73.1 MB WS. ORT runtime + per-session
+  CPU arenas dominate; the host itself is ~13 MB idle. Closing the gap needs dropping ORT (own
+  kernels) or a smaller landmarker, both out of the current dependency budget.
+
 ## v0.1.18 — 2026-12-30
 
 ### Changed

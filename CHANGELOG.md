@@ -2,6 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.12 — 2026-12-30
+
+### Fixed
+
+- `optic-core::vision::is_right_hand`：左右手不再翻转。原实现按旧版 MediaPipe 文档（镜像自拍假设）对非镜像帧取反，导致真实左手被判为右手；在真实相机帧（操作者左手握瓶，画面右侧、拇指朝画面中心）上模型原始 handedness 分数 0.021（"Left"），与解剖学一致，与 opencv_zoo 示例（不翻转直接打印）及 MediaPipe v0.10.5 之后的约定（非镜像输入即本人左右手）一致。现 `score > 0.5` 即右手，`HandTelemetry.is_right_hand` 正确输出 0（左手）。
+- `optic-host`：`--nv12` 手部诊断输出补充原始 handedness 分数、手腕/中指 MCP/指尖像素坐标与 5 个世界坐标关节（`OPTIC_DUMP_HAND` 可导出 21 点）。
+
+### Verification
+
+- 真实相机帧（操作者左手握瓶，提亮 2.6× 后 `--nv12 ... --modality hand`）：palm 检测 → hand landmarker 一次通过，`conf 0.877`、`handedness_score 0.021`、`is_right_hand 0`；21 点叠加图与画面手部骨骼吻合（手腕 (775,567)、中指 MCP (734,410)、指尖 (594,468)）。原始暗帧（平均亮度 Y=21.5）palm 检出 0，与 0.5 阈值一致。
+
+### Tests
+
+- 107 项通过：protocol 3、core 45、host 45、client 5、demo 3、audit 6。
+
 ## v0.1.11 — 2026-12-30
 
 ### Added

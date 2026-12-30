@@ -141,7 +141,7 @@ bash scripts/check.sh
 - 模型与运行时**不入库**：`models/*.onnx` 与 `onnxruntime.dll` 1.20.x 需按 `models/README.md` 自备（缺失时宿主仍能跑，只发布空遥测）。
 - 推理性能：HeadEye 单帧约 5.8 ms（Face Landmarker 4.84 ms + blendshape 0.75 ms + 裁剪），**超出 4 ms 目标**；Hand 检测帧 4.7 ms、关键点帧 1.7 ms（< 8 ms）。Guard（YuNet）1.9 ms。
 - 内存：HeadEye 三会话 + 相机时工作集 70.3 MB / 私有 58.8 MB，超出 45 MB 草图预算（ORT 运行时 + 每会话约 9–13 MB arena，优化等级 1/2/3 无差别）；空闲托盘宿主仍是 12.8 MB / 3.5 MB。
-- 手部链路（palm → hand landmarker）解码器按 opencv_zoo 参考实现并单测，palm 检测在真实帧上运行过（无手时 0 检出）；本次会话没有人把手放进镜头，真实手部遥测未目视确认。
+- 手部链路（palm → hand landmarker）在真实相机帧（左手握瓶，提亮后离线回放）上验证：`conf 0.877`、`handedness_score 0.021`、`is_right_hand 0`，21 点骨架与画面吻合；但暗室原始帧（平均亮度 Y≈21）palm 检出为 0，实时手部检出依赖光照。
 - 推理时延在桌面 CPU 占用 90–100% 时会涨到 2–3 倍（演示窗状态行实测关键点帧 e2e 13–23 ms），14 ms p99 预算只在机器空闲时成立。
 - 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
 - 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除）；宿主现在会发布真实的 `gaze_raw_rad` / `head_euler_deg`，但完整的 5 点屏幕标定未由人工走一遍。标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
@@ -152,6 +152,7 @@ bash scripts/check.sh
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.12 | 2026-12-30 | 修正左右手（非镜像帧不翻转，真实左手分数 0.021 → `is_right_hand 0`）；真实手部帧离线验证（palm → hand landmarker，21 点叠加吻合） |
 | v0.1.11 | 2026-12-30 | 多脸与 Guard 防窥语义（`faces[0..4]`、`intruder_alert`）；模型目录优先取 exe 同级 `models/`；`--frames`/`--sla` 支持 `--modality` |
 | v0.1.10 | 2026-12-30 | 崩溃回收改为按 PID 句柄阻塞等待（退出即唤醒，实测 8 µs–1.07 ms）；演示窗接入真实关键点后截图验证层偏移随头部移动（-16.7,-17.5 → 7.7,21.1 px） |
 | v0.1.9 | 2026-12-30 | ORT 运行时接入：`optic-core::vision` 解码器、NHWC AVX2 裁剪、`optic-host::pipeline` 全链路（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes，palm → hand landmarker）、`--probe-models` / `--nv12` 模式；实测 HeadEye 5.8 ms（超 4 ms）、Hand 6.4 ms、e2e 2.0 ms（仅检测帧） |

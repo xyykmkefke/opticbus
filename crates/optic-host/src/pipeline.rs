@@ -17,7 +17,7 @@ use optic_core::ort_backend::{OrtBackend, OrtConfig};
 use optic_core::pixel::{crop_affine_nv12, Nv12Frame, TensorBuffer, TensorSpec};
 use optic_core::vision::{
     blendshape_input, decode_blendshapes, decode_face_landmarker, decode_hand_landmarker,
-    decode_palm, decode_yunet, is_right_hand_non_mirrored, wrist_relative, FaceDetection,
+    decode_palm, decode_yunet, is_right_hand, wrist_relative, FaceDetection,
     FaceMesh, PalmDetection, BLENDSHAPE_COUNT, FACE_LANDMARK_COUNT, HAND_LANDMARK_COUNT,
     PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD, YUNET_NMS_THRESHOLD, YUNET_SCORE_THRESHOLD,
 };
@@ -110,6 +110,9 @@ struct FaceOutcome {
 struct HandOutcome {
     telemetry: HandTelemetry,
     confidence: f32,
+    handedness: f32,
+    /// 21 landmarks mapped to image pixels (diagnostics; not published).
+    landmarks_img: [[f32; 3]; HAND_LANDMARK_COUNT],
 }
 
 pub struct VisionPipeline {
@@ -131,6 +134,8 @@ pub struct VisionPipeline {
     /// Extra faces (beyond the operator) from the last HeadEye detection.
     extra_faces: [FaceTelemetry; 3],
     extra_count: u8,
+    last_hand: [[f32; 3]; HAND_LANDMARK_COUNT],
+    last_hand_handedness: f32,
     /// Microseconds spent in crop kernels on the most recent `process` call.
     pub last_crop_us: u64,
     /// Label of the last tracker action: `skip`, `detect` or `landmark`.
@@ -162,6 +167,8 @@ impl VisionPipeline {
             guard_count: 0,
             extra_faces: [zero_face(); 3],
             extra_count: 0,
+            last_hand: [[0.0; 3]; HAND_LANDMARK_COUNT],
+            last_hand_handedness: 0.0,
             last_crop_us: 0,
             last_action: "skip",
             last_error: None,
@@ -405,14 +412,33 @@ impl VisionPipeline {
         let joints = wrist_relative(&hand.world);
         let telemetry = HandTelemetry {
             valid: 1,
-            is_right_hand: u8::from(is_right_hand_non_mirrored(hand.handedness)),
+            is_right_hand: u8::from(is_right_hand(hand.handedness)),
             confidence: hand.confidence,
             joints_3d: joints,
         };
+        let inv = roi.inverse_affine(spec.width, spec.height);
+        let scale = roi.w / spec.width as f32;
+        let mut landmarks_img = [[0.0f32; 3]; HAND_LANDMARK_COUNT];
+        for (dst, src) in landmarks_img.iter_mut().zip(hand.landmarks.iter()) {
+            let (u, v) = inv.map(src[0], src[1]);
+            *dst = [u, v, src[2] * scale];
+        }
         Some(HandOutcome {
             telemetry,
             confidence: hand.confidence,
+            handedness: hand.handedness,
+            landmarks_img,
         })
+    }
+
+    /// Last hand landmarks in image pixels (diagnostics for the offline `--nv12` mode).
+    pub fn last_hand_landmarks(&self) -> [[f32; 3]; HAND_LANDMARK_COUNT] {
+        self.last_hand
+    }
+
+    /// Raw handedness score of the last hand landmark result (`> 0.5` = model says "Right").
+    pub fn last_hand_handedness(&self) -> f32 {
+        self.last_hand_handedness
     }
 
     /// Run one captured frame through the pipeline and return the telemetry to publish.
@@ -502,6 +528,8 @@ impl VisionPipeline {
                         match self.landmark_hand(frame, crop_roi) {
                             Some(outcome) => {
                                 self.engine.tracker_mut().on_landmark(roi, outcome.confidence);
+                                self.last_hand = outcome.landmarks_img;
+                                self.last_hand_handedness = outcome.handedness;
                                 tele.hand_count = 1;
                                 tele.hands[0] = outcome.telemetry;
                             }
@@ -538,6 +566,8 @@ impl VisionPipeline {
                             ..roi
                         };
                         self.engine.tracker_mut().on_landmark(tight, outcome.confidence);
+                        self.last_hand = outcome.landmarks_img;
+                        self.last_hand_handedness = outcome.handedness;
                         tele.hand_count = 1;
                         tele.hands[0] = outcome.telemetry;
                     }

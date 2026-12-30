@@ -316,8 +316,8 @@ pub fn decode_palm(
 // ================= Hand landmarker =================
 
 /// Decoded hand landmarker output: 21 landmarks in 224 px crop coordinates, 21 metric world
-/// landmarks, presence confidence and the model's handedness score (`1.0` = right in the
-/// mirrored selfie convention the model was trained on).
+/// landmarks, presence confidence and the model's handedness score (`> 0.5` = the subject's
+/// right hand on unmirrored frames).
 #[derive(Clone, Debug)]
 pub struct HandResult {
     pub landmarks: [[f32; 3]; HAND_LANDMARK_COUNT],
@@ -347,12 +347,14 @@ pub fn decode_hand_landmarker(outputs: &[ModelOutput]) -> Option<HandResult> {
     })
 }
 
-/// Whether the hand is the subject's right hand, corrected for non-mirrored camera frames.
+/// Whether the hand is the subject's right hand (`handedness` score above 0.5 means "Right").
 ///
-/// MediaPipe trains handedness on mirrored selfie input: a score above 0.5 ("Right") on a
-/// non-mirrored frame is the subject's left hand, so the label is flipped here.
-pub fn is_right_hand_non_mirrored(handedness_score: f32) -> bool {
-    handedness_score < 0.5
+/// The opencv_zoo `handpose_estimation_mediapipe_2023feb` conversion labels the subject's own
+/// hand on unmirrored frames (the opencv_zoo demo prints the score without swapping): a real
+/// unmirrored frame of the operator's left hand holding a bottle scored 0.021 ("Left"), and the
+/// current MediaPipe convention (since v0.10.5) is the same. Mirroring the input would swap it.
+pub fn is_right_hand(handedness_score: f32) -> bool {
+    handedness_score > 0.5
 }
 
 /// Wrist-relative metric joints (`world[i] - world[0]`), as published in `HandTelemetry`.
@@ -568,8 +570,8 @@ mod tests {
         assert_eq!(hand.landmarks[20], [60.0, 61.0, 62.0]);
         assert!((hand.confidence - 0.9).abs() < 1e-6);
         assert!((hand.handedness - 0.8).abs() < 1e-6);
-        assert!(is_right_hand_non_mirrored(0.2));
-        assert!(!is_right_hand_non_mirrored(0.8));
+        assert!(!is_right_hand(0.2));
+        assert!(is_right_hand(0.8));
         let rel = wrist_relative(&hand.world);
         assert_eq!(rel[0], [0.0, 0.0, 0.0]);
         assert!((rel[20][0] - 0.06).abs() < 1e-6);

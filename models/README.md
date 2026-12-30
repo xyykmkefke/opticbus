@@ -22,8 +22,10 @@ Notes:
 - The four non-YuNet models are NHWC RGB `[0,1]` (the report's table says NCHW; the ONNX files are
   NHWC). `optic-core::models` probes each model's input and `TensorSpec::face_landmarker_256` /
   `palm_192` / `hand_224` are NHWC; `yunet_512x288` is NCHW BGR.
-- MediaPipe handedness assumes a mirrored selfie input; the host swaps left/right for non-mirrored
-  frames (`vision::is_right_hand_non_mirrored`).
+- Handedness: the opencv_zoo 2023feb conversion (like MediaPipe >= v0.10.5) reports the subject's
+  own hand on unmirrored frames — a real unmirrored frame of the operator's left hand scored 0.021
+  ("Left"), so `vision::is_right_hand` is simply `score > 0.5` with no mirror swap. Mirroring the
+  input would swap the label.
 - `onnxruntime.dll` version must match the `ort` crate's target (rc.9 -> ORT 1.20). Do not pair it
   with 1.3x. Measured on this machine: `--probe-models 60` gives YuNet 1.91 ms, Face Landmarker
   4.84 ms, blendshapes 0.75 ms, palm 4.73 ms, hand landmarker 1.66 ms (i9-14900HX, 4 intra-op

@@ -181,7 +181,7 @@ Interactive run (host started hidden, demo launched, screen captured after 4 s):
 | Item | Status | Reason |
 | --- | --- | --- |
 | ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | measured; HeadEye **over** target | `--probe-models 60`: YuNet 1.91 ms, Face Landmarker 4.84 ms, blendshapes 0.75 ms, palm 4.73 ms, hand landmarker 1.66 ms. HeadEye ~5.6 ms > 4 ms; Hand 4.7 ms (detect frame) / 1.7 ms (landmark frame) < 8 ms. See section 5c |
-| Hand detection / landmarks on a real hand | decoders unit-tested, palm runs on real frames | the palm detector executes on real camera frames (returns 0 detections when no hand is in view, 4.7 ms); the hand landmarker decode is unit-tested against the opencv_zoo reference but no hand was in front of the camera during this session |
+| Hand detection / landmarks on a real hand | verified offline on a real captured frame | a real camera frame of the operator's left hand holding a bottle, brightened 2.6x (the raw frame has mean luma Y=21.5 and the palm detector scores below 0.5 on it), runs palm detect -> hand landmarker in one pass: `conf 0.877`, `handedness_score 0.021`, `is_right_hand 0`; the 21-point overlay matches the hand in the picture (section 5c). Live hand detection in the dark room returned 0/90 frames |
 | 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry; real landmarks now produced | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe in `--selftest`; the host now publishes real `gaze_raw_rad` / `head_euler_deg` that the calibration session can fit, but a full 5-point on-screen calibration was not performed by a person |
 | Monitor identity in the calibration key | implemented, unverified on real hardware | `display::primary_monitor_hash()` hashes the primary display's interface path (`EnumDisplayDevicesW` + `EDD_GET_DEVICE_INTERFACE_NAME`); the probe returned `None` in this agent session, so the key stays `device_key(camera_name, 0)` here |
 | Total RSS `< 45 MB` | measured, **over** budget | HeadEye sessions + camera: 70.3 MB working set / 58.8 MB private; sessions only 55.3 MB / 56.4 MB (ORT runtime + per-session arenas). See `OPTIMIZATION.md` P2 |
@@ -276,6 +276,21 @@ face: conf 1.000 eye_raw_mm [-114.9, -44.7, 872.6] eye_filtered_mm [-114.7, -44.
   the mesh covers eyebrows, eyes, nose, lips and jaw, and the iris landmarks 468-477 fall inside
   both eyes. Mesh bbox 668-798 x 426-564 px, matching the YuNet box (672-780 x 407-551 px).
 - `--nv12 ... --modality hand` on the same frame: palm detector runs (4.7 ms) and returns 0 hands.
+- Hand path on a real captured frame (operator's left hand holding a bottle, brightened 2.6x so
+  the palm detector passes its 0.5 score gate; raw mean luma Y=21.5 gives 0 hands):
+
+```
+target/release/optic-host.exe --nv12 hand_frame_bright.nv12 1280 720 3 --modality hand
+iter 0: action detect crop 870 us faces 0 hands 1 face_valid 0 hand_valid 1 alert 0
+iter 2: action landmark crop 810 us faces 0 hands 1 face_valid 0 hand_valid 1 alert 0
+hand: right 0 conf 0.877 handedness_score 0.021 wrist_rel_mm [0.0, 0.0, 0.0] (joints in metres)
+      wrist_px [775.0, 567.3] middle_mcp_px [734.1, 410.3] tip_px [593.7, 467.5]
+```
+
+  The 21 landmarks overlaid on the frame trace the hand skeleton exactly (wrist bottom-right,
+  fingers wrapping the bottle). The handedness score 0.021 ("Left") matches the anatomical hand
+  (the operator's left hand appears on the right side of a non-mirrored frame), so
+  `is_right_hand` is 0 — the earlier mirror-flip assumption was removed (v0.1.12).
 - Multi-face / intruder semantics (same frame, offline): Guard prints `faces 1 alert 1` and repeats
   it on skip frames; HeadEye prints `faces 1` with the operator landmark telemetry; Hand prints
   `faces 0 hands 0`. Live runs: `--frames 30 --modality guard` -> `2 detect / 0 landmark frames`

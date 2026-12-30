@@ -654,13 +654,30 @@ fn run_nv12(path: &str, width: usize, height: usize, iterations: usize, modality
     let hand = last.hands[0];
     if hand.valid != 0 {
         println!(
-            "hand: right {} conf {:.3} wrist_rel_mm [{:.1}, {:.1}, {:.1}] (joints in metres)",
+            "hand: right {} conf {:.3} handedness_score {:.3} wrist_rel_mm [{:.1}, {:.1}, {:.1}] (joints in metres)",
             hand.is_right_hand,
             hand.confidence,
+            pipeline.last_hand_handedness(),
             hand.joints_3d[0][0] * 1000.0,
             hand.joints_3d[0][1] * 1000.0,
             hand.joints_3d[0][2] * 1000.0
         );
+        let lm = pipeline.last_hand_landmarks();
+        println!(
+            "      wrist_px [{:.1}, {:.1}] middle_mcp_px [{:.1}, {:.1}] tip_px [{:.1}, {:.1}]",
+            lm[0][0], lm[0][1], lm[9][0], lm[9][1], lm[12][0], lm[12][1]
+        );
+        for (name, idx) in [("wrist", 0usize), ("thumb_tip", 4), ("index_mcp", 5), ("middle_mcp", 9), ("pinky_mcp", 17)] {
+            let j = hand.joints_3d[idx];
+            println!("      world {name:10} [{:+.3}, {:+.3}, {:+.3}] m", j[0], j[1], j[2]);
+        }
+        if let Ok(out) = std::env::var("OPTIC_DUMP_HAND") {
+            let mut text = String::new();
+            for p in &lm {
+                text.push_str(&format!("{:.2} {:.2} {:.2}\n", p[0], p[1], p[2]));
+            }
+            let _ = std::fs::write(out, text);
+        }
     }
     Ok(())
 }

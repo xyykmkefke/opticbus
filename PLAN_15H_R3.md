@@ -57,6 +57,14 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - [ ] 7.2 `--verify` 复测（带区域命中统计）。
 - [ ] 7.3 YUY2 实景（本机相机协商 NV12，用 `--yuy2` 回放代替；若有 YUY2-only 相机再做实景）。
 
+## 轨道 8 — 第三轮追加（轨道 1–6 完成后继续，仍不碰相机）
+
+- [x] 8.1 PnP LM 收敛阈值：探针对比 1e-9 / 1e-6 / 1e-5 / 1e-4 在 5 组真实地标夹具上的迭代数与角度差（均 0.052°）→ 定为 1e-5（迭代 8.4 → 6.2、残差评估 77 → 52）；基准：每帧几何阶段 2.34 → 2.0 µs 均值 / 2.1 µs p99，最坏情况 9.1 → 5.2 µs；NV12/YUY2 回放输出逐位不变；数字进 OPTIMIZATION P0-4 / VERIFICATION §2b。
+- [x] 8.2 `scripts/eval_gaze.py --matrix-calib ... --matrix-verify ...`：跨会话矩阵（误差 + 区域命中）+ 采纳规则摘要；实测 8 对：全 9 命中 5 对、≥ 8/9 命中 6 对，最差 calib_lm8 → verify_lm4（23.0% / 40.5%，3/9）。
+- [x] 8.3 CI：Windows 校验 `--status --json`（无宿主时 `{"running":false}` + 退出码 1）与标定 selftest 的 `region_hits=9/9`；Linux 基准步骤同时跑像素与几何基准（预算断言进 CI）。
+- [x] 8.4 离线回放浸泡（无相机）：`--nv12 exp_auto.nv12 1280 720 4000`（release + 真实模型）22.7 s、5.7 ms/帧、p99 8.3 ms、工作集 53.4 → 53.6 MB、私有 54.8 → 55.0 MB、4000/4000 帧有效。记入 VERIFICATION §8.7。
+- [x] 8.5 文档与发布：CHANGELOG v1.1.1、RELEASE_NOTES v1.1.1、README 基准表与迭代记录、重新出包 `dist/OpticBus-v1.1.1.zip`、标签 `v1.1.1`。
+
 ## 执行顺序与时间预算（累计 ~15 h）
 
 | 时段 | 任务 |
@@ -78,3 +86,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 4 完成（v0.1.33）——`geometry_pipeline` 基准：每帧几何阶段 2.34 µs 均值 / 2.4 µs p99（预算 20 µs），PnP 主导；发现并修正 LM 收敛判据空分支；最坏情况 9.1 µs。下一步轨道 5（`--status --json`、区域命中统计、`eval_gaze` 区域列、`wait_for_frame`）。
 - 2026-12-31：轨道 5 完成（v0.1.34）——`--status --json`（3 测试）、`--verify` 区域命中统计（2 测试 + selftest）、`eval_gaze.py` 区域列（实测 calib11→verify6：9/9）、`TelemetryReader::wait_for_frame`（1 测试）；测试 149 → 155。下一步轨道 6（文档、CHANGELOG v1.1.0、打包、标签）。
 - 2026-12-31：轨道 6 完成（v1.1.0）——文档/守卫/发布说明、`dist/OpticBus-v1.1.0.zip`（sha256 6647ab28…cb166d，`Get-FileHash` 复核）、标签 `v1.1.0` 已推送。剩余仅轨道 7 `[live]`（等用户在场）。
+- 2026-12-31：轨道 8 完成（v1.1.1）——PnP LM 阈值 1e-5（几何阶段 2.0 µs / 最坏 5.2 µs，回放不变）、`eval_gaze.py` 矩阵模式、CI 断言、4000 帧离线浸泡、重新出包并打标签 v1.1.1。

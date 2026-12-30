@@ -19,7 +19,7 @@ jobs:
         run: cargo clippy -p optic-protocol -p optic-core -p opticbus-audit --all-targets -- -D warnings
       - name: ORT backend feature compiles without runtime assets
         run: cargo check -p optic-core --features ort-backend
-      - name: Pixel pipeline benchmark
+      - name: Pixel and geometry benchmarks (geometry budget is asserted in the bench)
         run: cargo bench -p optic-core
       - name: Python tool syntax
         run: python3 -c "import ast; ast.parse(open('scripts/eval_gaze.py', encoding='utf-8').read()); print('eval_gaze.py parses')"
@@ -43,19 +43,27 @@ jobs:
         run: cargo test -p opticbus-audit
       - name: Host selftest
         run: .\target\release\optic-host.exe --selftest
-      - name: Status mode without a running host
+      - name: Status mode without a running host (text and JSON)
         run: |
           .\target\release\optic-host.exe --status
           $code = $LASTEXITCODE
           if ($code -ne 1) { throw "--status must exit 1 when no host is running (got $code)" }
+          $jsonOut = .\target\release\optic-host.exe --status --json
+          $jsonCode = $LASTEXITCODE
+          if ($jsonCode -ne 1) { throw "--status --json must exit 1 when no host is running (got $jsonCode)" }
+          $obj = ($jsonOut | Out-String).Trim() | ConvertFrom-Json
+          if ($obj.running -ne $false) { throw "--status --json must report running=false (got $jsonOut)" }
+          Write-Output "status json ok: $jsonOut"
           exit 0
       - name: Demo and gaze-calibrate selftests
         run: |
           cargo build -p optic-parallax-demo -p optic-gaze-calibrate
           .\target\debug\optic-parallax-demo.exe --selftest
           if ($LASTEXITCODE -ne 0) { throw "demo selftest failed" }
-          .\target\debug\optic-gaze-calibrate.exe --selftest
+          $calibOut = .\target\debug\optic-gaze-calibrate.exe --selftest
           if ($LASTEXITCODE -ne 0) { throw "gaze-calibrate selftest failed" }
+          $calibOut | Write-Output
+          if (-not (($calibOut | Out-String) -match "region_hits=9/9")) { throw "gaze-calibrate selftest must report region_hits=9/9" }
       - name: Installer smoke test (stub assets, temp destination)
         run: |
           New-Item -ItemType Directory -Force -Path models | Out-Null

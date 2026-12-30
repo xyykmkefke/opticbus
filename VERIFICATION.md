@@ -79,8 +79,8 @@ samples. The bench asserts the combined per-frame stage stays under the 20 us bu
 
 | Stage | mean | p50 | p99 |
 | --- | --- | --- | --- |
-| PnP head pose (`solve_head_pose`, 16 pts) | 1.3 us | 1.3 us | 1.6 us |
-| `head_euler_deg` (PnP + 2D fallback) | 1.9 us | 1.9 us | 2.0 us |
+| PnP head pose (`solve_head_pose`, 16 pts) | 1.3 us (1.1-1.3) | 1.3 us | 1.6 us |
+| `head_euler_deg` (PnP + 2D fallback) | 1.9 us (1.5-1.9) | 1.9 us | 2.0 us |
 | `gaze_angles` (iris offsets -> rad) | 0.05 us | 0.1 us | 0.1 us |
 | `world_gaze_rad` (head compensation) | 0.03 us | 0.0 us | 0.1 us |
 | `GazeCalibration::predict` (8 features) | 0.04 us | 0.0 us | 0.1 us |
@@ -89,19 +89,23 @@ samples. The bench asserts the combined per-frame stage stays under the 20 us bu
 | `OneEuroBank::<2>::update` (screen uv) | 0.05 us | 0.0 us | 0.1 us |
 | `RoiTracker::next_action` (30-frame cycle) | 0.03 us | 0.0 us | 0.1 us |
 | `Engine::set_modality` (drop + create) | 0.03 us | 0.0 us | 0.1 us |
-| **Combined per-frame geometry stage** | **2.34 us** | **2.3 us** | **2.4 us** |
-| Worst case: `head_euler_deg` with inconsistent landmarks (PnP rejected, 2D fallback) | 9.1 us | 9.2 us | 10.6 us |
+| **Combined per-frame geometry stage** | **2.0 us** (1.7-2.3) | **2.0 us** | **2.1 us** |
+| Worst case: `head_euler_deg` with inconsistent landmarks (PnP rejected, 2D fallback) | 5.2 us (4.0-5.2) | 5.2 us | 5.5 us |
 
 Findings from the bench:
 
-- Everything except the head pose is well under 0.1 us; the geometry stage is 2.3 us mean /
-  2.4 us p99 against the 20 us budget, i.e. ~0.007% of a 33 ms frame.
+- Everything except the head pose is well under 0.1 us; the geometry stage is 2.0 us mean /
+  2.1 us p99 against the 20 us budget, i.e. ~0.006% of a 33 ms frame.
 - The worst case is a face whose landmarks are inconsistent with `POSE_MODEL_MM` (partial or
-  noisy landmark set): Levenberg-Marquardt stalls until the iteration cap (23 iterations, 186
-  residual evaluations, ~9-18 us), the solve is rejected and `head_euler_deg` falls back to the
-  2D heuristic. Still inside the 20 us budget.
-- The LM loop now actually breaks when the relative cost improvement drops below 1e-9 (the
-  original `if rel < 1e-9 { // converged }` had an empty body and kept iterating to the cap).
+  noisy landmark set): Levenberg-Marquardt stalls until the iteration cap, the solve is rejected
+  and `head_euler_deg` falls back to the 2D heuristic. Before the LM fix this cost 9.1 us (27
+  iterations / 220 residual evaluations on the probe set); with the convergence threshold at
+  1e-5 it costs 5.2 us (3.96 us on a quieter run). Still inside the 20 us budget.
+- The LM loop now actually breaks when the relative cost improvement drops below 1e-5 (the
+  original `if rel < 1e-9 { // converged }` had an empty body and kept iterating to the cap;
+  1e-5 cuts the 5 recorded fixtures from 8.4 to 6.2 iterations / 77 to 52 residual evaluations
+  with the same 0.052 deg max difference vs the reference, and the replay output is unchanged).
+  See `OPTIMIZATION.md` P0-4.
 
 
 Iteration history: naive f32 scalar 1920 us -> row-hoisted 1467 us -> branchless clamps 1225 us ->
@@ -693,6 +697,42 @@ had an empty body); it now breaks.
 - `optic-gaze-calibrate --verify`: per-target `region=w->g hit=0/1` lines, a `VERIFY summary`
   line and `region hits h/9 (3x3)` in the finish message; `--selftest` reports `region_hits=9/9`.
 - `TelemetryReader::wait_for_frame(timeout)` blocks for a frame newer than the last one returned.
+- `scripts/eval_gaze.py --matrix-calib ... --matrix-verify ...` prints the full cross-session
+  matrix (target-mean / worst error and region hits per pair) plus the summary used by the
+  adoption rule. On the recorded dumps:
+
+```
+-- cross-session matrix (k=0.5, lambda=0.001; cell = target-mean / worst target, region hits) --
+  fit \ verify                      verify_lm4.txt                verify_lm6.txt
+  calib_lm7.txt                  11.6% / 20.8% 9/9              9.8% / 17.1% 9/9
+  calib_lm8.txt                  23.0% / 40.5% 3/9              8.7% / 23.9% 9/9
+  calib_lm9.txt                  10.3% / 19.7% 9/9             12.0% / 34.9% 8/9
+  calib_lm11.txt                 23.3% / 31.8% 3/9              9.8% / 24.8% 9/9
+  pairs 8: all-9 region hits 5, >= 8/9 hits 6; worst pair calib_lm8.txt -> verify_lm4.txt ( 23.0% mean /  40.5% worst, 3/9 regions)
+```
+
+### 8.7 Headless replay soak (v1.1.1, no camera)
+
+`optic-host --nv12 exp_auto.nv12 1280 720 4000` (release, real models, 4000 iterations) was
+sampled every 1.5 s with `Get-Process`:
+
+| Metric | Value |
+| --- | --- |
+| Wall time | 22.7 s (5.7 ms/frame) |
+| `process:` mean / p50 / p99 / max | 5653 / 5527 / 8318 / 11748 us over 4000 frames |
+| Working set | 53.4 MB -> 53.6 MB |
+| Private bytes | 54.8 MB -> 55.0 MB |
+| Frames | 4000/4000 valid (`conf 1.000`), output stable (`euler [5.3, -8.2, -5.6]`, `uv [0.481, 0.531]`) |
+
+No growth beyond +0.2 MB over 4000 frames; this is the offline counterpart of the 3-minute live
+soak (track 7).
+
+### 8.8 CI additions (v1.1.1)
+
+- Windows job: `--status --json` without a host must exit 1 and parse as `{"running":false}`;
+  the gaze-calibrate selftest output must contain `region_hits=9/9`.
+- Linux job: the benchmark step now runs both `pixel_pipeline` and `geometry_pipeline` (the
+  geometry budget assertion runs in CI).
 
 ### 8.6 Not verified live in this round
 

@@ -2,6 +2,30 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.1 — 2026-12-31
+
+### Changed
+
+- PnP `solve_head_pose` 的 LM 相对代价改善阈值 1e-9 → 1e-5：5 组真实地标夹具的平均迭代数 8.4 → 6.2、
+  残差评估 77 → 52，与参考实现的最大角度差保持 0.052°；NV12/YUY2 回放输出逐位不变。
+  `geometry_pipeline` 基准：每帧几何阶段 2.34 → 2.0 µs 均值 / 2.1 µs p99，最坏情况（PnP 被拒走 2D 回退）
+  9.1 → 5.2 µs。
+
+### Added
+
+- `scripts/eval_gaze.py --matrix-calib ... --matrix-verify ...`：跨会话矩阵（每个标定 × 每个 verify dump 的
+  目标均值/最差误差与 3×3 区域命中），并打印采纳规则摘要（全 9 命中 / ≥ 8/9 命中的配对数、最差配对）。
+  实测 8 对：全 9 命中 5 对、≥ 8/9 命中 6 对，最差 calib_lm8 → verify_lm4（23.0% / 40.5%，3/9 区域）。
+- CI：Windows 任务校验 `--status --json` 无宿主时退出码 1 且解析为 `{"running":false}`、标定 selftest 输出含
+  `region_hits=9/9`；Linux 基准步骤同时跑 `pixel_pipeline` 与 `geometry_pipeline`（几何预算断言进 CI）。
+
+### Verification
+
+- `cargo test --workspace` 155 项通过；`cargo clippy --workspace --all-targets -- -D warnings` 退出 0。
+- `cargo bench -p optic-core --bench geometry_pipeline`：每帧几何阶段 2.0 µs 均值 / 2.1 µs p99（预算 20 µs，PASS）。
+- 离线回放浸泡 `--nv12 ... 4000` 帧（release + 真实模型）：22.7 s、5.7 ms/帧、p99 8.3 ms、工作集
+  53.4 → 53.6 MB、私有 54.8 → 55.0 MB，4000/4000 帧有效。见 `VERIFICATION.md` §8.7。
+
 ## v1.1.0 — 2026-12-31
 
 第三个 15 小时计划的发布版，汇总 v0.1.30–v0.1.34 的全部内容；发布说明（交付内容、实测数据、已知限制、

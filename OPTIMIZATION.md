@@ -10,7 +10,7 @@ from the handoff report.
 | NV12 -> 256x256 NCHW RGB crop | 120 us mean / 120 us p50 (AVX2) | <= 400 us | done: P0-1 AVX2 kernel (target 150-200 us) |
 | Face Landmarker inference | not measured (no model/ORT) | ~2.5-3.0 ms | P0-2 session config + layout probing implemented in `ort_backend.rs` (feature `ort-backend`); measurement blocked on assets |
 | Blendshape MLP | not measured | <= 0.2 ms | P0-2 same session config |
-| Geometry + 1e filter + calibration | < 20 us (unit scale) | <= 100 us | none |
+| Geometry + 1e filter + calibration | 2.0 us mean / 2.1 us p99 (geometry_pipeline bench), worst case 5.2 us | <= 100 us | done: P0-4 PnP LM convergence threshold |
 | Seqlock publish (7.3 KB) | < 10 us | <= 50 us | none |
 | e2e (dequeue -> publish) | not measured with models | < 10 ms mean, P99 < 14 ms | P0-3 drain reader + timestamp at dequeue |
 
@@ -134,6 +134,32 @@ Shipped as `crop_affine_yuy2_avx2` (v0.1.24), same structure as the NV12 kernel 
   grow 2-3x. The latency budgets below assume the host is not competing for cores; pinning to
   P-cores (`ProcessorAffinity = 0xFFFF` on the i9-14900HX) made no difference, so the budget is
   stated for an otherwise idle machine.
+
+### P0-4. PnP Levenberg-Marquardt convergence threshold — DONE (v0.1.33 + v1.1.1)
+`benches/geometry_pipeline.rs` (round 3) showed the geometry stage is dominated by
+`solve_head_pose`: everything else is <= 0.05 us. Two findings:
+- The LM loop's convergence branch (`if rel < 1e-9 { // converged }`) had an empty body, so it kept
+  iterating to the 40-iteration cap / until no step was accepted.
+- With the relative cost-improvement threshold at 1e-9 the 5 recorded landmark fixtures took on
+  average 8.4 iterations / 77 residual evaluations; a structurally inconsistent landmark set (a
+  partial or noisy face) stalls for 27 iterations / 220 residual evaluations before the RMS gate
+  rejects it (~9 us, then the 2D fallback runs).
+
+Measured on the fixtures in `crates/optic-core/tests/pnp_fixtures.rs` for candidate thresholds
+(angles vs the independent reference, 0.052 deg max at every threshold):
+
+| rel threshold | mean iterations | mean residual evals | max angle diff | rejected set |
+| --- | --- | --- | --- | --- |
+| 1e-9 (old) | 8.4 | 76.8 | 0.052 deg | 27 iters / 220 evals |
+| 1e-6 | 8.0 | 69.6 | 0.052 deg | 26 iters / 202 evals |
+| 1e-5 (shipped) | 6.2 | 51.6 | 0.052 deg | 26 iters / 202 evals |
+| 1e-4 | 5.4 | 44.4 | 0.051 deg | 19 iters / 145 evals |
+
+Shipped 1e-5 (same fixture angles, ~33% fewer residual evaluations). Bench after the change
+(600 iterations, release): PnP 1.3 us (was 1.4), `head_euler_deg` 1.9 us (was 2.0), combined
+per-frame geometry stage 2.0 us mean / 2.1 us p99 (was 2.34 / 2.40), worst case with a rejected
+PnP 5.2 us (was 9.1; an earlier post-change run measured 1.72 / 1.90 and 3.96). Replay output on
+the recorded NV12 and YUY2 frames is bit-identical to the pre-change run.
 
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 

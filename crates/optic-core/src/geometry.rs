@@ -299,7 +299,7 @@ pub fn solve_head_pose(
                 cost = cost_try;
                 lambda = (lambda * 0.3).max(1e-9);
                 accepted = true;
-                if rel < 1e-9 {
+                if rel < 1e-5 {
                     converged = true;
                 }
                 break;

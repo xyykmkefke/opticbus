@@ -25,7 +25,8 @@ Usage:
   python scripts/eval_gaze.py --calib calib_lm11.txt calib_trace11.log
   python scripts/eval_gaze.py --calib calib_lm11.txt --verify verify_lm6.txt
   python scripts/eval_gaze.py --calib calib_lm9.txt --verify verify_lm4.txt --candidates
-  python scripts/eval_gaze.py --calib calib_lm7.txt calib_lm8.txt ... (only the last is used)
+  python scripts/eval_gaze.py --matrix-calib calib_lm7.txt calib_lm8.txt calib_lm9.txt calib_lm11.txt \
+                              --matrix-verify verify_lm4.txt verify_lm6.txt   (cross-session matrix)
 
 Requires numpy and onnxruntime (only for the blendshape model).
 """
@@ -602,6 +603,42 @@ def report_lambda_sweep(cal, ver, k):
         print(line)
 
 
+def report_matrix(cal_paths, ver_paths, model_path, k, lam):
+    """Cross-session matrix: fit each calibration dump, predict each verify dump."""
+    names = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
+
+    def load(label, path):
+        rows = load_landmarks(path)
+        if not rows:
+            raise SystemExit(f"no landmark rows in {path}")
+        return Run(label, rows, blendshape_features(rows, model_path), k)
+
+    cal_runs = [load(os.path.basename(p), p) for p in cal_paths]
+    ver_runs = [load(os.path.basename(p), p) for p in ver_paths]
+    print(f"\n-- cross-session matrix (k={k}, lambda={lam:g}; cell = target-mean / worst target, region hits) --")
+    print("  fit \\ verify      " + "".join(f"{v.label:>30s}" for v in ver_runs))
+    cells = []
+    for c in cal_runs:
+        line = f"  {c.label:<18s}"
+        for v in ver_runs:
+            _se, per = cross_errors(c, v, names, None, lam, None)
+            tm = float(np.mean([e for (_, _, _, e) in per]))
+            worst = max(e for (_, _, _, e) in per)
+            hits, total = per_target_hits(per)
+            cell = f"{pct(tm).strip()} / {pct(worst).strip()} {hits}/{total}"
+            line += f"{cell:>30s}"
+            cells.append((c.label, v.label, tm, worst, hits, total))
+        print(line)
+    full = sum(1 for c in cells if c[4] == c[5])
+    good = sum(1 for c in cells if c[4] * 9 >= c[5] * 8)
+    worst_cell = max(cells, key=lambda c: c[3])
+    print(
+        f"  pairs {len(cells)}: all-9 region hits {full}, >= 8/9 hits {good}; worst pair "
+        f"{worst_cell[0]} -> {worst_cell[1]} ({pct(worst_cell[2])} mean / {pct(worst_cell[3])} worst, "
+        f"{worst_cell[4]}/{worst_cell[5]} regions)"
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calib", nargs="+", metavar=("LM", "TRACE"), help="calibration landmark dump + optional trace")
@@ -610,14 +647,20 @@ def main():
     ap.add_argument("--k", type=float, default=HEAD_GAZE_GAIN, help="head gain (default 0.5)")
     ap.add_argument("--lam", type=float, default=CALIB_RIDGE_LAMBDA, help="ridge lambda (default 1e-3)")
     ap.add_argument("--candidates", action="store_true", help="feature-set / k / lambda sweeps")
+    ap.add_argument("--matrix-calib", nargs="+", default=None, help="calibration landmark dumps for the cross-session matrix")
+    ap.add_argument("--matrix-verify", nargs="+", default=None, help="verify landmark dumps for the cross-session matrix")
     args = ap.parse_args()
-    if not args.calib and not args.verify:
-        ap.error("pass --calib and/or --verify")
+    if not args.calib and not args.verify and not (args.matrix_calib and args.matrix_verify):
+        ap.error("pass --calib and/or --verify, or --matrix-calib with --matrix-verify")
 
     here = os.path.dirname(os.path.abspath(__file__))
     model_path = args.model or os.path.join(here, "..", "models", "face_blendshapes.onnx")
     if not os.path.isfile(model_path):
         raise SystemExit(f"blendshape model not found: {model_path} (pass --model)")
+
+    if args.matrix_calib and args.matrix_verify:
+        report_matrix(args.matrix_calib, args.matrix_verify, model_path, args.k, args.lam)
+        return
 
     def make_run(label, spec, k):
         lm_path = spec[0]

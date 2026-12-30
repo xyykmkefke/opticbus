@@ -1,6 +1,6 @@
-# OpticBus v1.1.0 发布说明
+# OpticBus v1.1.1 发布说明
 
-2026-12-31 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。第三轮发布，汇总 v0.1.30–v0.1.34。
+2026-12-31 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。第三轮发布，汇总 v0.1.30–v0.1.34 与 v1.1.1。
 
 ## 本轮变化（相对 v1.0.0）
 
@@ -10,8 +10,9 @@
 | 工程门禁 | `cargo clippy --workspace --all-targets -- -D warnings` 0 警告（原 28），Linux 与 Windows CI 都跑 |
 | 健壮性 | 五个模型解码器拒绝或清洗 NaN/Inf；一欧元滤波不被非有限输入污染；管道服务端在宿主停止后断开已连接客户端；标定 `from_bytes` 对非有限权重/倒置范围（即使 CRC 正确）报错 |
 | 测试 | 137 → 155 项：标定字节 fuzz 与逐字节变异、退化地标、畸形张量、极端滤波输入、模态切换序列、ROI 接力过期、管道/租约错误路径、`wait_for_frame`、JSON 格式、区域统计 |
-| 几何基准 | `crates/optic-core/benches/geometry_pipeline.rs`（无 criterion）：每帧几何阶段 2.34 µs 均值 / 2.4 µs p99（预算 20 µs，基准内断言）；PnP 主导（1.3 µs）；修正 LM 收敛判据空分支 |
-| 产品面 | `optic-host --status --json` 单行 JSON（手写，无 serde）；`optic-gaze-calibrate --verify` 增加 3×3 区域命中统计（`region hits h/9`）；`scripts/eval_gaze.py` 各评估行追加区域命中；`TelemetryReader::wait_for_frame(timeout)` |
+| 几何基准 | `crates/optic-core/benches/geometry_pipeline.rs`（无 criterion）：每帧几何阶段 2.0 µs 均值 / 2.1 µs p99（预算 20 µs，基准内断言）；PnP 主导（1.3 µs）；修正 LM 收敛判据空分支并把相对改善阈值定到 1e-5（最坏情况 9.1 → 5.2 µs，夹具角度差不变） |
+| 产品面 | `optic-host --status --json` 单行 JSON（手写，无 serde）；`optic-gaze-calibrate --verify` 增加 3×3 区域命中统计（`region hits h/9`）；`scripts/eval_gaze.py` 各评估行追加区域命中并提供 `--matrix-calib/--matrix-verify` 跨会话矩阵；`TelemetryReader::wait_for_frame(timeout)` |
+| CI | Windows 任务校验 `--status --json`（无宿主时 `{"running":false}` + 退出码 1）与标定 selftest 的 `region_hits=9/9`；Linux 基准步骤同时跑像素与几何基准（含预算断言） |
 
 ## 交付内容
 
@@ -39,8 +40,10 @@
   YUY2 → Face 170 µs / YuNet 337 µs / Palm 96 µs / Hand 133 µs（比标量回退快 2.8–3.3×）。
 - **几何管线**（`cargo bench -p optic-core --bench geometry_pipeline`，600 次迭代）：PnP 头姿 1.3 µs、
   `head_euler_deg` 1.9 µs、视线角 / 世界注视 / 校准 `predict` / 一欧元滤波 / `RoiTracker` / `Engine::set_modality`
-  均 ≤ 0.05 µs；每帧合计 **2.34 µs 均值 / 2.4 µs p99**（预算 20 µs，基准内断言）；最坏情况（地标与模型不一致，
-  PnP 被拒走 2D 回退）9.1 µs。
+  均 ≤ 0.05 µs；每帧合计 **2.0 µs 均值 / 2.1 µs p99**（预算 20 µs，基准内断言）；最坏情况（地标与模型不一致，
+  PnP 被拒走 2D 回退）5.2 µs（LM 阈值 1e-5 之前为 9.1 µs）。
+- **离线回放浸泡**（`--nv12 exp_auto.nv12 1280 720 4000`，release + 真实模型）：22.7 s、5.7 ms/帧、
+  p99 8.3 ms、工作集 53.4 → 53.6 MB、私有 54.8 → 55.0 MB，4000/4000 帧有效（conf 1.000）。
 - **YUY2 回放对照**（同一 1280×720 帧 `exp_auto.nv12` / `exp_auto.yuy2`，release 宿主，3 次迭代）：
   NV12 conf 1.000、euler [5.1, -7.7, -5.5]、gaze [-0.038, -0.067]、uv [0.476, 0.524]、blendshape_max 0.745；
   YUY2 conf 1.000、euler [5.2, -7.5, -5.5]、gaze [-0.042, -0.061]、uv [0.474, 0.520]、blendshape_max 0.742
@@ -67,11 +70,12 @@
 - 标定跨会话会漂移：同轮 verify 区域 9/9，跨会话两组配对降到 3/9（见上）。
 - 本机相机协商 NV12，YUY2 实景未测（用 `--yuy2` 回放同一帧代替）。
 - 托盘图标外观与右键菜单未由人工目视确认（图标/菜单路径已在真实桌面验证）。
-- 以下 `[live]` 项待用户在场时执行（`PLAN_15H_R3.md` 轨道 7）：v1.1.0 新构建的 3 分钟浸泡复测、
+- 以下 `[live]` 项待用户在场时执行（`PLAN_15H_R3.md` 轨道 7）：v1.1.1 新构建的 3 分钟浸泡复测、
   带区域命中统计的 `--verify` 实景复测、运行中宿主的 `--status --json` 实测、YUY2-only 实景相机。
+  （离线替代：4000 帧回放浸泡与离线回放对照已完成，见上。）
 
 ## 校验
 
-`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.0.zip` 并在旁边写入 `OpticBus-v1.1.0.zip.sha256`
-（`<sha256>  OpticBus-v1.1.0.zip`）；重新校验：`certutil -hashfile OpticBus-v1.1.0.zip SHA256`
-或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.0.zip`。
+`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.1.zip` 并在旁边写入 `OpticBus-v1.1.1.zip.sha256`
+（`<sha256>  OpticBus-v1.1.1.zip`）；重新校验：`certutil -hashfile OpticBus-v1.1.1.zip SHA256`
+或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.1.zip`。

@@ -2,6 +2,33 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.0 — 2026-12-31
+
+第三个 15 小时计划的发布版，汇总 v0.1.30–v0.1.34 的全部内容；发布说明（交付内容、实测数据、已知限制、
+校验方法）见 `RELEASE_NOTES.md`，第三轮验证记录见 `VERIFICATION.md` §2b、§5f、§8。
+
+### Highlights
+
+- **YUY2 相机端到端**（v0.1.30）：`FrameRef` 统一 NV12/YUY2，宿主管线与采集循环不再丢弃 YUY2 帧，
+  `--yuy2` 离线回放，`FRAME_SLACK` 16 → 32（YUY2 AVX2 行尾余量）。回放对照：同一帧 NV12 / YUY2 的
+  置信度均为 1.000，欧拉角差 ≤ 0.2°、屏幕 uv 差 ≤ 0.004。
+- **clippy 清零并进 CI**（v0.1.31）：`--workspace --all-targets -- -D warnings` 0 警告（原 28）。
+- **边界与随机化加固**（v0.1.32）：五个解码器拒绝/清洗 NaN/Inf，一欧元滤波不被非有限输入污染，
+  管道服务端随停止标志断开；新增 12 项测试（标定字节 fuzz 与单字节变异、退化地标、畸形张量、
+  模态切换序列、ROI 接力过期、管道/租约错误路径）。
+- **几何管线基准**（v0.1.33）：`benches/geometry_pipeline.rs`，每帧几何阶段 2.34 µs 均值 / 2.4 µs p99
+  （预算 20 µs，基准内断言），PnP 主导；修正 LM 收敛判据空分支；最坏情况 9.1 µs。
+- **产品面**（v0.1.34）：`optic-host --status --json`、`optic-gaze-calibrate --verify` 3×3 区域命中统计、
+  `scripts/eval_gaze.py` 区域命中列（实测 calib11→verify6：9/9）、`TelemetryReader::wait_for_frame`。
+
+### Verification
+
+- `cargo test --workspace` 155 项通过；`cargo clippy --workspace --all-targets -- -D warnings` 退出 0；
+  `bash scripts/check.sh` 全部通过；`cargo bench -p optic-core` 两个基准通过（含几何预算断言）。
+- `scripts/package.ps1` 生成 `dist/OpticBus-v1.1.0.zip` 与 `.sha256`。
+- 等用户在场的 `[live]` 项（3 分钟浸泡、带区域统计的 `--verify`、运行中宿主的 `--status --json`、
+  YUY2-only 实景相机）见 `PLAN_15H_R3.md` 轨道 7。
+
 ## v0.1.34 — 2026-12-31
 
 ### Added

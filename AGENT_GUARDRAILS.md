@@ -85,3 +85,38 @@ Origin at the bound display centre, millimetres:
   residual + feature ranges + CRC32); bump the version whenever the feature definition changes
   (v6 = `HEAD_GAZE_GAIN = 0.5`).
   not JSON.
+
+## 8. Round-3 rules (verified 2026-12-31)
+
+- **YUY2 is a first-class capture format.** The host pipeline takes `FrameRef` (`Nv12` | `Yuy2`)
+  and the capture loop must never drop a frame based on `captured.format == FrameFormat::Nv12`.
+  `camera_mf::FRAME_SLACK` stays >= 32 bytes: the YUY2 AVX2 kernel reads 16-byte windows past the
+  last row of a row pair (24 B tail) and silently falls back to scalar (2.8-3.3x slower) with 16 B.
+- **YUY2 AVX2 downscale cap is 2.666x** (`du <= 174_762` in 16.16 fixed point): the kernel's
+  chroma window covers pairs up to `cx+5`; larger ratios take the scalar fallback by design. Do
+  not widen the kernel without a bit-exactness test against the scalar path.
+- **Non-finite values never cross a module boundary.** Every decoder in `vision.rs` rejects or
+  sanitizes NaN/Inf (YuNet score/box/keypoints, landmarker points/presence, blendshapes -> 0.0,
+  palm score/regressors, hand landmarks/confidence/handedness); `OneEuroFilter::filter` returns
+  the last filtered value (0.0 before any history) for a non-finite sample; calibration
+  `from_bytes` rejects non-finite weights and inverted ranges even with a valid CRC.
+- **Pipe wire bytes are decoded, not reinterpreted.** `handle_client` reads into a byte buffer and
+  goes through `RawRequest` (primitive fields only) + `decode_request` (`ControlOp::from_u8`,
+  `Modality::from_u8`, magic check) before building a `ControlRequest`; never `ptr::read` a
+  `ControlRequest` straight from the pipe. `handle_client` also checks the host `stop` flag every
+  iteration and hangs up, so a stopping host stops answering instead of serving forever.
+- **Model / feature-set adoption rule.** A candidate (feature set, k, lambda, model) is adopted
+  only if `scripts/eval_gaze.py` shows it consistently better on >= 2 calibration runs and never
+  worse on the 8-pair cross-session matrix, and it is reported with 3x3 region hits next to the
+  percentage error. Round 2 and round 3 both closed with no candidate meeting the rule; the model
+  stays `base8` (OGCL v6, k = 0.5, lambda = 1e-3).
+- **Verify reports regions.** `region_of` maps a normalised uv to a row-major 3x3 cell (floor,
+  clamped to 0..2; non-finite -> 0); a target hits when the mean prediction lands in the target's
+  cell. Every `--verify` run must print per-target `region=w->g hit=0/1` and the `region hits h/9`
+  summary.
+- **Geometry budget.** `cargo bench -p optic-core --bench geometry_pipeline` asserts the combined
+  per-frame geometry stage p99 < 20 us (currently 2.4 us; PnP dominates; worst case with a
+  rejected PnP is 9.1 us). The PnP LM loop exits when the relative cost improvement < 1e-9.
+- **`--status --json` is hand-written JSON.** Single line, no serde, non-finite floats written as
+  `0.0`, strings escaped by `json_escape`; `{"running":false}` (+ `"error"`) with exit code 1 when
+  no host answered.

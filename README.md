@@ -58,7 +58,7 @@
 | `AGENT_GUARDRAILS.md` | 禁用依赖/API、协议冻结规则、坐标系约定、已核实的模型与运行时事实 |
 | `VERIFICATION.md` | 测试、基准、真实摄像头采集与演示自检的实测输出 |
 | `OPTIMIZATION.md` | 基于实测基线的性能与功能优化方案 |
-| `RELEASE_NOTES.md` | v1.0.0 发布说明：交付内容、实测数据、已知限制、校验方法 |
+| `RELEASE_NOTES.md` | v1.1.0 发布说明：交付内容、实测数据、已知限制、校验方法 |
 
 ## 核心设计
 
@@ -258,6 +258,12 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v1.1.0 | 2026-12-31 | 第三轮发布（汇总 v0.1.30–v0.1.34）：YUY2 相机端到端、clippy 0 并进 CI、解码/滤波/管道 NaN 加固与 12 项边界测试、几何管线基准（2.34 µs/帧）、`--status --json`、`--verify` 3×3 区域命中统计、`eval_gaze.py` 区域列、`wait_for_frame` |
+| v0.1.34 | 2026-12-31 | `--status --json`；`--verify` 区域命中统计（`region hits h/9`）；`eval_gaze.py` 区域列（实测 calib11→verify6 9/9）；`TelemetryReader::wait_for_frame` |
+| v0.1.33 | 2026-12-31 | `geometry_pipeline` 基准（每帧几何阶段 2.34 µs 均值 / 2.4 µs p99，预算 20 µs）；修正 PnP LM 收敛判据空分支 |
+| v0.1.32 | 2026-12-31 | 解码器/一欧元滤波 NaN 加固；管道随停止标志断开；12 项边界与随机化测试（137 → 149） |
+| v0.1.31 | 2026-12-31 | clippy 28 → 0 并进 CI（Linux 三包 + Windows 全 workspace） |
+| v0.1.30 | 2026-12-31 | YUY2 相机端到端：`FrameRef` 统一两种像素格式、管线/托盘循环不再丢弃 YUY2 帧、`--yuy2` 离线回放、`FRAME_SLACK` 32 |
 | v0.1.14 | 2026-12-30 | 左手实景验证（`right 0 conf 0.992 score 0.016`，180/180 帧）；左右手双向确认 |
 | v0.1.13 | 2026-12-30 | 相机默认自动曝光（手动 -6 时 Y=20，自动 Y=80 且 60 fps）；实景 HeadEye 180/180 帧有效、`--sla 120`（含关键点帧）PASS；实景右手 `right 1 score 0.949` |
 | v0.1.12 | 2026-12-30 | 修正左右手（非镜像帧不翻转，真实左手分数 0.021 → `is_right_hand 0`）；真实手部帧离线验证（palm → hand landmarker，21 点叠加吻合） |

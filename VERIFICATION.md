@@ -10,14 +10,15 @@ Command: `cargo test --workspace`
 | Crate / target | Tests | Result |
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine, models, vision; 54 without the feature, +1 `ort_backend` with `--features ort-backend`) | 55 | pass |
+| `optic-core` (pixel, filter, geometry, engine, models, vision; 63 without the feature, 64 when `ort-backend` is unified in from `optic-host`) | 64 | pass |
 | `optic-core` integration: PnP head pose vs. 5 real 1280x720 landmark recordings | 1 | pass |
-| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 57 | pass |
-| `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers) | 5 | pass |
+| `optic-host` lib (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 57 | pass |
+| `optic-host` bin (`--status --json` formatting and escaping) | 3 | pass |
+| `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers, error paths, `wait_for_frame`) | 9 | pass |
 | `optic-parallax-demo` (parallax math + gaze region mapping/hysteresis) | 5 | pass |
-| `optic-gaze-calibrate` (calibration flow state machine) | 5 | pass |
+| `optic-gaze-calibrate` (calibration flow state machine, verify region statistics) | 7 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **137** (136 in a default-features run) | **pass** |
+| **Total** | **155** (154 with `cargo test -p optic-core` standalone: no `ort_backend` test) | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -35,6 +36,14 @@ Highlights of what is covered by real OS calls rather than mocks:
 - `camera_mf`: `MFStartup` + `MFEnumDeviceSources` smoke test.
 - `audit_static`: PE import-table parser self-test plus a scan of the real
   `target/release/optic-host.exe` (no `WS2_32.DLL` / `WINHTTP.DLL` / `WININET.DLL` / `WSOCK32.DLL`).
+- Round 3 (v0.1.32): calibration byte fuzz (9 lengths x 8 random buffers, zero accepted) and every
+  single-byte mutation of a valid `OGCL` record rejected, with fixed-CRC NaN weight and inverted
+  range classified; malformed decoder tensors (NaN score / box / keypoints, NaN presence, NaN
+  blendshapes, NaN palm regressors, NaN hand landmarks); non-finite and extreme filter inputs;
+  modality switch sequence (5 create / 5 drop, never two sessions at once); ROI relay expiry after
+  30 frames; `handle_client` hang-up after the host stop flag; missing pipe, host stop and
+  stale/double lease ids in `optic-client`; `wait_for_frame` timeout and wake-up; `--status --json`
+  formatting; verify 3x3 region statistics.
 
 ## 2. Pixel pipeline benchmark
 
@@ -554,6 +563,34 @@ lambda = 1e-3). The spread between candidates (~ +-2% absolute) is within the se
 noise of a 54-sample calibration, and the residual error sits on the left column (t0 / t6), not
 in the feature set.
 
+### Region hits (round 3)
+
+`scripts/eval_gaze.py` now prints 3x3 region hits (`region hits h/9`) next to the percentage
+errors: a target hits when the mean prediction lands in the target's own cell of the 3x3 grid
+(row-major, same rule as `optic-gaze-calibrate::region_of`).
+
+| Run | LOTO region hits (9 targets) | In-session cross-run | Region hits | Mean / worst error |
+| --- | --- | --- | --- | --- |
+| 7 | 9/9 | - | - | - |
+| 8 | 5/9 | - | - | - |
+| 9 | 9/9 | calib9 -> verify4 | 9/9 | 10.3% / 19.7% |
+| 11 | 9/9 | calib11 -> verify6 | 9/9 | 9.8% / 24.8% |
+
+Cross-session matrix (fit the calibration of one run, predict the verify dump of another):
+
+| fit \ verify | verify4 (run 9 session) | verify6 (run 11 session) |
+| --- | --- | --- |
+| calib7 | 9/9 | 9/9 |
+| calib8 | 3/9 | 9/9 |
+| calib9 | 9/9 | 8/9 |
+| calib11 | 3/9 | 9/9 |
+
+Within the session that produced the calibration every target lands in its own region
+(calib9 -> verify4, calib11 -> verify6), and 6 of the 8 cross-session pairs hit at least 8/9.
+The two failing pairs (fit run 8 or run 11, test on run 4's verify dump) collapse to 3/9 with a
+23% mean error: a calibration taken in a different session (pose / glasses position) can shift by
+about one region. That is the quantified "screen-region-grade, not pointer-grade" statement.
+
 ## 6. Tray host
 
 Commands:
@@ -590,3 +627,78 @@ Observed:
 7. Built-in camera offset is `[0, H/2 - inset, 0]` (below the top edge of the panel).
 8. `IPC_SDDL_FULL` combines the DACL and the mandatory label `S:(ML;;NWNR;;;ME)` at object creation;
    applying the label after creation to a pipe handle failed with access denied.
+
+## 8. Round 3 (v1.1.0, 2026-12-31)
+
+Round-3 changes (v0.1.30 - v0.1.34) and how they were verified. Everything here was measured on
+the same laptop without the live camera; the `[live]` items wait for the user (PLAN_15H_R3 track 7).
+
+### 8.1 Lint and tests
+
+- `cargo clippy --workspace --all-targets -- -D warnings` -> exit 0 (28 warnings at the start of
+  the round, v0.1.31). Both CI jobs run clippy (Linux: protocol/core/audit; Windows: workspace).
+- `cargo test --workspace` -> 155 tests (137 at v1.0.0), all green.
+- `bash scripts/check.sh` -> all checks passed (tests, pixel bench, release host + PE gate,
+  host/demo/gaze-calibrate selftests).
+
+### 8.2 YUY2 camera path end to end
+
+Before v0.1.30 the host only fed the pipeline when `captured.format == FrameFormat::Nv12`, so a
+YUY2-only UVC camera published empty telemetry even though the YUY2 AVX2 kernels already existed.
+Now `optic_core::pixel::FrameRef` unifies both packings, `optic-host::pipeline` takes `&FrameRef`,
+the tray/capture loop accepts both formats, `--yuy2 PATH W H [N]` replays a raw YUY2 file and
+`camera_mf::FRAME_SLACK` is 32 bytes (the YUY2 AVX2 kernel needs 24 bytes of row tail slack;
+16 bytes silently fell back to scalar).
+
+Replay of the same 1280x720 frame (`exp_auto.nv12` / `exp_auto.yuy2`, 3 iterations, release host):
+
+| Command | conf | eye_raw_mm | euler_deg | gaze_rad | uv | blendshape_max |
+| --- | --- | --- | --- | --- | --- | --- |
+| `--nv12 exp_auto.nv12 1280 720 3` | 1.000 | [35.8, 28.3, 378.2] | [5.1, -7.7, -5.5] | [-0.038, -0.067] | [0.476, 0.524] | 0.745 |
+| `--yuy2 exp_auto.yuy2 1280 720 3` | 1.000 | [35.7, 28.4, 377.2] | [5.2, -7.5, -5.5] | [-0.042, -0.061] | [0.474, 0.520] | 0.742 |
+
+- `--yuy2 ... --modality guard` -> `faces 1 ... alert 1` (intruder flag set), 1.2 ms mean.
+- `--yuy2 ... --modality hand` -> runs the palm path (no hand in frame: `hand_valid 0`).
+- The small differences come from the 4:2:0 (NV12) vs 4:2:2 (YUY2) vertical chroma grid; the YUY2
+  AVX2 kernel is bit-identical to the scalar path for vertically constant chroma
+  (`nv12_and_yuy2_crops_match_for_vertically_constant_chroma`, 8 combinations).
+- A live YUY2-only camera was not available (this laptop negotiates NV12); the replay substitutes.
+
+### 8.3 Decoder / filter / pipe hardening (v0.1.32)
+
+- `vision.rs`: YuNet skips non-finite score / box / keypoints; the face landmarker returns `None`
+  on non-finite points or presence and maps non-finite aux to 0; blendshapes map non-finite to
+  0.0; palm skips non-finite score or regressors; the hand landmarker returns `None` on
+  non-finite landmarks / world / confidence / handedness.
+- `filter.rs`: `OneEuroFilter::filter` returns the last filtered value (0.0 before any history)
+  for a non-finite sample without touching the filter state.
+- `ipc_pipe.rs`: `handle_client` takes the host stop flag and hangs up once it is set; a
+  stopping host stops answering requests.
+- 12 new boundary and randomized tests (137 -> 149, see section 1).
+
+### 8.4 Geometry pipeline benchmark (v0.1.33)
+
+See section 2b: the combined per-frame geometry stage is 2.34 us mean / 2.4 us p99 against the
+20 us budget asserted inside `benches/geometry_pipeline.rs`; the worst case (landmarks
+inconsistent with the pose model, PnP rejected, 2D fallback) is 9.1 us. The bench also exposed
+that the Levenberg-Marquardt loop never exited on convergence (`if rel < 1e-9 { // converged }`
+had an empty body); it now breaks.
+
+### 8.5 Product surface (v0.1.34)
+
+- `optic-host --status --json`: single-line JSON (hand-written, no serde) with `running`,
+  `modality`, `lease_id`, `pipe_status`, `mailbox_modality`, `protocol`, `flags`, `fps` and
+  `telemetry { faces, face_valid, face_conf, gaze_uv, e2e_ms, hands, intruder, frame_ts_us }`
+  (or `null`); `{"running":false}` with exit code 1 when no host answered.
+- `optic-gaze-calibrate --verify`: per-target `region=w->g hit=0/1` lines, a `VERIFY summary`
+  line and `region hits h/9 (3x3)` in the finish message; `--selftest` reports `region_hits=9/9`.
+- `TelemetryReader::wait_for_frame(timeout)` blocks for a frame newer than the last one returned.
+
+### 8.6 Not verified live in this round
+
+- `--status --json` against a running host (only the `{"running":false}` path was exercised;
+  the JSON formatting itself is unit-tested).
+- `--verify` with the region summary (the statistics are unit-tested and evaluated offline on
+  the recorded dumps; the live readout needs the user in front of the camera).
+- 3-minute soak of the v1.1.0 build (`scripts/soak.ps1`).
+- A YUY2-only live camera.

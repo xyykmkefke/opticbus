@@ -2,6 +2,29 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.26 — 2026-12-30
+
+### Added
+
+- `scripts/eval_gaze.py`：离线注视模型评估工具。从 `optic-gaze-calibrate` 的 dump
+  （`OPTIC_CALIB_LANDMARKS` 关键点 + 可选 `OPTIC_CALIB_LOG` trace）复算宿主同款特征——虹膜偏移注视角
+  （`backproject_eyes` + `gaze_angles`）、16 点 PnP 头姿（`solve_head_pose` / `head_euler_deg` + 2D 回退）、
+  `models/face_blendshapes.onnx` 的 blendshape 标定特征、`world = raw + k*radians(head)`、8 特征列归一化
+  岭回归（特征限幅 + 输出限幅）——输出留一目标 CV、跨轮误差（标定 dump 拟合 → 验证 dump 预测）、
+  特征集候选 / k 扫描 / λ 扫描，并能与 trace 的 `SAMPLE raw/head` 交叉校验。
+
+### Verification
+
+- 忠实度：4 份标定 dump 上 Python 复算的 `raw` 与宿主 trace 相差 ≤ 0.004°、`head` ≤ 0.10°；第 11 轮
+  标定拟合 → 验证 dump 预测得到 9.8% 目标均值 / 24.8% 最差，对应实景 `--verify` 的 9.9% / 23.1%。
+- 第 7/8/9/11 轮 LOTO（k=0.5、λ=1e-3）：样本/目标均值/最差 = 12.5/11.1/20.0、19.2/17.7/35.1、
+  10.1/8.4/22.0、14.9/14.2/21.1；跨轮 9→4 为 11.7/10.3/19.7，11→6 为 11.5/9.8/24.8。
+- 候选实验（二次项 world_x²/world_y²/world_x·world_y、u/v 分轴特征集、gaze+lids、+yaw/pitch、k=0、
+  λ=1e-2）在 4 轮 LOTO 与 8 组跨轮配对（calib 7/8/9/11 → verify 4/6）上都不满足"两轮以上一致改善且
+  不劣化"：分轴在 8 组里只赢 3 组，二次项 LOTO 好但跨轮更差，k=0 赢 6/8 组但只差约 1% 且 LOTO 不变，
+  λ=1e-2 在 3 轮 LOTO 更差。**不采纳任何改动**，模型保持 base8 / k=0.5 / λ=1e-3（OGCL v6 不变）。
+  数据记入 VERIFICATION 5f。
+
 ## v0.1.25 — 2026-12-30
 
 ### Fixed

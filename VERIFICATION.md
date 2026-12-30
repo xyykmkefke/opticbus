@@ -474,6 +474,51 @@ and the host's SLA report tail. It opens the real camera, so close other camera 
 Mechanics were verified against a stub binary (4 samples, drift line, verdict parse, exit code);
 the script has not yet been run against the camera in this round (`[live]` item 8.3).
 
+## 5f. Offline gaze-model evaluation (runs 7 / 8 / 9 / 11)
+
+Tool: `scripts/eval_gaze.py` (Python 3.12 + numpy + onnxruntime). It recomputes the host's
+calibration features from a landmark dump (`OPTIC_CALIB_LANDMARKS`) by mirroring the Rust math:
+iris-offset gaze (`backproject_eyes` + `gaze_angles`), the 16-point PnP head pose
+(`solve_head_pose` / `head_euler_deg` + 2D fallback), blendshape features through
+`models/face_blendshapes.onnx`, `world = raw + k * radians(head)` with `k = 0.5`, and the
+8-feature column-normalised ridge with feature clamping and output clamp.
+
+Faithfulness check on the four calibration dumps: the Python `raw` matches the host's own
+`SAMPLE` trace lines to <= 0.004 deg and `head` to <= 0.10 deg (f32 vs f64 rounding). Fitting
+run 11's dump and predicting its verify dump gives 9.8% target-mean / 24.8% worst against the
+live `--verify` readout of 9.9% / 23.1%.
+
+```
+python scripts/eval_gaze.py --calib calib_lm11.txt calib_trace11.log --verify verify_lm6.txt --candidates
+```
+
+| Run | LOTO sample / target-mean / worst (k=0.5, lambda=1e-3) | Cross-run: fit calib -> verify |
+| --- | --- | --- |
+| 7 | 12.5% / 11.1% / 20.0% | - |
+| 8 | 19.2% / 17.7% / 35.1% | - |
+| 9 | 10.1% / 8.4% / 22.0% | 11.7% / 10.3% / 19.7% (`verify_lm4`) |
+| 11 | 14.9% / 14.2% / 21.1% | 11.5% / 9.8% / 24.8% (`verify_lm6`) |
+
+Candidate experiments (decision rule from `PLAN_15H.md`: adopt only if consistently better on
+>= 2 runs and never worse). The cross-session column fits each of the four calibration dumps and
+predicts both verify dumps (8 pairs: calib 7/8/9/11 -> verify 4/6).
+
+| Candidate | LOTO target-mean runs 7/8/9/11 (mean) | Cross-session: mean / worst-of-worst | Verdict |
+| --- | --- | --- | --- |
+| base8 (current) | 11.1 / 17.7 / 8.4 / 14.2 (12.8) | 13.6 / 40.5 | baseline |
+| + world_x^2, world_y^2 | 10.8 / 15.4 / 7.4 / 14.8 (12.1) | 14.0 / 41.1 | better LOTO on 3 runs, worse cross-session and run 11 -> reject |
+| + world_x^2, world_y^2, world_x*world_y | 12.6 / 17.0 / 8.6 / 13.2 (12.9) | 13.7 / 41.6 | mixed -> reject |
+| per-axis (u: wx, look_x; v: wy, look_y, squint, brow) | 9.4 / 14.7 / 8.6 / 13.7 (11.6) | 13.3 / 34.2 | better on only 3/8 pairs (e.g. calib7->verify6 9.8 -> 15.5) -> reject |
+| gaze + lids (5 features) | 12.1 / 18.7 / 9.1 / 15.8 (13.9) | - | worse on every run -> reject |
+| + yaw, pitch | 9.9 / 18.0 / 7.6 / 14.5 (12.5) | calib9->verify4 10.3 -> 17.7 | head terms do not generalise -> reject |
+| k = 0 (no head compensation) | 11.3 / 17.6 / 8.8 / 14.1 (12.9) | 12.4 / 36.4 | better on 6/8 pairs by ~1% absolute, LOTO unchanged -> not worth an OGCL bump + live round |
+| lambda = 1e-2 | 12.7 / 19.4 / 10.1 / 13.8 (14.0) | 12.4 / 32.4 | LOTO worse on 3 runs -> reject |
+
+Conclusion: no candidate meets the rule, so the model stays `base8` (OGCL v6, k = 0.5,
+lambda = 1e-3). The spread between candidates (~ +-2% absolute) is within the session-to-session
+noise of a 54-sample calibration, and the residual error sits on the left column (t0 / t6), not
+in the feature set.
+
 ## 6. Tray host
 
 Commands:

@@ -17,3 +17,7 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Python bytecode from scripts/
+__pycache__/
+*.pyc

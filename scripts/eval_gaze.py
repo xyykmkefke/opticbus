@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""Offline evaluation of the OpticBus gaze calibration model.
+
+Recomputes the host's calibration features from dumped landmarks (the files written by
+`optic-gaze-calibrate` with OPTIC_CALIB_LANDMARKS / OPTIC_CALIB_LOG), mirroring the Rust
+math in crates/optic-core/src/{geometry,vision}.rs:
+
+  * iris-offset gaze angles (`backproject_eyes` + `gaze_angles`)
+  * 6-DoF PnP head pose over the 16 canonical landmarks (`solve_head_pose` / `head_euler_deg`,
+    with the 2D fallback)
+  * blendshape calibration features via models/face_blendshapes.onnx (`blendshape_calib_features`)
+  * world gaze = raw + k * radians(head)  (k = HEAD_GAZE_GAIN = 0.5)
+  * 8-feature column-normalised ridge fit, feature clamping, output clamp to [0, 1]
+
+and reports:
+
+  1. data summary (+ an optional cross-check against the host trace's SAMPLE raw/head values)
+  2. leave-one-target-out CV on the calibration dump: sample error, per-target mean error,
+     worst target (all in percent of screen)
+  3. cross-run error: fit on the calibration dump, predict the verify dump
+  4. optional candidates: other feature sets, k sweep, lambda sweep, per-axis feature sets
+
+Usage:
+  python scripts/eval_gaze.py --calib calib_lm11.txt calib_trace11.log
+  python scripts/eval_gaze.py --calib calib_lm11.txt --verify verify_lm6.txt
+  python scripts/eval_gaze.py --calib calib_lm9.txt --verify verify_lm4.txt --candidates
+  python scripts/eval_gaze.py --calib calib_lm7.txt calib_lm8.txt ... (only the last is used)
+
+Requires numpy and onnxruntime (only for the blendshape model).
+"""
+import argparse
+import math
+import os
+import re
+import sys
+
+import numpy as np
+
+# ---- constants mirrored from geometry.rs / vision.rs ----
+CAM_W, CAM_H, CAM_HFOV = 1280, 720, 78.0
+FX = (CAM_W * 0.5) / math.tan(math.radians(CAM_HFOV * 0.5))
+FY = FX
+CX, CY = CAM_W * 0.5, CAM_H * 0.5
+IPD_MM = 63.0
+EYE_RADIUS_MM = 12.0
+MIN_IRIS_SPACING_PX = 4.0
+NEUTRAL_NOSE_RATIO = 0.36
+POSE_LANDMARKS = [33, 133, 362, 263, 1, 168, 152, 61, 291, 10, 234, 454, 6, 197, 195, 5]
+POSE_MODEL_MM = np.array(
+    [
+        [-44.46, -26.64, -31.73],
+        [-18.56, -25.85, -37.58],
+        [18.56, -25.85, -37.58],
+        [44.46, -26.64, -31.73],
+        [0.00, 11.27, -74.76],
+        [0.00, -32.71, -52.36],
+        [0.00, 94.03, -42.64],
+        [-24.56, 43.43, -42.84],
+        [24.56, 43.43, -42.84],
+        [0.00, -82.62, -44.82],
+        [-76.64, -6.73, 24.36],
+        [76.64, -6.73, 24.36],
+        [0.00, -24.73, -57.89],
+        [0.00, -17.28, -63.17],
+        [0.00, -10.59, -67.75],
+        [0.00, -3.66, -72.43],
+    ],
+    dtype=np.float64,
+)
+POSE_MAX_RMS_PX = 12.0
+HEAD_GAZE_GAIN = 0.5
+CALIB_RIDGE_LAMBDA = 1e-3
+CALIB_FEATURES = 8
+BS_INPUT_NAME = "serving_default_input_points:0"
+# blendshape indices used by blendshape_gaze / blendshape_calib_features
+BS_LOOK_IN_LEFT, BS_LOOK_IN_RIGHT, BS_LOOK_OUT_LEFT, BS_LOOK_OUT_RIGHT = 13, 14, 15, 16
+BS_LOOK_UP_LEFT, BS_LOOK_UP_RIGHT, BS_LOOK_DOWN_LEFT, BS_LOOK_DOWN_RIGHT = 17, 18, 11, 12
+BS_BLINK_LEFT, BS_BLINK_RIGHT = 9, 10
+BS_SQUINT_LEFT, BS_SQUINT_RIGHT = 19, 20
+BS_BROW_INNER_UP, BS_BROW_OUTER_UP_LEFT, BS_BROW_OUTER_UP_RIGHT = 3, 4, 5
+
+
+# ---- landmark dump + trace parsing ----
+
+
+def load_landmarks(path):
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            p = line.split()
+            if not p or p[0] != "L":
+                continue
+            idx = int(p[1])
+            u = float(p[2])
+            v = float(p[3])
+            lm = np.array([float(x) for x in p[4:]], dtype=np.float64).reshape(478, 3)
+            rows.append({"idx": idx, "target": (u, v), "lm": lm})
+    return rows
+
+
+def load_trace_samples(path):
+    """`SAMPLE index=K target=(u,v) raw=(x,y) head=(yaw,pitch,roll) conf=..` -> dict."""
+    out = {}
+    if not path:
+        return out
+    pat = re.compile(
+        r"^SAMPLE index=(\d+) .*raw=\(([-+0-9.eE]+),([-+0-9.eE]+)\) "
+        r"head=\(([-+0-9.eE]+),([-+0-9.eE]+),([-+0-9.eE]+)\)"
+    )
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = pat.match(line.strip())
+            if m:
+                idx = int(m.group(1))
+                out[idx] = {
+                    "raw": np.array([float(m.group(2)), float(m.group(3))]),
+                    "head": np.array([float(m.group(4)), float(m.group(5)), float(m.group(6))]),
+                }
+    return out
+
+
+# ---- Rust geometry port ----
+
+
+def rodrigues(r):
+    th = float(np.linalg.norm(r))
+    if th < 1e-9:
+        return np.eye(3)
+    s, c = math.sin(th), math.cos(th)
+    k = np.asarray(r, dtype=np.float64) / th
+    K = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    return np.eye(3) + s * K + (1.0 - c) * (K @ K)
+
+
+def project_pose(m, t, p):
+    q = m @ p
+    z = max(q[2] + t[2], 1e-3)
+    return np.array([FX * (q[0] + t[0]) / z + CX, FY * (q[1] + t[1]) / z + CY])
+
+
+def solve_head_pose(lm, z0_mm):
+    obs = lm[POSE_LANDMARKS, :2]
+
+    def residuals(r, t):
+        m = rodrigues(r)
+        out = np.zeros(32)
+        for k in range(16):
+            q = project_pose(m, t, POSE_MODEL_MM[k])
+            out[2 * k] = q[0] - obs[k, 0]
+            out[2 * k + 1] = q[1] - obs[k, 1]
+        return out
+
+    r = np.zeros(3)
+    t = np.array([0.0, 0.0, min(max(z0_mm, 150.0), 2000.0)])
+    lam = 1e-2
+    res = residuals(r, t)
+    cost = float(res @ res)
+    if not math.isfinite(cost):
+        return None
+    for _ in range(40):
+        eps = 1e-3
+        j = np.zeros((32, 6))
+        for k in range(6):
+            r2, t2 = r.copy(), t.copy()
+            if k < 3:
+                r2[k] += eps
+            else:
+                t2[k - 3] += eps
+            j[:, k] = (residuals(r2, t2) - res) / eps
+        h = j.T @ j
+        g = j.T @ res
+        accepted = False
+        for _ in range(12):
+            a = h.copy()
+            for d in range(6):
+                a[d, d] += lam * max(h[d, d], 1e-6)
+            try:
+                step = np.linalg.solve(a, -g)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            r_try = r + step[:3]
+            t_try = t + step[3:]
+            if t_try[2] < 50.0:
+                lam *= 10.0
+                continue
+            res_try = residuals(r_try, t_try)
+            cost_try = float(res_try @ res_try)
+            if math.isfinite(cost_try) and cost_try < cost:
+                r, t, res, cost = r_try, t_try, res_try, cost_try
+                lam = max(lam * 0.3, 1e-9)
+                accepted = True
+                break
+            lam *= 10.0
+        if not accepted:
+            break
+        if math.sqrt(cost / 16.0) < 0.05:
+            break
+    rms = math.sqrt(cost / 16.0)
+    if not math.isfinite(rms) or rms > POSE_MAX_RMS_PX:
+        return None
+
+    m = rodrigues(r)
+    fwd = -m[:, 2]
+    yaw = math.degrees(math.atan2(-fwd[0], -fwd[2]))
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, -fwd[1]))))
+    le = (POSE_MODEL_MM[2] + POSE_MODEL_MM[3]) * 0.5
+    re_ = (POSE_MODEL_MM[0] + POSE_MODEL_MM[1]) * 0.5
+    e = m @ (le - re_)
+    roll = math.degrees(math.atan2(-e[1], e[0]))
+    return np.array([yaw, pitch, roll]), t
+
+
+def eye_centre(lm, a, b):
+    return (lm[a, :2] + lm[b, :2]) * 0.5
+
+
+def head_euler_deg(lm):
+    d = lm[473, :2] - lm[468, :2]
+    ipd_px = float(np.linalg.norm(d))
+    z0 = FX * IPD_MM / ipd_px if ipd_px > 1.0 and math.isfinite(ipd_px) else 450.0
+    pose = solve_head_pose(lm, z0)
+    if pose is not None:
+        return pose[0], z0
+    # 2D fallback (head_euler_deg_2d)
+    right_eye = eye_centre(lm, 33, 133)
+    left_eye = eye_centre(lm, 362, 263)
+    eye_mid = (right_eye + left_eye) * 0.5
+    eye_dx, eye_dy = left_eye[0] - right_eye[0], left_eye[1] - right_eye[1]
+    eye_dist = max(math.hypot(eye_dx, eye_dy), 1e-3)
+    roll = math.atan2(eye_dy, eye_dx)
+    nose = lm[1, :2]
+    yaw = math.atan((eye_mid[0] - nose[0]) / (0.5 * eye_dist))
+    chin = lm[152, :2]
+    eye_to_chin = max(abs(chin[1] - eye_mid[1]), 1e-3)
+    ratio = (nose[1] - eye_mid[1]) / eye_to_chin
+    pitch = math.atan((NEUTRAL_NOSE_RATIO - ratio) * 1.6)
+    return np.degrees(np.array([yaw, pitch, roll])), z0
+
+
+def gaze_angles_rad(lm, eye_z_mm):
+    """Rust gaze_angles(): radians, +x = subject's right, +y = up."""
+    if not math.isfinite(eye_z_mm) or eye_z_mm <= 1.0:
+        return None
+    right_eye = eye_centre(lm, 33, 133)
+    left_eye = eye_centre(lm, 362, 263)
+    r_iris, l_iris = lm[468, :2], lm[473, :2]
+    if not np.all(np.isfinite([r_iris[0], r_iris[1], l_iris[0], l_iris[1]])):
+        return None
+    gx_px = -((r_iris[0] - right_eye[0]) + (l_iris[0] - left_eye[0])) * 0.5
+    gy_px = -((r_iris[1] - right_eye[1]) + (l_iris[1] - left_eye[1])) * 0.5
+    scale = eye_z_mm / (EYE_RADIUS_MM * FX)
+    sx = min(max(gx_px * scale, -1.0), 1.0)
+    sy = min(max(gy_px * scale, -1.0), 1.0)
+    return np.array([math.asin(sx), math.asin(sy)])
+
+
+def backproject_eye_z(lm):
+    a, b = lm[468, :2], lm[473, :2]
+    du = abs(a[0] - b[0])
+    if du < MIN_IRIS_SPACING_PX:
+        return None
+    return FX * IPD_MM / du
+
+
+# ---- blendshape features ----
+
+
+def blendshape_subset():
+    here = os.path.dirname(os.path.abspath(__file__))
+    src_path = os.path.join(here, "..", "crates", "optic-core", "src", "vision.rs")
+    with open(src_path, encoding="utf-8") as f:
+        src = f.read()
+    m = re.search(r"pub const BLENDSHAPE_SUBSET: \[usize; 146\] = \[(.*?)\];", src, re.S)
+    if not m:
+        raise SystemExit("could not parse BLENDSHAPE_SUBSET from vision.rs")
+    return [int(x) for x in re.findall(r"\d+", m.group(1))]
+
+
+def blendshape_features(rows, model_path):
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        raise SystemExit("onnxruntime is required for blendshape features (pip install onnxruntime)")
+    sub = blendshape_subset()
+    sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+    n = len(rows)
+    # The exported model is fixed to batch 1.
+    inp = np.zeros((1, 146, 2), dtype=np.float32)
+    out = np.zeros((n, 52))
+    for r, row in enumerate(rows):
+        lm = row["lm"]
+        for i, li in enumerate(sub):
+            inp[0, i, 0] = lm[li, 0]
+            inp[0, i, 1] = lm[li, 1]
+        out[r] = sess.run(None, {BS_INPUT_NAME: inp})[0].reshape(52)
+    look_x = (out[:, BS_LOOK_IN_LEFT] + out[:, BS_LOOK_OUT_RIGHT]) - (
+        out[:, BS_LOOK_IN_RIGHT] + out[:, BS_LOOK_OUT_LEFT]
+    )
+    look_y = (out[:, BS_LOOK_UP_LEFT] + out[:, BS_LOOK_UP_RIGHT]) - (
+        out[:, BS_LOOK_DOWN_LEFT] + out[:, BS_LOOK_DOWN_RIGHT]
+    )
+    blink = 0.5 * (out[:, BS_BLINK_LEFT] + out[:, BS_BLINK_RIGHT])
+    squint = 0.5 * (out[:, BS_SQUINT_LEFT] + out[:, BS_SQUINT_RIGHT])
+    brow = (out[:, BS_BROW_INNER_UP] + out[:, BS_BROW_OUTER_UP_LEFT] + out[:, BS_BROW_OUTER_UP_RIGHT]) / 3.0
+    return np.column_stack([look_x, look_y, blink, squint, brow])
+
+
+# ---- dataset ----
+
+
+class Run:
+    def __init__(self, label, rows, blend, k):
+        self.label = label
+        self.rows = rows
+        self.T = np.array([r["idx"] // 6 for r in rows], dtype=int)
+        self.U = np.array([r["target"][0] for r in rows], dtype=np.float64)
+        self.V = np.array([r["target"][1] for r in rows], dtype=np.float64)
+        self.raw = np.zeros((len(rows), 2))
+        self.head = np.zeros((len(rows), 3))
+        self.head_fallback = 0
+        for i, r in enumerate(rows):
+            lm = r["lm"]
+            h, _ = head_euler_deg(lm)
+            self.head[i] = h
+            if abs(h[0]) > 89.0 or not np.all(np.isfinite(h)):
+                self.head_fallback += 1
+            g = gaze_angles_rad(lm, backproject_eye_z(lm))
+            if g is None:
+                g = np.array([0.0, 0.0])
+            self.raw[i] = g
+        self.blend = blend
+        self.k = k
+        self.world = self.raw + k * np.radians(self.head[:, :2])
+
+    def n_targets(self):
+        return int(self.T.max()) + 1
+
+
+def columns(run, names):
+    cols = {
+        "wx": run.world[:, 0],
+        "wy": run.world[:, 1],
+        "gx": run.raw[:, 0],
+        "gy": run.raw[:, 1],
+        "look_x": run.blend[:, 0],
+        "look_y": run.blend[:, 1],
+        "blink": run.blend[:, 2],
+        "squint": run.blend[:, 3],
+        "brow": run.blend[:, 4],
+        "wx2": run.world[:, 0] ** 2,
+        "wy2": run.world[:, 1] ** 2,
+        "wxwy": run.world[:, 0] * run.world[:, 1],
+        "look_x2": run.blend[:, 0] ** 2,
+        "look_y2": run.blend[:, 1] ** 2,
+        "yaw": np.radians(run.head[:, 0]),
+        "pitch": np.radians(run.head[:, 1]),
+    }
+    return np.column_stack([np.ones(len(run.rows))] + [cols[n] for n in names])
+
+
+def matrix(run, names):
+    return columns(run, names)
+
+
+# ---- ridge fit / predict (mirrors GazeCalibration::fit / predict) ----
+
+
+def fit(X, Y, lam=CALIB_RIDGE_LAMBDA):
+    xtx = X.T @ X
+    xty = X.T @ Y
+    scale = np.sqrt(np.diag(xtx))
+    scale[scale < 1e-6] = 1.0
+    a = xtx / np.outer(scale, scale)
+    a[np.diag_indices_from(a)] += lam
+    w = np.linalg.solve(a, xty / scale[:, None]) / scale[:, None]
+    lo = X[:, 1:].min(0)
+    hi = X[:, 1:].max(0)
+    return w, lo, hi
+
+
+def predict(w, lo, hi, X):
+    z = X.copy()
+    z[:, 1:] = np.clip(z[:, 1:], lo, hi)
+    return np.clip(z @ w, 0.0, 1.0)
+
+
+def fit_predict_cv(T, U, V, Xu, Xv, lam=CALIB_RIDGE_LAMBDA):
+    """Leave-one-target-out CV; Xu for the u output, Xv for the v output."""
+    preds = np.zeros((len(T), 2))
+    for t in np.unique(T):
+        te = T == t
+        wu, lou, hiu = fit(Xu[~te], U[~te, None], lam)
+        wv, lov, hiv = fit(Xv[~te], V[~te, None], lam)
+        preds[te, 0] = predict(wu, lou, hiu, Xu[te])[:, 0]
+        preds[te, 1] = predict(wv, lov, hiv, Xv[te])[:, 0]
+    se = np.hypot(preds[:, 0] - U, preds[:, 1] - V)
+    tmean = []
+    for t in np.unique(T):
+        m = T == t
+        want = (U[m][0], V[m][0])
+        tmean.append(math.hypot(preds[m, 0].mean() - want[0], preds[m, 1].mean() - want[1]))
+    return se.mean(), float(np.mean(tmean)), float(np.max(tmean)), preds
+
+
+def cross_run(cal, ver, names_u, names_v=None, lam=CALIB_RIDGE_LAMBDA, k=None):
+    names_v = names_u if names_v is None else names_v
+    ck, vk = _with_k(cal, k), _with_k(ver, k)
+    Xu_c, Xv_c = matrix(ck, names_u), matrix(ck, names_v)
+    Xu_v, Xv_v = matrix(vk, names_u), matrix(vk, names_v)
+    wu, lou, hiu = fit(Xu_c, ck.U[:, None], lam)
+    wv, lov, hiv = fit(Xv_c, ck.V[:, None], lam)
+    pu = predict(wu, lou, hiu, Xu_v)[:, 0]
+    pv = predict(wv, lov, hiv, Xv_v)[:, 0]
+    return pu, pv
+
+
+def _with_k(run, k):
+    if k is None or k == run.k:
+        return run
+    clone = Run.__new__(Run)
+    clone.__dict__.update(run.__dict__)
+    clone.k = k
+    clone.world = run.raw + k * np.radians(run.head[:, :2])
+    return clone
+
+
+def cross_errors(cal, ver, names_u, names_v=None, lam=CALIB_RIDGE_LAMBDA, k=None):
+    vk = _with_k(ver, k)
+    pu, pv = cross_run(cal, ver, names_u, names_v, lam, k)
+    T, U, V = vk.T, vk.U, vk.V
+    se = np.hypot(pu - U, pv - V)
+    per_target = []
+    for t in np.unique(T):
+        m = T == t
+        want = (U[m][0], V[m][0])
+        per_target.append((int(t), want, (pu[m].mean(), pv[m].mean()),
+                           math.hypot(pu[m].mean() - want[0], pv[m].mean() - want[1])))
+    return se.mean(), per_target
+
+
+def pct(x):
+    return f"{x * 100:5.1f}%"
+
+
+# ---- reporting ----
+
+
+def summarize(run, trace):
+    print(f"[{run.label}] {len(run.rows)} samples, {run.n_targets()} targets")
+    yaw = run.head[:, 0]
+    pitch = run.head[:, 1]
+    print(
+        f"  head yaw {yaw.min():+.2f}..{yaw.max():+.2f} deg (mean {yaw.mean():+.2f}), "
+        f"pitch {pitch.min():+.2f}..{pitch.max():+.2f} deg (mean {pitch.mean():+.2f})"
+    )
+    print(
+        f"  raw gaze x {np.degrees(run.raw[:, 0]).min():+.2f}..{np.degrees(run.raw[:, 0]).max():+.2f} deg, "
+        f"y {np.degrees(run.raw[:, 1]).min():+.2f}..{np.degrees(run.raw[:, 1]).max():+.2f} deg"
+    )
+    if trace:
+        d_raw, d_head = [], []
+        for i, r in enumerate(run.rows):
+            t = trace.get(r["idx"])
+            if t is None:
+                continue
+            d_raw.append(np.abs(np.degrees(run.raw[i] - t["raw"])).max())
+            d_head.append(np.abs(run.head[i] - t["head"]).max())
+        if d_raw:
+            print(
+                f"  trace cross-check ({len(d_raw)} SAMPLE lines): max |raw| diff "
+                f"{max(d_raw):.3f} deg, max |head| diff {max(d_head):.3f} deg"
+            )
+        else:
+            print("  trace cross-check: no SAMPLE lines matched")
+
+
+CANDIDATES = [
+    ("base8 (current)", ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"], None),
+    ("base8 + wx2,wy2", ["wx", "wy", "wx2", "wy2", "look_x", "look_y", "blink", "squint", "brow"], None),
+    (
+        "base8 + wx2,wy2,wxwy",
+        ["wx", "wy", "wx2", "wy2", "wxwy", "look_x", "look_y", "blink", "squint", "brow"],
+        None,
+    ),
+    ("gaze only (wx,wy)", ["wx", "wy"], None),
+    ("gaze+look (4)", ["wx", "wy", "look_x", "look_y"], None),
+    ("gaze+lids (5)", ["wx", "wy", "blink", "squint", "brow"], None),
+    ("base8 + yaw,pitch", ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow", "yaw", "pitch"], None),
+    (
+        "per-axis: u=wx,look_x | v=wy,look_y,squint,brow",
+        ["wx", "look_x"],
+        ["wy", "look_y", "squint", "brow"],
+    ),
+    (
+        "per-axis: u=wx,look_x,blink | v=wy,look_y,blink",
+        ["wx", "look_x", "blink"],
+        ["wy", "look_y", "blink"],
+    ),
+    ("nohead (gx,gy,...) k=0", ["gx", "gy", "look_x", "look_y", "blink", "squint", "brow"], None),
+]
+
+
+def report_candidates(cal, ver, lam):
+    print("\n-- candidate feature sets (LOTO on calib | cross-run fit calib -> verify) --")
+    for label, names_u, names_v in CANDIDATES:
+        cu = _with_k(cal, 0.0) if label.startswith("nohead") else cal
+        k = 0.0 if label.startswith("nohead") else None
+        Xu, Xv = matrix(cu, names_u), matrix(cu, names_v if names_v else names_u)
+        se, tm, tmax, _ = fit_predict_cv(cu.T, cu.U, cu.V, Xu, Xv, lam)
+        line = f"  {label:46s} LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)}"
+        if ver is not None:
+            cse, per = cross_errors(cal, ver, names_u, names_v, lam, k)
+            worst = max(e for (_, _, _, e) in per)
+            line += f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} worst {pct(worst)}"
+        print(line)
+
+
+def report_k_sweep(cal, ver, lam):
+    print("\n-- head-gain k sweep (base8) --")
+    names = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
+    for k in [0.0, 0.25, 0.5, 0.75, 1.0]:
+        ck = _with_k(cal, k)
+        X = matrix(ck, names)
+        se, tm, tmax, _ = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam)
+        line = f"  k={k:4.2f}  LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)}"
+        if ver is not None:
+            cse, per = cross_errors(cal, ver, names, None, lam, k)
+            worst = max(e for (_, _, _, e) in per)
+            line += f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} worst {pct(worst)}"
+        print(line)
+
+
+def report_lambda_sweep(cal, ver, k):
+    print("\n-- ridge lambda sweep (base8) --")
+    names = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
+    ck = _with_k(cal, k)
+    X = matrix(ck, names)
+    for lam in [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]:
+        se, tm, tmax, _ = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam)
+        line = f"  lambda={lam:7.0e}  LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)}"
+        if ver is not None:
+            cse, per = cross_errors(cal, ver, names, None, lam, None)
+            worst = max(e for (_, _, _, e) in per)
+            line += f"  |  cross sample {pct(cse)} target-mean {pct(np.mean([e for (_, _, _, e) in per]))} worst {pct(worst)}"
+        print(line)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--calib", nargs="+", metavar=("LM", "TRACE"), help="calibration landmark dump + optional trace")
+    ap.add_argument("--verify", nargs="+", metavar=("LM", "TRACE"), help="verify landmark dump + optional trace")
+    ap.add_argument("--model", default=None, help="face_blendshapes.onnx (default: models/face_blendshapes.onnx)")
+    ap.add_argument("--k", type=float, default=HEAD_GAZE_GAIN, help="head gain (default 0.5)")
+    ap.add_argument("--lam", type=float, default=CALIB_RIDGE_LAMBDA, help="ridge lambda (default 1e-3)")
+    ap.add_argument("--candidates", action="store_true", help="feature-set / k / lambda sweeps")
+    args = ap.parse_args()
+    if not args.calib and not args.verify:
+        ap.error("pass --calib and/or --verify")
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    model_path = args.model or os.path.join(here, "..", "models", "face_blendshapes.onnx")
+    if not os.path.isfile(model_path):
+        raise SystemExit(f"blendshape model not found: {model_path} (pass --model)")
+
+    def make_run(label, spec, k):
+        lm_path = spec[0]
+        trace_path = spec[1] if len(spec) > 1 and not spec[1].endswith(".txt") else None
+        rows = load_landmarks(lm_path)
+        if not rows:
+            raise SystemExit(f"no landmark rows in {lm_path}")
+        blend = blendshape_features(rows, model_path)
+        run = Run(label, rows, blend, k)
+        return run, (load_trace_samples(trace_path) if trace_path else None)
+
+    cal = ver = None
+    if args.calib:
+        cal, trace = make_run("calib", args.calib, args.k)
+        summarize(cal, trace)
+    if args.verify:
+        ver, trace = make_run("verify", args.verify, args.k)
+        summarize(ver, trace)
+
+    names = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
+    if cal is not None:
+        X = matrix(cal, names)
+        se, tm, tmax, preds = fit_predict_cv(cal.T, cal.U, cal.V, X, X, args.lam)
+        print(
+            f"\nLOTO CV (calib, k={args.k}, lambda={args.lam:g}): sample err {pct(se)} "
+            f"target-mean {pct(tm)} worst target {pct(tmax)}"
+        )
+        w, lo, hi = fit(X, np.column_stack([cal.U, cal.V]), args.lam)
+        print("  weights u:", np.round(w[1:, 0], 3).tolist())
+        print("  weights v:", np.round(w[1:, 1], 3).tolist())
+        print("  feature clamp lo:", np.round(lo, 3).tolist(), "hi:", np.round(hi, 3).tolist())
+
+    if cal is not None and ver is not None:
+        se, per = cross_errors(cal, ver, names, None, args.lam)
+        tm = float(np.mean([e for (_, _, _, e) in per]))
+        worst = max(e for (_, _, _, e) in per)
+        print(
+            f"\nCross-run (fit calib -> verify, k={args.k}, lambda={args.lam:g}): sample err {pct(se)} "
+            f"target-mean {pct(tm)} worst target {pct(worst)}"
+        )
+        for t, want, got, e in per:
+            print(f"  t{t} want=({want[0]:.2f},{want[1]:.2f}) got=({got[0]:.3f},{got[1]:.3f}) err {pct(e)}")
+
+    if args.candidates:
+        if cal is not None:
+            report_candidates(cal, ver, args.lam)
+            report_k_sweep(cal, ver, args.lam)
+            report_lambda_sweep(cal, ver, args.k)
+        else:
+            print("--candidates needs --calib")
+
+
+if __name__ == "__main__":
+    main()

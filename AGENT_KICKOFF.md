@@ -31,15 +31,15 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 
 | Block | State | Evidence |
 | --- | --- | --- |
-| A. Baseline + M1 core | done (inference half blocked on assets) | 69 tests green; crop 533 us mean / 496 us p50 for 256x256 |
-| B. Host IPC core | done | real shm + named pipe tests, 20k-frame torn-read test, preemption over the pipe |
-| C. Host camera + power | done | real UVC capture 1280x720@60 NV12, exposure manual -6; `PowerNotifier` registers S0ix + lid notifications in `main.rs` |
-| D. Host orchestration | mostly done | `--selftest`, `--frames N` and crash-watch thread wired; tray icon still missing |
+| A. Baseline + M1 core | done (inference half blocked on assets) | 87 tests green; AVX2 crop 120 us mean / 120 us p50 for 256x256 (533 us scalar), bit-for-bit equal to scalar |
+| B. Host IPC core | done | real shm + named pipe tests, 20k-frame torn-read test, preemption over the pipe, `read_by_timestamp` slot lookup |
+| C. Host camera + power | done | real UVC capture 1280x720@60 NV12, exposure manual -6, 16 B frame slack for the AVX2 windows; `PowerNotifier` registers S0ix + lid notifications in `main.rs` |
+| D. Host orchestration | done | `--selftest` (lease + calibration round-trip over the real pipe), `--frames N`, `--sla N` report with gate verdicts, crash-watch thread, tray icon + menu (`tray.rs`), lazy `MfGuard` |
 | E. ORT integration | not started | `models/` and `onnxruntime.dll` absent; `ort` not yet a dependency of `optic-core` |
-| F. Calibration store | partial | binary `OGCL` record + 5/7-feature ridge fit tested; `%LOCALAPPDATA%` store and pipe calibration ops not wired yet |
+| F. Calibration store | done (synthetic telemetry) | `gaze_calib.rs` session + 4 pipe ops (pair by timestamp, index slots, ridge fit, `OGST` persistence, clear); keyed by camera name (EDID hash deferred); real landmark input needs ORT |
 | G. Client SDK + demo | done (demo window compile-only) | RAII lease + telemetry reader tested; parallax math tested; window not launched interactively |
-| H. Audit hardening | done | PE import scan on the real release binary; source + manifest + lock gates |
-| I. Docs | done | `AGENT_GUARDRAILS.md`, `VERIFICATION.md`, `models/README.md` |
+| H. Audit hardening | done | PE import scan on the real release binary; source + manifest + lock gates; SLA gate verdicts in `--sla` |
+| I. Docs | done | `AGENT_GUARDRAILS.md`, `VERIFICATION.md`, `OPTIMIZATION.md`, `models/README.md`, `CHANGELOG.md` up to v0.1.4 |
 
 ### Next actions when assets arrive
 
@@ -47,8 +47,8 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 2. Add `ort` to `optic-core` behind a `ort-backend` feature, probe each `session.inputs[0]` layout,
    and wire the `InferenceBackend` trait in `engine.rs` to real sessions.
 3. Measure HeadEye / Hand single-frame latency and the `< 4 ms` / `< 8 ms` gates.
-4. Wire `PowerRegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
-   (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread into `main.rs`.
+4. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
+   (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
 5. Launch `optic-parallax-demo` against the running host and verify parallax direction on screen.
 
 ## Risks and fallbacks

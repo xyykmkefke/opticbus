@@ -47,9 +47,9 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 
 ## 轨道 6 — 文档与发布
 
-- [ ] 6.1 `AGENT_GUARDRAILS.md` 补第三轮结论（YUY2 2.666 上限、管道原始字节解码规则、模型采纳规则、宿主 YUY2 端到端）。
-- [ ] 6.2 `VERIFICATION.md` 第三轮章节（clippy 0、几何基准、YUY2 端到端、区域命中率、测试数）。
-- [ ] 6.3 `CHANGELOG`（v0.1.30 → v1.1.0）、`RELEASE_NOTES.md`、`scripts/package.ps1` 出包、标签 `v1.1.0`、本文件状态日志。
+- [x] 6.1 `AGENT_GUARDRAILS.md` 第 8 节（Round-3 rules）：YUY2 为一等采集格式（`FrameRef`、`FRAME_SLACK` ≥ 32 B）、YUY2 AVX2 下采样上限 2.666×、非有限值不过模块边界、管道原始字节解码规则（`RawRequest` + `decode_request` + 停止标志断开）、模型/特征集采纳规则（≥ 2 轮一致改善且跨轮不劣化 + 区域命中）、`--verify` 必须报区域、几何预算断言、`--status --json` 手写规则。
+- [x] 6.2 `VERIFICATION.md`：§1 测试表更新为 155 项 + 第三轮覆盖要点；§2b 几何基准；§5f 增加区域命中小节（LOTO/同轮/跨轮矩阵）；新增 §8「Round 3 (v1.1.0)」（clippy 0、YUY2 端到端回放对照、加固、几何基准、区域命中率、产品面、未实景项）。
+- [x] 6.3 `CHANGELOG` v1.1.0（汇总 v0.1.30–v0.1.34）、`RELEASE_NOTES.md` v1.1.0、README 迭代记录 v0.1.30–v1.1.0；`scripts/package.ps1` 全量出包：19 个文件 / 26.3 MB → `dist/OpticBus-v1.1.0.zip` 12.9 MB，sha256 `6647ab28e33d33960eeadc50cd7fddfe7c136a121eb685aa106e4b45a3cb166d`（`Get-FileHash` 复核一致），标签 `v1.1.0`。
 
 ## 轨道 7 — `[live]`（等用户在场）
 
@@ -77,3 +77,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 3 完成（v0.1.32）——解码器/滤波器 NaN 加固 + 管道停止断开，新增 12 项边界与随机化测试（137 → 149）。下一步轨道 4（几何管线基准）。
 - 2026-12-31：轨道 4 完成（v0.1.33）——`geometry_pipeline` 基准：每帧几何阶段 2.34 µs 均值 / 2.4 µs p99（预算 20 µs），PnP 主导；发现并修正 LM 收敛判据空分支；最坏情况 9.1 µs。下一步轨道 5（`--status --json`、区域命中统计、`eval_gaze` 区域列、`wait_for_frame`）。
 - 2026-12-31：轨道 5 完成（v0.1.34）——`--status --json`（3 测试）、`--verify` 区域命中统计（2 测试 + selftest）、`eval_gaze.py` 区域列（实测 calib11→verify6：9/9）、`TelemetryReader::wait_for_frame`（1 测试）；测试 149 → 155。下一步轨道 6（文档、CHANGELOG v1.1.0、打包、标签）。
+- 2026-12-31：轨道 6 完成（v1.1.0）——文档/守卫/发布说明、`dist/OpticBus-v1.1.0.zip`（sha256 6647ab28…cb166d，`Get-FileHash` 复核）、标签 `v1.1.0` 已推送。剩余仅轨道 7 `[live]`（等用户在场）。

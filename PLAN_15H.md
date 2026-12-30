@@ -9,20 +9,20 @@
 当前：Face Landmarker fp32 4.38 ms + blendshape 0.63 ms + 裁剪 0.2 ms ≈ 5.2 ms（目标 < 4 ms）。
 线程 4/6/8 都试过，地标模型恒为 4.4 ms → 算力问题，只能换数值格式或换模型。
 
-- [ ] 1.1 `onnxruntime.quantization.quantize_dynamic` 量化 `face_landmarker_v2.onnx` → int8（QInt8 / QUInt8 两种，MatMul/Conv/Gemm），产出到 `~/.capy/work/`，不动仓库里的模型。
-- [ ] 1.2 延迟：`optic-host --probe-models 60` 对比 fp32 / int8（把 int8 临时替换 `models/face_landmarker_v2.onnx` 测，测完恢复）。
-- [ ] 1.3 精度（离线）：
+- [x] 1.1 `onnxruntime.quantization.quantize_dynamic` 量化 `face_landmarker_v2.onnx` → int8（QInt8 / QUInt8 两种，MatMul/Conv/Gemm），产出到 `~/.capy/work/`，不动仓库里的模型。
+- [x] 1.2 延迟：`optic-host --probe-models 60` 对比 fp32 / int8（把 int8 临时替换 `models/face_landmarker_v2.onnx` 测，测完恢复）。
+- [!] 1.3 精度（离线）：
   - `--nv12 exp_auto.nv12 1280 720` 重放同一帧，比较 fp32 与 int8 的 `euler_deg` / `gaze_rad` / `uv` / `blendshape_max`（阈值：角度差 < 1°、gaze 差 < 0.02 rad）；
   - `cargo test -p optic-core` 的 PnP 真实关键点回归（5 组 fixture，容差 0.5°）——若 fixture 用的是 dump 的关键点则不经过模型，另用 run-11 的 478 关键点做 blendshape/几何一致性检查；
   - 多帧重放（`--nv12 ... 20`）逐帧比较。
-- [ ] 1.4 决策：延迟 < 3.2 ms 且精度过阈值 → 接入为可选资产 `face_landmarker_int8.onnx`（模型表探测优先 int8、缺文件回退 fp32，`--probe-models` 标注），写测试 + 文档 + `[live]` 实景确认清单；否则记录负面结果（延迟/精度数字）到 OPTIMIZATION.md 并关闭该方向。
-- [ ] 1.5 附带：试 fp16 转换（`onnxconverter_common.float16` 若可用）对比；记录结论。
+- [x] 1.4 决策：**负面结果，关闭该方向**。ORT 1.32 CPU 上 fp32 3.73 ms（Python）/ 4.38 ms（宿主）；动态 int8 QInt8 23.4 ms、QUInt8 9.2 ms；静态 QDQ QUInt8 10.45 ms、QInt8 13.1 ms——都慢 2.5–6 倍（图里大量算子没有 int8 内核，QDQ 转换开销占主导）。已写入 OPTIMIZATION.md。
+- [!] 1.5 附带：fp16 未做——CPU 上 fp16 无 SIMD 收益且会插入 cast，量化两条路已经证伪，不再投入。
 
 ## 轨道 2 — YUY2 AVX2 裁剪内核（规格补齐，纯离线）
 
 当前只有 NV12 的 AVX2 内核；YUY2（Y0 U Y1 V）走标量回退（本机相机协商 NV12，但部分 UVC 相机只出 YUY2）。
 
-- [ ] 2.1 `pixel.rs`：`crop_affine_yuy2_avx2`，与 NV12 内核同结构（16 字节窗口 + `vpshufb` + i32 双线性 + BT.601），NCHW/NHWC 两种布局。
+- [~] 2.1 `pixel.rs`：`crop_affine_yuy2_avx2`，与 NV12 内核同结构（16 字节窗口 + `vpshufb` + i32 双线性 + BT.601），NCHW/NHWC 两种布局。
 - [ ] 2.2 与标量逐位一致的随机化测试（≥200 组随机变换/尺寸），前置条件（monotone、窗口余量）与 NV12 相同。
 - [ ] 2.3 `benches/pixel_pipeline.rs` 增加 YUY2 基准行；README/OPTIMIZATION 记录实测 µs。
 

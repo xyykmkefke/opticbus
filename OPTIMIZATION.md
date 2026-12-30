@@ -77,6 +77,13 @@ variants measured badly on this CPU:
   `session.use_env_allocators=1`. HeadEye threads 32 -> 24; latencies YuNet 1.91 -> 1.68, Face
   Landmarker 4.84 -> 4.38, blendshapes 0.75 -> 0.63, palm 4.73 -> 4.19, hand 1.66 -> 1.27 ms;
   HeadEye landmark frame ~5.8 -> ~5.2 ms; `--sla 60` e2e 7.2 -> 5.56 ms mean, p99 11.2 -> 10.26 ms.
+- Tried and rejected (v0.1.24): int8 quantization of the Face Landmarker to close the 4 ms gap.
+  Measured on ORT 1.32 CPU (4 threads, dummy 256x256x3 NHWC input, 40 runs):
+  fp32 **3.73 ms** mean; `quantize_dynamic` QInt8 **23.41 ms**, QUInt8 **9.22 ms**; static QDQ
+  (per-channel, MinMax calibration) QUInt8 **10.45 ms**, QInt8 **13.10 ms**. The graph is a mix of
+  ops without int8 kernels (QDQ inserts dequant/quant around each), so quantization is 2.5-6x slower
+  than fp32 here. fp16 was not tried (no CPU SIMD benefit, extra casts). Closing the 4 ms gap needs
+  a smaller landmarker model or a GPU EP (DirectML is on the forbidden list).
 - Still open: `SetThreadAffinityMask` pinning to a P-core (tested with `ProcessorAffinity = 0xFFFF`
   on the i9-14900HX: no change); a lite landmarker (the 4.38 ms landmarker is the whole HeadEye
   gap); the blendshape MLPMixer has ~42 M MACs so a hand-written kernel would be slower than the

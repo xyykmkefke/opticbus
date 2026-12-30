@@ -140,15 +140,17 @@ bash scripts/check.sh
 - 推理性能：HeadEye 单帧约 5.8 ms（Face Landmarker 4.84 ms + blendshape 0.75 ms + 裁剪），**超出 4 ms 目标**；Hand 检测帧 4.7 ms、关键点帧 1.7 ms（< 8 ms）。Guard（YuNet）1.9 ms。
 - 内存：HeadEye 三会话 + 相机时工作集 70.3 MB / 私有 58.8 MB，超出 45 MB 草图预算（ORT 运行时 + 每会话约 9–13 MB arena，优化等级 1/2/3 无差别）；空闲托盘宿主仍是 12.8 MB / 3.5 MB。
 - 手部链路（palm → hand landmarker）解码器按 opencv_zoo 参考实现并单测，palm 检测在真实帧上运行过（无手时 0 检出）；本次会话没有人把手放进镜头，真实手部遥测未目视确认。
+- 推理时延在桌面 CPU 占用 90–100% 时会涨到 2–3 倍（演示窗状态行实测关键点帧 e2e 13–23 ms），14 ms p99 预算只在机器空闲时成立。
 - 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
 - 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除）；宿主现在会发布真实的 `gaze_raw_rad` / `head_euler_deg`，但完整的 5 点屏幕标定未由人工走一遍。标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
-- 演示窗已通过真实桌面截图验证：透明分层窗口、3 层卡片绘制与实时帧计数；宿主现在会在人脸入镜时发布真实 `eye_center_filtered_mm`，但接入 ORT 后的视差移动未重新截图确认。
-- 崩溃回收监视线程轮询间隔 20 ms，尚未达到 < 2 ms 的检测延迟。
+- 演示窗已通过真实桌面截图验证：透明分层窗口、3 层卡片绘制与实时帧计数；接入 ORT 后层偏移随头部移动（`layer0 (-16.7,-17.5) → (7.7,21.1) px`）。
+- 崩溃回收监视线程改为按租约 PID 持有进程句柄并阻塞等待，进程退出即唤醒回收（实测 8 µs–1.07 ms）。
 
 ## 迭代记录
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.10 | 2026-12-30 | 崩溃回收改为按 PID 句柄阻塞等待（退出即唤醒，实测 8 µs–1.07 ms）；演示窗接入真实关键点后截图验证层偏移随头部移动（-16.7,-17.5 → 7.7,21.1 px） |
 | v0.1.9 | 2026-12-30 | ORT 运行时接入：`optic-core::vision` 解码器、NHWC AVX2 裁剪、`optic-host::pipeline` 全链路（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes，palm → hand landmarker）、`--probe-models` / `--nv12` 模式；实测 HeadEye 5.8 ms（超 4 ms）、Hand 6.4 ms、e2e 2.0 ms（仅检测帧） |
 | v0.1.8 | 2026-12-30 | 模型资产表拆到 `optic-core::models`；`optic-host --check-models` 探测 5 个模型文件与 `onnxruntime.dll` 版本 |
 | v0.1.7 | 2026-12-30 | 读回 `MF_MT_FRAME_RATE` 实际帧率；`--sla` 增加有效帧率；客户端 `TelemetryReader::by_timestamp`；清理告警 |

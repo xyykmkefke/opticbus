@@ -2,6 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.10 — 2026-12-30
+
+### Changed
+
+- `optic-host::ipc_pipe::spawn_crash_watcher`：从 20 ms 轮询改为按租约 PID 持有 `PROCESS_SYNCHRONIZE` 句柄并阻塞在 `WaitForMultipleObjects`（20 ms 超时只用于刷新被监视集合与检查 stop 标志），进程退出立即唤醒回收租约；测试改为在子进程退出后计时并断言 < 10 ms，实测 8 µs / 1.07 ms / 1.06 ms（1 ms 为测试自身轮询粒度）。
+
+### Verification
+
+- 演示窗接入真实推理后重新截图验证：状态行 `OpticParallax e2e 13311 us frames 1124 layer0 (-16.7,-17.5) px` → `OpticParallax e2e 22596 us frames 1360 layer0 (7.7,21.1) px`，层偏移随操作者头部位置移动（真实 `eye_center_filtered_mm`），帧计数约 59 fps。
+- 该次截图时桌面 CPU 占用 90–100%（浏览器与后台进程），关键点帧 e2e 升到 13–23 ms，超过 14 ms p99 预算；空闲机器上同一管线为 6.4 ms p50 / 15 ms max，`--sla 120`（检测帧）2.04 ms 均值。已把 CPU 争用列为已知限制。
+
+### Tests
+
+- 105 项通过（protocol 3、core 44、host 44、client 5、demo 3、audit 6）。
+
 ## v0.1.9 — 2026-12-30
 
 ### Added

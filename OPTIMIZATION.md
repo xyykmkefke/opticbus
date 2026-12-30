@@ -85,11 +85,17 @@ variants measured badly on this CPU:
   reports 60 fps; `--sla` prints the effective fps from the mean interval (60.6 fps measured).
 - Exposure cap at -6 is already active on the test camera.
 
+- Contention: with the desktop at 90-100% CPU (browser + background apps) the landmark-frame e2e
+  rises from ~6 ms to 13-23 ms (observed in the demo status line) and `--probe-models` latencies
+  grow 2-3x. The latency budgets below assume the host is not competing for cores; pinning to
+  P-cores (`ProcessorAffinity = 0xFFFF` on the i9-14900HX) made no difference, so the budget is
+  stated for an otherwise idle machine.
+
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 
 | Item | State | Notes |
 | --- | --- | --- |
-| Crash-reclaim watcher (`OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForSingleObject(0)`) | implemented this round | poll 20 ms; tested with a real child process |
+| Crash-reclaim watcher (`OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForMultipleObjects`) | implemented | keeps a handle per leased PID and blocks on the handle set, so exit wakes it immediately (20 ms timeout only refreshes the set); measured 8 us / 1.07 ms / 1.06 ms after child exit (1 ms = test poll granularity), test asserts < 10 ms |
 | Calibration store (`%LOCALAPPDATA%\OpticBus\calibration.bin`, `OGST` container + CRC32) | implemented this round | keyed by FNV-1a(camera id) ^ EDID hash; tested round-trip |
 | Power notifications (`RegisterSuspendResumeNotification`, `GUID_LIDSWITCH_STATE_CHANGE`) | implemented this round | hidden message window in `main.rs`, `classify_power_broadcast` tested |
 | Tray icon + single-instance exit path | implemented | `tray.rs`: `Shell_NotifyIconW` on its own message-loop thread, tooltip tracks the active modality, right-click menu with status balloon and exit; falls back to headless when the shell is unavailable |

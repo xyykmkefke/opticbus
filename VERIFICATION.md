@@ -152,6 +152,17 @@ Interactive run (host started hidden, demo launched, screen captured after 4 s):
   the transparent window, the 3-layer card drawn, and the status line reading
   `OpticParallax e2e 128 us frames 79 layer0 (0.0,0.0) px` — live telemetry from the host at
   ~60 fps. Parallax offset is zero because no face landmarks are produced without ORT.
+- After the ORT wiring (host + demo launched again, status line captured twice ~4 s apart with
+  the operator in front of the camera):
+  `OpticParallax e2e 13311 us frames 1124 layer0 (-16.7,-17.5) px` then
+  `OpticParallax e2e 22596 us frames 1360 layer0 (7.7,21.1) px`. The layer offset now moves with
+  the operator's head position from real Face Landmarker output (`eye_center_filtered_mm`), and the
+  frame counter advances at ~59 fps (1124 -> 1360 in ~4 s).
+- Caveat: during that capture the desktop was at 90-100% CPU (browser + background apps), so the
+  status line's per-frame e2e was 13-23 ms (landmark frames) — above the 14 ms p99 budget. The same
+  pipeline measured 6.4 ms p50 / 15 ms max on an idle machine (section 5c) and 2.04 ms mean in
+  `--sla 120` (detect frames). The latency budgets hold without heavy CPU contention; under
+  contention the inference share grows 2-3x. Recorded as a known limit.
 
 ## 5. Not verified (and why)
 
@@ -162,10 +173,9 @@ Interactive run (host started hidden, demo launched, screen captured after 4 s):
 | 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry; real landmarks now produced | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe in `--selftest`; the host now publishes real `gaze_raw_rad` / `head_euler_deg` that the calibration session can fit, but a full 5-point on-screen calibration was not performed by a person |
 | Monitor identity in the calibration key | implemented, unverified on real hardware | `display::primary_monitor_hash()` hashes the primary display's interface path (`EnumDisplayDevicesW` + `EDD_GET_DEVICE_INTERFACE_NAME`); the probe returned `None` in this agent session, so the key stays `device_key(camera_name, 0)` here |
 | Total RSS `< 45 MB` | measured, **over** budget | HeadEye sessions + camera: 70.3 MB working set / 58.8 MB private; sessions only 55.3 MB / 56.4 MB (ORT runtime + per-session arenas). See `OPTIMIZATION.md` P2 |
-| Tray icon and layered demo window rendering | compile-verified only | not launched interactively in this session |
-| Crash-reclaim `< 2 ms` end-to-end | watcher wired into `main.rs`, tested with a real child process | poll interval is 20 ms, so detection is bounded by the poll, not yet sub-2 ms |
+| Crash-reclaim `< 2 ms` end-to-end | verified with a real child process | watcher now holds a `PROCESS_SYNCHRONIZE` handle per leased PID and blocks in `WaitForMultipleObjects`, so exit wakes it immediately; test asserts < 10 ms, measured 8 us / 1.07 ms / 1.06 ms after child exit (1 ms is the test's own poll granularity) |
 | Tray icon rendering and click interaction | window + icon registration + exit path verified on this machine | `OpticBusTrayWindow` exists while the host runs, `Shell_NotifyIconW(NIM_ADD)` succeeded, posting `WM_COMMAND` exit shuts the host down; visual appearance and right-click menu were not clicked through by a person |
-| Demo window parallax movement on screen | window, layering and live frame counter verified by screen capture | the host now publishes real `eye_center_filtered_mm` when a face is in view, so the demo offsets move; the moving window itself was not re-captured after the ORT wiring |
+| Demo window parallax movement on screen | verified by screen capture | with the operator in view the status line moved from `layer0 (-16.7,-17.5) px` to `layer0 (7.7,21.1) px` between two captures (section 4); e2e was 13-23 ms under 90-100% CPU load |
 | S0ix / lid-switch notifications | registered on a hidden window in `main.rs`; message classification tested | actual lid switch / sleep not toggled in this session |
 
 ## 5b. Model asset probe

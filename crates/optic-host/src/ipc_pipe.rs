@@ -338,36 +338,75 @@ pub fn serve_pipe(
 
 /// Poll leased PIDs and revoke leases whose process has exited.
 ///
-/// `OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForSingleObject(0)` signals as soon as the process
-/// terminates; the 20 ms poll bounds the detection latency.
+/// The watcher keeps a `PROCESS_SYNCHRONIZE` handle per leased PID and blocks in
+/// `WaitForMultipleObjects`, so a process exit wakes it immediately instead of waiting for a
+/// poll tick. The 20 ms timeout only refreshes the watched set (new or released leases) and
+/// checks the stop flag.
 pub fn spawn_crash_watcher(
     state: Arc<HostState>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
-    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        OpenProcess, WaitForMultipleObjects, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
+    const MAX_WATCHED: usize = 60;
     std::thread::spawn(move || {
+        let mut watched: Vec<(u32, HANDLE)> = Vec::new();
         while !stop.load(Ordering::Relaxed) {
-            for pid in state.leased_pids() {
+            let pids = state.leased_pids();
+            watched.retain(|(pid, handle)| {
+                if pids.contains(pid) {
+                    true
+                } else {
+                    unsafe {
+                        let _ = CloseHandle(*handle);
+                    }
+                    false
+                }
+            });
+            for pid in &pids {
+                if watched.len() >= MAX_WATCHED || watched.iter().any(|(p, _)| p == pid) {
+                    continue;
+                }
                 unsafe {
-                    match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                    match OpenProcess(PROCESS_SYNCHRONIZE, false, *pid) {
                         Ok(handle) => {
-                            let signaled = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
-                            let _ = CloseHandle(handle);
-                            if signaled {
-                                state.on_process_exit(pid);
+                            if WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 {
+                                let _ = CloseHandle(handle);
+                                state.on_process_exit(*pid);
+                            } else {
+                                watched.push((*pid, handle));
                             }
                         }
                         Err(_) => {
                             // Process no longer exists.
-                            state.on_process_exit(pid);
+                            state.on_process_exit(*pid);
                         }
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            if watched.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            let handles: Vec<HANDLE> = watched.iter().map(|(_, h)| *h).collect();
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, 20) };
+            if wait != WAIT_TIMEOUT {
+                let index = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                if index < watched.len() {
+                    let (pid, handle) = watched.remove(index);
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    state.on_process_exit(pid);
+                }
+            }
+        }
+        for (_, handle) in watched {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
         }
     })
 }
@@ -719,16 +758,25 @@ mod tests {
         assert_eq!(resp.status, control_status::OK);
         assert_eq!(st.active_modality(), Modality::Hand);
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let _ = child.wait();
+        let exited = std::time::Instant::now();
+        let deadline = exited + std::time::Duration::from_secs(8);
         while std::time::Instant::now() < deadline && st.active_modality() != Modality::Idle {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        let reclaim_us = exited.elapsed().as_micros();
+        println!("lease reclaimed {reclaim_us} us after child exit");
         assert_eq!(
             st.active_modality(),
             Modality::Idle,
             "lease should be reclaimed after the process exits"
         );
-        let _ = child.wait();
+        // The handle wait wakes on exit, so reclamation lands within a couple of scheduler
+        // quanta rather than on the old 20 ms poll boundary.
+        assert!(
+            reclaim_us < 10_000,
+            "reclaim took {reclaim_us} us, expected < 10 ms"
+        );
         stop.store(true, Ordering::Relaxed);
         let _ = watcher.join();
     }

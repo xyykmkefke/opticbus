@@ -46,7 +46,8 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 1. (done) Five ONNX files in `models/`, `onnxruntime.dll` 1.20.24 beside the exe; `--check-models` all `[ok]`.
 2. (done) `optic-core::ort_backend` wired through `optic-host::pipeline`; layout probing, decoders, geometry, telemetry.
 3. (done) HeadEye / Hand single-frame latency measured: HeadEye ~5.8 ms (over 4 ms), Hand 4.7 / 1.7 ms (under 8 ms).
-4. Next: verify the hand path with a real hand in view; re-capture the demo window with live parallax; full 5-point gaze calibration by a person; memory reduction (shared ORT thread pool / fewer sessions).
+4. (done) Demo window re-captured with live parallax: `layer0 (-16.7,-17.5) -> (7.7,21.1) px` from real landmarks; crash-reclaim watcher now wakes on process handles (8 us-1.07 ms).
+5. Next: verify the hand path with a real hand in view; full 5-point gaze calibration by a person; memory reduction (shared ORT thread pool / fewer sessions); HeadEye 4 ms gap (lite landmarker).
 4. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
    (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
 5. Launch `optic-parallax-demo` against the running host and verify parallax direction on screen.

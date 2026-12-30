@@ -426,7 +426,8 @@ pub const CALIB_MIN_SAMPLES: usize = 5;
 pub const CALIB_RIDGE_LAMBDA: f32 = 1e-3;
 
 const CALIB_MAGIC: [u8; 4] = *b"OGCL";
-const CALIB_FORMAT_VERSION: u16 = 5;
+// v6: HEAD_GAZE_GAIN changed the meaning of the world-gaze features, so v5 fits are stale.
+const CALIB_FORMAT_VERSION: u16 = 6;
 /// Clamped features: `[world_x, world_y, look_x, look_y, blink, squint, brow]`.
 const CALIB_RAW_FEATURES: usize = 7;
 const CALIB_RANGE_FLOATS: usize = CALIB_RAW_FEATURES * 2;

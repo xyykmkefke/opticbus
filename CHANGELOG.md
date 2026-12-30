@@ -2,6 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.21 — 2026-12-30
+
+### Added
+
+- `scripts/install.ps1` / `scripts/uninstall.ps1`：把 `optic-host.exe`、`onnxruntime.dll` 与 5 个模型装到
+  `%LOCALAPPDATA%\OpticBus\app`，建开始菜单快捷方式，`-Autostart` 可选注册 HKCU Run；安装后自动跑
+  `--check-models` 与 `--selftest`。卸载脚本停进程、删 Run 项/快捷方式/安装目录，默认保留
+  `calibration.bin`（`-All` 一并删除）。已在本机实测安装到 `%LOCALAPPDATA%\OpticBus\app`，模型目录与
+  ORT 1.20.24 探测正常、selftest 通过；先在临时目录验证过卸载再安装。
+
+### Changed
+
+- `OGCL` 格式 v5 → v6（136 B 不变）：`HEAD_GAZE_GAIN` 改了世界注视特征的含义，旧 v5 标定记录按版本不符
+  忽略，避免用 k = 1 拟合的权重配 k = 0.5 的特征。
+
 ## v0.1.20 — 2026-12-30
 
 ### Changed

@@ -62,7 +62,7 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
    pointer-grade. See `VERIFICATION.md` 5d.
 8. Gaze calibration line closed after three live rounds (13.7% / 19.9% / 16.6% mean error; final
    model: 8 features, world gaze = eye-in-head + 0.5 x head pose, blink/squint/brow channels,
-   `OGCL` v5 136 B; offline LOTO 9.8% and cross-run 8-10% on run 9). Vertical accuracy is limited by
+   `OGCL` v6 136 B; offline LOTO 9.8% and cross-run 8-10% on run 9). Vertical accuracy is limited by
    the sensor (iris vertical moves ~1 px across the screen), so further gains need IR or an
    appearance network. `--verify` summary filter fixed in 7124983.
 9. (done, v0.1.19) Shared ORT global thread pool + `session.use_env_allocators=1`: HeadEye threads
@@ -71,10 +71,14 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
    unreachable with ONNX Runtime CPU (models-only peak 47.4 MB private, HeadEye 62.4 MB private).
 10. (done, v0.1.20) Dependency gate now walks the normal dependency graph (`cargo tree -e normal`),
    so dev-only crates cannot trip it.
-11. Next: HeadEye 4 ms gap (needs a lite landmarker or an iGPU EP); optional YUY2 AVX2 kernel.
-12. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
+11. (done, v0.1.21) `scripts/install.ps1` / `scripts/uninstall.ps1`: installs host + ORT DLL + models
+   to `%LOCALAPPDATA%\OpticBuspp`, optional `-Autostart` HKCU Run entry, start menu shortcut,
+   verified by `--check-models` + `--selftest` from the installed copy.
+12. Next: HeadEye 4 ms gap (blocked on the landmarker model; threads 4/6/8 all ~4.4 ms); optional
+   YUY2 AVX2 kernel (this camera negotiates NV12, no local benefit).
+13. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
    (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
-13. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
+14. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
 
 ## Risks and fallbacks
 

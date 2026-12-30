@@ -1,0 +1,85 @@
+param(
+    [string]$SourceDir = "",
+    [string]$Dest = "",
+    [switch]$Autostart,
+    [switch]$NoShortcut
+)
+
+$ErrorActionPreference = "Stop"
+
+if ($SourceDir -eq "") { $SourceDir = Split-Path -Parent $PSScriptRoot }
+if ($Dest -eq "") { $Dest = Join-Path $env:LOCALAPPDATA "OpticBus\app" }
+
+$exe = Join-Path $SourceDir "target\release\optic-host.exe"
+if (-not (Test-Path $exe)) {
+    throw "optic-host.exe not found at $exe - run: cargo build --release -p optic-host"
+}
+
+$dll = Join-Path $SourceDir "target\release\onnxruntime.dll"
+if (-not (Test-Path $dll)) { $dll = Join-Path $SourceDir "onnxruntime.dll" }
+if (-not (Test-Path $dll)) {
+    throw "onnxruntime.dll not found next to optic-host.exe or in $SourceDir (see models/README.md)"
+}
+
+$models = Join-Path $SourceDir "models"
+$required = @(
+    "face_detection_yunet_2026may.onnx",
+    "face_landmarker_v2.onnx",
+    "face_blendshapes.onnx",
+    "palm_detection.onnx",
+    "hand_landmarker.onnx"
+)
+foreach ($name in $required) {
+    if (-not (Test-Path (Join-Path $models $name))) {
+        throw "missing model $name in $models (see models/README.md)"
+    }
+}
+
+New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Dest "models") | Out-Null
+
+Copy-Item -Force $exe (Join-Path $Dest "optic-host.exe")
+Copy-Item -Force $dll (Join-Path $Dest "onnxruntime.dll")
+foreach ($name in $required) {
+    Copy-Item -Force (Join-Path $models $name) (Join-Path $Dest "models\$name")
+}
+Write-Output "installed files to $Dest"
+
+$destExe = Join-Path $Dest "optic-host.exe"
+
+if (-not $NoShortcut) {
+    $programs = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+    if (Test-Path $programs) {
+        $lnk = Join-Path $programs "OpticBus.lnk"
+        $shell = New-Object -ComObject WScript.Shell
+        $sc = $shell.CreateShortcut($lnk)
+        $sc.TargetPath = $destExe
+        $sc.WorkingDirectory = $Dest
+        $sc.Description = "OpticBus tray host"
+        $sc.Save()
+        Write-Output "start menu shortcut: $lnk"
+    } else {
+        Write-Output "start menu folder not found, skipped shortcut"
+    }
+}
+
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if ($Autostart) {
+    New-Item -Path $runKey -Force | Out-Null
+    Set-ItemProperty -Path $runKey -Name "OpticBus" -Value "`"$destExe`""
+    Write-Output "autostart enabled (HKCU Run\OpticBus)"
+} else {
+    $existing = $null
+    try { $existing = Get-ItemProperty -Path $runKey -Name "OpticBus" -ErrorAction Stop } catch { }
+    if ($existing) {
+        Write-Output "autostart already registered: $($existing.OpticBus)"
+    } else {
+        Write-Output "autostart not enabled (pass -Autostart to register HKCU Run)"
+    }
+}
+
+& $destExe --check-models
+if ($LASTEXITCODE -ne 0) { throw "installed host failed --check-models" }
+& $destExe --selftest
+if ($LASTEXITCODE -ne 0) { throw "installed host failed --selftest" }
+Write-Output "install ok: $destExe"

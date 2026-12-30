@@ -36,14 +36,15 @@
 | 路径 | 说明 |
 | --- | --- |
 | `crates/optic-protocol` | `#![no_std]` 零依赖冻结 ABI：`TelemetryMailbox`（原子头 + 4 槽 Seqlock）、`VisionTelemetry`、`FaceTelemetry`、`HandTelemetry`、管道控制请求/响应、SDDL 常量；`const` 尺寸断言 + 布局测试锁定偏移 |
-| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 的 NCHW 与 NHWC 路径都有运行时分派的 AVX2 8 像素内核，与标量逐位一致）、`models.rs` 模型资产表与布局探测、`vision.rs` 五个模型输出的纯函数解码器（含 `blendshape_gaze`：eyeLook* 通道合成的注视代理，`blendshape_calib_features`：+ blink/squint/brow 共 5 维标定特征）、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 布局探测 + 4 intra 线程）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影 / 6-DoF PnP 头姿（MediaPipe canonical face 16 点 + LM 迭代）/ 视线角 / 8 特征列归一化岭回归校准（世界注视 = 眼内角 + 头姿，136 B `OGCL` v5 记录，含特征限幅范围）、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
+| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 的 NCHW 与 NHWC 路径都有运行时分派的 AVX2 8 像素内核，与标量逐位一致）、`models.rs` 模型资产表与布局探测、`vision.rs` 五个模型输出的纯函数解码器（含 `blendshape_gaze`：eyeLook* 通道合成的注视代理，`blendshape_calib_features`：+ blink/squint/brow 共 5 维标定特征）、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 布局探测 + 4 intra 线程）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影 / 6-DoF PnP 头姿（MediaPipe canonical face 16 点 + LM 迭代）/ 视线角 / 8 特征列归一化岭回归校准（世界注视 = 眼内角 + 0.5×头姿，136 B `OGCL` v6 记录，含特征限幅范围）、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
 | `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 句柄等待式崩溃回收、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（帧缓冲带 16 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`pipeline.rs` 推理管线（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes；palm → hand landmarker；多脸与 `intruder_alert`）、`main.rs`（`--selftest` / `--frames N` / `--sla N` / `--check-models` / `--probe-models` / `--nv12` / 常驻托盘） |
 | `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器 |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--selftest` 无头校验视差方向与抖动统计 |
 | `apps/optic-gaze-calibrate` | 全屏 9 点（3×3）注视标定窗：头姿稳定性门限（≤1.5°/450 ms）后才采样、每点 6 帧 → 54 样本 → 8 特征拟合；`--verify` 只测不写标定并输出平均/最大误差百分比；`--check` 仅显示实时十字准星；`--selftest` 跑状态机 |
 | `tests/audit_static.rs` | 静态门禁：`cargo tree -e normal` 正常依赖图黑名单、清单依赖、源码禁用 API、PE 导入表与延迟导入扫描（对真实 `optic-host.exe` 生效） |
 | `models/README.md` | 离线模型资产清单（权重与 `onnxruntime.dll` 不入库，见 `.gitignore`） |
-| `scripts/check.sh` | 一键检查：全量测试、像素基准、release 宿主构建与 PE 门禁、宿主/演示 `--selftest` |
+| `scripts/check.sh` | 一键检查：全量测试、像素基准、release 宿主构建与 PE 门禁、宿主/演示/标定 `--selftest` |
+| `scripts/install.ps1` / `uninstall.ps1` | 安装到 `%LOCALAPPDATA%\OpticBus\app`（exe + ORT DLL + 5 个模型）、开始菜单快捷方式、可选 `-Autostart`；卸载保留标定（`-All` 全删） |
 | `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁与基准；Windows 任务跑全量测试、release 构建、PE 门禁与宿主自检 |
 
 ### 工作区文档
@@ -89,6 +90,10 @@ cargo bench -p optic-core
 cargo build --release -p optic-host
 target/release/optic-host.exe --selftest
 
+# 3b. 安装到 %LOCALAPPDATA%\OpticBus\app（exe + onnxruntime.dll + 5 个模型 + 开始菜单快捷方式）
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1            # 加 -Autostart 注册开机自启
+powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1          # 卸载（-All 连标定一起删）
+
 # 4. 模型资产与推理探测（模型不入库，见 models/README.md）
 target/release/optic-host.exe --check-models
 target/release/optic-host.exe --probe-models 60
@@ -124,7 +129,7 @@ bash scripts/check.sh
 ## 验收记录
 
 - `cargo test --workspace`：**117 项通过**（protocol 3、core 49 + PnP 真实关键点回归 1、host 45、client 5、demo 3、gaze-calibrate 5、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 48 项，不带 feature 47 项）。
-- 注视标定实测（1280×720 笔记本摄像头、戴眼镜、`--verify` 9 点，三轮）：平均误差 **13.7% / 19.9% / 16.6%** 屏幕（最大 22.8% / 30.6% / 32.4%）；最终模型为 8 特征世界注视（眼内角 + 0.5×头姿，blink/squint/brow 通道，`OGCL` v5），离线留一目标 CV 最好 9.8%、跨轮 8–10%。垂直是物理短板（虹膜垂直信号被眼睑跟随压扁，轮间幅度差 20–30%），结论是“屏幕区域级”可用，未达指针级，详见 VERIFICATION 5d。
+- 注视标定实测（1280×720 笔记本摄像头、戴眼镜、`--verify` 9 点，三轮）：平均误差 **13.7% / 19.9% / 16.6%** 屏幕（最大 22.8% / 30.6% / 32.4%）；最终模型为 8 特征世界注视（眼内角 + 0.5×头姿，blink/squint/brow 通道，`OGCL` v6），离线留一目标 CV 最好 9.8%、跨轮 8–10%。垂直是物理短板（虹膜垂直信号被眼睑跟随压扁，轮间幅度差 20–30%），结论是“屏幕区域级”可用，未达指针级，详见 VERIFICATION 5d。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实模型推理（ORT 1.20.24 + 5 个 ONNX，`--probe-models 60`）：YuNet 512×288 1.91 ms、Face Landmarker 256×256 4.84 ms、blendshape 0.75 ms、palm 192×192 4.73 ms、hand landmarker 224×224 1.66 ms；HeadEye 单帧约 5.8 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。
 - 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`；默认设备自动曝光（手动 `-6` 时画面平均亮度 Y=20，自动曝光 Y=80 且仍 60.3 fps）；人脸入镜 `--frames 180` 180/180 帧有效遥测；`--sla 120`（含关键点帧）crop 206.9 µs / e2e 7203 µs 均值（p99 11215 µs）/ 60.3 fps，verdict PASS。
@@ -148,12 +153,12 @@ bash scripts/check.sh
 ## 已知限制
 
 - 模型与运行时**不入库**：`models/*.onnx` 与 `onnxruntime.dll` 1.20.x 需按 `models/README.md` 自备（缺失时宿主仍能跑，只发布空遥测）。
-- 推理性能：HeadEye 单帧约 5.8 ms（Face Landmarker 4.84 ms + blendshape 0.75 ms + 裁剪），**超出 4 ms 目标**；Hand 检测帧 4.7 ms、关键点帧 1.7 ms（< 8 ms）。Guard（YuNet）1.9 ms。
-- 内存：HeadEye 三会话 + 相机时工作集 70.3 MB / 私有 58.8 MB，超出 45 MB 草图预算（ORT 运行时 + 每会话约 9–13 MB arena，优化等级 1/2/3 无差别）；空闲托盘宿主仍是 12.8 MB / 3.5 MB。
+- 推理性能：HeadEye 单帧约 5.2 ms（Face Landmarker 4.38 ms + blendshape 0.63 ms + 裁剪），**超出 4 ms 目标**——共享 ORT 线程池后 intra 4/6/8 都卡在 4.4 ms 左右，要进 4 ms 只能换更小的地标模型或上 iGPU EP；Hand 检测帧 4.2 ms、关键点帧 1.3 ms（< 8 ms）。Guard（YuNet）1.7 ms。`--sla 60` 实测 e2e 5.56 ms 均值 / p99 10.26 ms，60/60 有效帧，PASS。
+- 内存：HeadEye 三会话 + 相机时工作集 73.1 MB / 私有 62.4 MB（线程 24），Guard 56.0 / 39.0 MB；只加载模型不开相机（`--probe-models 5`）峰值就 47.7 / 47.4 MB，因此 **45 MB 草图预算在 ONNX Runtime CPU 下不可达**（宿主本体空闲 12.8 MB / 3.5 MB）。
 - 手部链路（palm → hand landmarker）实景双向验证：右手 `right 1 conf 0.537 score 0.949`；左手 `right 0 conf 0.992 score 0.016`、180/180 帧有效，21 点骨架与画面吻合。手快速移动或离开画面时检出会间歇，阈值保持 0.5。
 - 推理时延在桌面 CPU 占用 90–100% 时会涨到 2–3 倍（演示窗状态行实测关键点帧 e2e 13–23 ms），14 ms p99 预算只在机器空闲时成立。
 - 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
-- 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除）；宿主现在会发布真实的 `gaze_raw_rad` / `head_euler_deg`，但完整的 5 点屏幕标定未由人工走一遍。标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
+- 9 点屏幕标定已由真人实景走过三轮（标定 + `--verify`，戴眼镜）：平均误差 13.7% / 19.9% / 16.6% 屏幕，详见 VERIFICATION 5d；精度受传感器限制（普通 720p 摄像头 + 眼镜），是“屏幕区域级”而非指针级。标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
 - 演示窗已通过真实桌面截图验证：透明分层窗口、3 层卡片绘制与实时帧计数；接入 ORT 后层偏移随头部移动（`layer0 (-16.7,-17.5) → (7.7,21.1) px`）。
 - 崩溃回收监视线程改为按租约 PID 持有进程句柄并阻塞等待，进程退出即唤醒回收（实测 8 µs–1.07 ms）。
 
@@ -188,7 +193,10 @@ opticbus/
 ├── AGENT_KICKOFF.md / AGENT_GUARDRAILS.md
 ├── VERIFICATION.md / OPTIMIZATION.md
 ├── models/README.md                 # 离线权重清单（*.onnx / *.dll 不入库）
-├── scripts/check.sh
+├── scripts/
+│   ├── check.sh
+│   ├── install.ps1
+│   └── uninstall.ps1
 ├── src/lib.rs                       # 根包占位，仅承载 tests/
 ├── tests/audit_static.rs
 ├── crates/

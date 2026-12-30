@@ -81,6 +81,7 @@ Origin at the bound display centre, millimetres:
   `world = eye-in-head gaze + head yaw/pitch` (physical composition, never fitted head coefficients);
   fitted once there are ≥ 5 confident samples (column-normalised ridge, λ = 1e-3); every feature is
   clamped to its calibrated range before prediction.
-- Persist as the fixed 136-byte `OGCL` v5 binary record (magic + version + feature count + weights +
-  residual + feature ranges + CRC32),
+- Persist as the fixed 136-byte `OGCL` v6 binary record (magic + version + feature count + weights +
+  residual + feature ranges + CRC32); bump the version whenever the feature definition changes
+  (v6 = `HEAD_GAZE_GAIN = 0.5`).
   not JSON.

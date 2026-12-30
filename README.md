@@ -37,9 +37,9 @@
 | --- | --- |
 | `crates/optic-protocol` | `#![no_std]` 零依赖冻结 ABI：`TelemetryMailbox`（原子头 + 4 槽 Seqlock）、`VisionTelemetry`、`FaceTelemetry`、`HandTelemetry`、管道控制请求/响应、SDDL 常量；`const` 尺寸断言 + 布局测试锁定偏移 |
 | `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 与 YUY2 的 NCHW/NHWC 路径都有运行时分派的 AVX2 8 像素内核，与标量逐位一致，YUY2 内核支持到 2.666× 下采样）、`models.rs` 模型资产表与布局探测、`vision.rs` 五个模型输出的纯函数解码器（含 `blendshape_gaze`：eyeLook* 通道合成的注视代理，`blendshape_calib_features`：+ blink/squint/brow 共 5 维标定特征）、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 布局探测 + 4 intra 线程）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影 / 6-DoF PnP 头姿（MediaPipe canonical face 16 点 + LM 迭代）/ 视线角 / 8 特征列归一化岭回归校准（世界注视 = 眼内角 + 0.5×头姿，136 B `OGCL` v6 记录，含特征限幅范围）、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
-| `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 句柄等待式崩溃回收、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（帧缓冲带 16 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`pipeline.rs` 推理管线（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes；palm → hand landmarker；多脸与 `intruder_alert`）、`main.rs`（`--selftest` / `--frames N` / `--sla N` / `--check-models` / `--probe-models` / `--nv12` / 常驻托盘） |
-| `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器 |
-| `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--selftest` 无头校验视差方向与抖动统计 |
+| `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 句柄等待式崩溃回收、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（帧缓冲带 16 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`pipeline.rs` 推理管线（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes；palm → hand landmarker；多脸与 `intruder_alert`）、`main.rs`（`--selftest` / `--status` / `--frames N` / `--sla N` / `--check-models` / `--probe-models` / `--nv12` / 常驻托盘） |
+| `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器；`examples/minimal_client.rs` 是最小接入示例（acquire → 读遥测 → 心跳 → 释放） |
+| `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--region` 用 `gaze_screen_uv` 高亮 3×3 屏幕区域（6 帧驻留滞回，防边界抖动）；`--selftest` 无头校验视差方向、抖动统计与区域映射/滞回 |
 | `apps/optic-gaze-calibrate` | 全屏 9 点（3×3）注视标定窗：头姿稳定性门限（≤1.5°/450 ms）后才采样、每点 6 帧 → 54 样本 → 8 特征拟合；`--verify` 只测不写标定并输出平均/最大误差百分比；`--check` 仅显示实时十字准星；`--selftest` 跑状态机 |
 | `tests/audit_static.rs` | 静态门禁：`cargo tree -e normal` 正常依赖图黑名单、清单依赖、源码禁用 API、PE 导入表与延迟导入扫描（对真实 `optic-host.exe` 生效） |
 | `models/README.md` | 离线模型资产清单（权重与 `onnxruntime.dll` 不入库，见 `.gitignore`） |
@@ -82,15 +82,16 @@
 ## 快速开始
 
 ```bash
-# 1. 全量测试（117 项）
+# 1. 全量测试（134 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
 cargo bench -p optic-core
 
-# 3. 构建宿主并自检
+# 3. 构建宿主并自检；--status 查询正在运行的宿主（模态/租约/fps/遥测/标志位）
 cargo build --release -p optic-host
 target/release/optic-host.exe --selftest
+target/release/optic-host.exe --status
 
 # 3b. 安装到 %LOCALAPPDATA%\OpticBus\app（exe + onnxruntime.dll + 5 个模型 + 开始菜单快捷方式）
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1            # 加 -Autostart 注册开机自启
@@ -111,9 +112,10 @@ target/release/optic-host.exe --sla 60 --modality hand
 # 5c. 离线回放一帧 NV12（无需相机）：--nv12 PATH W H [N] [--modality hand|guard]
 target/release/optic-host.exe --nv12 frame.nv12 1280 720 60
 
-# 6. 演示窗（需宿主运行）或无头自检
+# 6. 演示窗（需宿主运行）或无头自检；--region 是 3×3 注视区域模式（需先完成标定）
 target/debug/optic-parallax-demo.exe --selftest
 target/debug/optic-parallax-demo.exe
+target/debug/optic-parallax-demo.exe --region
 
 # 6b. 注视标定（需宿主运行）：9 点标定 / 精度验证 / 实时准星检查
 target/debug/optic-gaze-calibrate.exe --selftest
@@ -122,7 +124,10 @@ target/debug/optic-gaze-calibrate.exe --verify
 target/debug/optic-gaze-calibrate.exe --check
 # 诊断：OPTIC_CALIB_LOG=<path> 逐帧轨迹，OPTIC_CALIB_LANDMARKS=<path> 每次采样的 478 关键点
 
-# 7. 一键检查
+# 7. 最小客户端示例（需宿主运行）：租约 → 读遥测 → 释放
+cargo run -p optic-client --example minimal_client
+
+# 8. 一键检查
 bash scripts/check.sh
 ```
 
@@ -130,7 +135,7 @@ bash scripts/check.sh
 
 ## 验收记录
 
-- `cargo test --workspace`：**117 项通过**（protocol 3、core 49 + PnP 真实关键点回归 1、host 45、client 5、demo 3、gaze-calibrate 5、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 48 项，不带 feature 47 项）。
+- `cargo test --workspace`：**134 项通过**（protocol 3、core 54 + PnP 真实关键点回归 1、host 57、client 5、demo 5、gaze-calibrate 5、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 55 项）。
 - 注视标定实测（1280×720 笔记本摄像头、戴眼镜、`--verify` 9 点，四轮有效）：平均误差 **13.7% / 19.9% / 16.6% / 9.9%** 屏幕（最大 22.8% / 30.6% / 32.4% / 23.1%），最终 k=0.5 世界注视模型 **9.9%**；模型为 8 特征世界注视（眼内角 + 0.5×头姿，blink/squint/brow 通道，`OGCL` v6），离线留一目标 CV 9.8–15.8%。垂直是物理短板（虹膜垂直信号被眼睑跟随压扁，轮间幅度差 20–30%），结论是“屏幕区域级”可用，未达指针级，详见 VERIFICATION 5d。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实模型推理（ORT 1.20.24 + 5 个 ONNX，`--probe-models 60`）：YuNet 512×288 1.91 ms、Face Landmarker 256×256 4.84 ms、blendshape 0.75 ms、palm 192×192 4.73 ms、hand landmarker 224×224 1.66 ms；HeadEye 单帧约 5.8 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。

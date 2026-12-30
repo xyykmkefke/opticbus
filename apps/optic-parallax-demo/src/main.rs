@@ -3,7 +3,8 @@
 //!
 //! Modes:
 //!   optic-parallax-demo              run the transparent window
-//!   optic-parallax-demo --selftest   print parallax math + jitter stats and exit
+//!   optic-parallax-demo --region     run the 3x3 gaze-region grid (uses `gaze_screen_uv`)
+//!   optic-parallax-demo --selftest   print parallax math + jitter + region stats and exit
 
 use optic_client::{LeaseGuard, OpticClient, TelemetryReader};
 use optic_protocol::Modality;
@@ -67,12 +68,106 @@ pub fn rms_offset(values: &[[f32; 2]]) -> f32 {
     (sum / values.len() as f32).sqrt()
 }
 
+/// 3x3 screen region index (`row * 3 + col`) for a screen UV in `[0, 1]^2`.
+///
+/// Column 0 is the left third, row 0 the top third; values outside the screen clamp to the
+/// nearest cell and non-finite input maps to the centre cell.
+pub fn region_cell(uv: [f32; 2]) -> usize {
+    let col = |x: f32| -> usize {
+        if !x.is_finite() {
+            return 1;
+        }
+        if x < 1.0 / 3.0 {
+            0
+        } else if x < 2.0 / 3.0 {
+            1
+        } else {
+            2
+        }
+    };
+    let row = |y: f32| -> usize {
+        if !y.is_finite() {
+            return 1;
+        }
+        if y < 1.0 / 3.0 {
+            0
+        } else if y < 2.0 / 3.0 {
+            1
+        } else {
+            2
+        }
+    };
+    row(uv[1].clamp(0.0, 1.0)) * 3 + col(uv[0].clamp(0.0, 1.0))
+}
+
+/// Gaze region tracker with dwell hysteresis: the highlighted cell only changes after the
+/// mapped cell has been observed for `dwell_needed` consecutive updates, so a gaze sitting on a
+/// cell border does not flicker. Missing frames reset the dwell but keep the last cell.
+#[derive(Copy, Clone, Debug)]
+pub struct RegionTracker {
+    cell: Option<usize>,
+    pending: Option<usize>,
+    dwell: u32,
+    dwell_needed: u32,
+}
+
+impl RegionTracker {
+    pub fn new(dwell_needed: u32) -> Self {
+        Self {
+            cell: None,
+            pending: None,
+            dwell: 0,
+            dwell_needed: dwell_needed.max(1),
+        }
+    }
+
+    pub fn cell(&self) -> Option<usize> {
+        self.cell
+    }
+
+    /// Feed one telemetry update; returns the highlighted cell.
+    pub fn update(&mut self, uv: Option<[f32; 2]>) -> Option<usize> {
+        let Some(uv) = uv else {
+            self.pending = None;
+            self.dwell = 0;
+            return self.cell;
+        };
+        let mapped = region_cell(uv);
+        if Some(mapped) == self.cell {
+            self.pending = None;
+            self.dwell = 0;
+            return self.cell;
+        }
+        if self.pending == Some(mapped) {
+            self.dwell += 1;
+        } else {
+            self.pending = Some(mapped);
+            self.dwell = 1;
+        }
+        if self.dwell >= self.dwell_needed {
+            self.cell = Some(mapped);
+            self.pending = None;
+            self.dwell = 0;
+        }
+        self.cell
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DemoMode {
+    Parallax,
+    Region,
+}
+
 struct AppState {
     reader: Option<TelemetryReader>,
     /// HeadEye lease held while the demo runs, so the host keeps publishing frames.
     lease: Option<LeaseGuard<'static>>,
     model: ParallaxModel,
+    mode: DemoMode,
     offsets: [[f32; 2]; 3],
+    region: RegionTracker,
+    gaze_uv: Option<[f32; 2]>,
     last_e2e_us: u32,
     last_ts_us: u64,
     frames: u64,
@@ -97,9 +192,14 @@ impl AppState {
                 self.last_ts_us = t.timestamp_us;
                 self.last_e2e_us = t.e2e_latency_us;
                 self.frames += 1;
-                let eye = t.faces[0].eye_center_filtered_mm;
-                if t.faces[0].valid != 0 {
-                    self.offsets = self.model.offsets(eye);
+                let face = t.faces[0];
+                let valid = face.valid != 0 && face.gaze_screen_uv.iter().all(|v| v.is_finite());
+                if self.mode == DemoMode::Region {
+                    let uv = if valid { Some(face.gaze_screen_uv) } else { None };
+                    self.gaze_uv = uv;
+                    self.region.update(uv);
+                } else if face.valid != 0 {
+                    self.offsets = self.model.offsets(face.eye_center_filtered_mm);
                 }
             } else {
                 self.dropped += 1;
@@ -138,44 +238,85 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 hwnd,
                 GWLP_USERDATA,
             ) as *const AppState;
-            let (offsets, e2e, frames) = if ptr.is_null() {
-                ([[0.0f32; 2]; 3], 0u32, 0u64)
+            let (mode, offsets, e2e, frames, region_cell, gaze_uv) = if ptr.is_null() {
+                (DemoMode::Parallax, [[0.0f32; 2]; 3], 0u32, 0u64, None, None)
             } else {
-                ((*ptr).offsets, (*ptr).last_e2e_us, (*ptr).frames)
+                (
+                    (*ptr).mode,
+                    (*ptr).offsets,
+                    (*ptr).last_e2e_us,
+                    (*ptr).frames,
+                    (*ptr).region.cell(),
+                    (*ptr).gaze_uv,
+                )
             };
 
-            let colors = [0x0033_6699u32, 0x0066_99CC, 0x00CC_6633];
-            for layer in 0..3 {
-                let w = 140 - layer as i32 * 24;
-                let h = 110 - layer as i32 * 16;
-                let cx = WIN_W / 2 + offsets[layer][0].round() as i32;
-                let cy = WIN_H / 2 - 30 + offsets[layer][1].round() as i32;
-                let rect = RECT {
-                    left: cx - w / 2,
-                    top: cy - h / 2,
-                    right: cx + w / 2,
-                    bottom: cy + h / 2,
-                };
-                let brush = CreateSolidBrush(COLORREF(colors[layer]));
-                FillRect(hdc, &rect, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-            }
+            let text = if mode == DemoMode::Region {
+                // 3x3 grid: the highlighted cell follows the calibrated screen UV.
+                let (gx, gy, gw, gh) = (12i32, 10i32, WIN_W - 24, WIN_H - 48);
+                let cw = gw / 3;
+                let ch = gh / 3;
+                for cell in 0..9usize {
+                    let col = (cell % 3) as i32;
+                    let row = (cell / 3) as i32;
+                    let rect = RECT {
+                        left: gx + col * cw + 2,
+                        top: gy + row * ch + 2,
+                        right: gx + (col + 1) * cw - 2,
+                        bottom: gy + (row + 1) * ch - 2,
+                    };
+                    let color = if region_cell == Some(cell) {
+                        0x0033_B5FFu32
+                    } else {
+                        0x0044_3322u32
+                    };
+                    let brush = CreateSolidBrush(COLORREF(color));
+                    FillRect(hdc, &rect, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                }
+                match (region_cell, gaze_uv) {
+                    (Some(cell), Some(uv)) => format!(
+                        "OpticParallax region {} (col {}, row {})  uv ({:.3},{:.3})  e2e {} us  frames {}",
+                        cell,
+                        cell % 3,
+                        cell / 3,
+                        uv[0],
+                        uv[1],
+                        e2e,
+                        frames
+                    ),
+                    _ => format!(
+                        "OpticParallax region - (no gaze yet; calibrate first)  e2e {} us  frames {}",
+                        e2e, frames
+                    ),
+                }
+            } else {
+                let colors = [0x0033_6699u32, 0x0066_99CC, 0x00CC_6633];
+                for layer in 0..3 {
+                    let w = 140 - layer as i32 * 24;
+                    let h = 110 - layer as i32 * 16;
+                    let cx = WIN_W / 2 + offsets[layer][0].round() as i32;
+                    let cy = WIN_H / 2 - 30 + offsets[layer][1].round() as i32;
+                    let rect = RECT {
+                        left: cx - w / 2,
+                        top: cy - h / 2,
+                        right: cx + w / 2,
+                        bottom: cy + h / 2,
+                    };
+                    let brush = CreateSolidBrush(COLORREF(colors[layer]));
+                    FillRect(hdc, &rect, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                }
+                format!(
+                    "OpticParallax  e2e {} us  frames {}  layer0 ({:.1},{:.1}) px",
+                    e2e, frames, offsets[0][0], offsets[0][1]
+                )
+            };
 
             let _ = SetBkMode(hdc, TRANSPARENT);
             let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-            let text = format!(
-                "OpticParallax  e2e {} us  frames {}  layer0 ({:.1},{:.1}) px",
-                e2e, frames, offsets[0][0], offsets[0][1]
-            );
             let wide: Vec<u16> = text.encode_utf16().collect();
-            let mut pos = RECT {
-                left: 12,
-                top: WIN_H - 28,
-                right: WIN_W - 12,
-                bottom: WIN_H - 8,
-            };
-            let _ = TextOutW(hdc, pos.left, pos.top, &wide);
-            let _ = &mut pos;
+            let _ = TextOutW(hdc, 12, WIN_H - 28, &wide);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -187,7 +328,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-fn run_window() -> Result<(), String> {
+fn run_window(mode: DemoMode) -> Result<(), String> {
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
         .map_err(|e| format!("GetModuleHandleW: {e}"))?
         .into();
@@ -203,7 +344,11 @@ fn run_window() -> Result<(), String> {
         return Err("RegisterClassW failed".into());
     }
 
-    let title: Vec<u16> = "OpticParallax Demo\0".encode_utf16().collect();
+    let title: Vec<u16> = if mode == DemoMode::Region {
+        "OpticParallax Gaze Regions\0".encode_utf16().collect()
+    } else {
+        "OpticParallax Demo\0".encode_utf16().collect()
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0),
@@ -242,7 +387,10 @@ fn run_window() -> Result<(), String> {
         reader: TelemetryReader::open().ok(),
         lease,
         model: ParallaxModel::default(),
+        mode,
         offsets: [[0.0; 2]; 3],
+        region: RegionTracker::new(6),
+        gaze_uv: None,
         last_e2e_us: 0,
         last_ts_us: 0,
         frames: 0,
@@ -283,23 +431,57 @@ fn run_selftest() {
     let jitter = rms_offset(&[[0.05, -0.02], [-0.04, 0.03], [0.02, 0.01]]);
     assert!(jitter < 0.1, "jitter {jitter}");
 
+    // Region mapping: corners, centre and out-of-range clamps.
+    assert_eq!(region_cell([0.05, 0.05]), 0);
+    assert_eq!(region_cell([0.5, 0.5]), 4);
+    assert_eq!(region_cell([0.95, 0.95]), 8);
+    assert_eq!(region_cell([0.95, 0.05]), 2);
+    assert_eq!(region_cell([0.05, 0.95]), 6);
+    assert_eq!(region_cell([-2.0, 3.0]), 6);
+    assert_eq!(region_cell([f32::NAN, 0.5]), 4);
+
+    // Hysteresis: a cell must be held for `dwell_needed` frames before it lights up, and a
+    // one-frame excursion onto a border does not switch it.
+    let mut tracker = RegionTracker::new(3);
+    assert_eq!(tracker.update(Some([0.5, 0.5])), None);
+    assert_eq!(tracker.update(Some([0.5, 0.5])), None);
+    assert_eq!(tracker.update(Some([0.5, 0.5])), Some(4));
+    assert_eq!(tracker.update(Some([0.9, 0.9])), Some(4));
+    assert_eq!(tracker.update(Some([0.5, 0.5])), Some(4), "excursion suppressed");
+    assert_eq!(tracker.update(Some([0.9, 0.9])), Some(4));
+    assert_eq!(tracker.update(Some([0.9, 0.9])), Some(4));
+    assert_eq!(tracker.update(Some([0.9, 0.9])), Some(8), "held long enough");
+    assert_eq!(tracker.update(None), Some(8), "missing frame keeps the cell");
+    assert_eq!(tracker.update(Some([0.5, 0.5])), Some(8), "dwell reset by the miss");
+    assert_eq!(tracker.update(Some([0.5, 0.5])), Some(8));
+    assert_eq!(tracker.update(Some([0.5, 0.5])), Some(4));
+
     let reader = TelemetryReader::open().ok();
     println!(
-        "parallax selftest ok: offsets right={:?} up={:?} jitter={:.4}px reader={}",
+        "parallax selftest ok: offsets right={:?} up={:?} jitter={:.4}px region 0/4/8={} reader={}",
         right[2],
         up[2],
         jitter,
+        [region_cell([0.1, 0.1]), region_cell([0.5, 0.5]), region_cell([0.9, 0.9])]
+            .map(|c| c.to_string())
+            .join("/"),
         if reader.is_some() { "connected" } else { "no host" }
     );
     let _ = Instant::now();
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--selftest") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--selftest") {
         run_selftest();
         return;
     }
-    if let Err(e) = run_window() {
+    let mode = if args.iter().any(|a| a == "--region") {
+        DemoMode::Region
+    } else {
+        DemoMode::Parallax
+    };
+    if let Err(e) = run_window(mode) {
         eprintln!("demo failed: {e}");
         std::process::exit(1);
     }
@@ -328,5 +510,31 @@ mod tests {
         assert_eq!(rms_offset(&[]), 0.0);
         let r = rms_offset(&[[0.3, 0.4], [0.3, 0.4]]);
         assert!((r - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn region_cell_maps_grid_and_clamps() {
+        for row in 0..3 {
+            for col in 0..3 {
+                let uv = [(col as f32 + 0.5) / 3.0, (row as f32 + 0.5) / 3.0];
+                assert_eq!(region_cell(uv), row * 3 + col);
+            }
+        }
+        assert_eq!(region_cell([-1.0, -1.0]), 0);
+        assert_eq!(region_cell([2.0, 2.0]), 8);
+        assert_eq!(region_cell([f32::INFINITY, 0.5]), 5);
+    }
+
+    #[test]
+    fn region_tracker_needs_a_held_cell_and_survives_dropouts() {
+        let mut t = RegionTracker::new(2);
+        assert_eq!(t.update(Some([0.5, 0.1])), None);
+        assert_eq!(t.update(Some([0.9, 0.1])), None, "pending reset by a different cell");
+        assert_eq!(t.update(Some([0.9, 0.1])), Some(2));
+        assert_eq!(t.update(Some([0.1, 0.1])), Some(2));
+        assert_eq!(t.update(None), Some(2));
+        assert_eq!(t.update(Some([0.1, 0.1])), Some(2));
+        assert_eq!(t.update(Some([0.1, 0.1])), Some(0));
+        assert_eq!(t.cell(), Some(0));
     }
 }

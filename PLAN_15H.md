@@ -41,9 +41,9 @@
 
 ## 轨道 5 — 产品面小功能（纯离线可测）
 
-- [ ] 5.1 `optic-host --status`：连接已运行宿主，走 `QueryStatus` 管道 op，打印一行状态（模态、租约、fps、有效帧、模型状态）；无宿主时给出明确提示。
-- [ ] 5.2 `optic-parallax-demo --gaze`（或新增 `--region` 模式）：用 `gaze_screen_uv` 高亮 3×3 区域，`--selftest` 校验映射与滞回；README 说明精度预期（区域级）。
-- [ ] 5.3 `examples/minimal_client.rs`（或 `apps/optic-client-example`）：30 行展示 acquire → 读遥测 → 释放；进 README 快速开始。
+- [x] 5.1 `optic-host --status`：`QueryStatus` + 共享内存摘要（模态、租约号、协议版本、标志位、0.5 s 采样 fps、faces/hands/intruder、主脸 valid/conf/gaze uv/e2e、帧时间戳）；无宿主时打印 `not running` 并退出码 1。已实测：无宿主 → 退出 1；托盘宿主空闲 → 打印 Idle/lease none/protocol v1/flags []/no frame published yet。
+- [x] 5.2 `optic-parallax-demo --region`：3×3 网格 + `gaze_screen_uv` 高亮，`RegionTracker` 6 帧驻留滞回、丢帧保留当前格；`--selftest` 与单测覆盖映射（角/中心/越界/NaN/∞）与滞回；真实桌面截图确认渲染；README 注明区域级精度预期（平均误差 ~10%，格子 33%）。
+- [x] 5.3 `crates/optic-client/examples/minimal_client.rs`：连接 → query_status → acquire(HeadEye) → 读 5 帧遥测 + 心跳 → release；无宿主明确提示；已进 README 快速开始第 7 步。
 
 ## 轨道 6 — 打包与 CI（纯离线）
 
@@ -84,3 +84,4 @@
 - 2026-12-30：轨道 2 完成（v0.1.24）——YUY2 AVX2 内核 + 3 个新测试（全量 122 通过）+ 基准；随机测试抓到一个真实的色度窗口回绕 bug（`m[0] > 2.666` 时 `dc = 5` 越界），上限收到 2.666。下一步轨道 3。
 - 2026-12-30：轨道 3 完成（v0.1.25）——`ipc_pipe` 畸形消息 UB 修复 + 12 个鲁棒性测试（host 45 → 57）+ `scripts/soak.ps1` 入库。下一步轨道 4（离线注视模型评估）。
 - 2026-12-30：轨道 4 完成（v0.1.26）——`scripts/eval_gaze.py` + 4 轮 LOTO / 8 组跨轮候选评估；无候选满足采纳规则，模型不改。下一步轨道 5（`--status`、demo 区域模式、最小客户端示例）。
+- 2026-12-30：轨道 5 完成（v0.1.27）——`--status`、`--region`（6 帧滞回 + 截图确认）、`examples/minimal_client.rs`。下一步轨道 6（CI 增项 + 打包脚本）。

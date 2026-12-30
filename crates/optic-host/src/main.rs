@@ -8,6 +8,7 @@
 //!   optic-host --check-models  list the ONNX files and onnxruntime.dll the ORT backend needs
 //!   optic-host --probe-models [N]  load every model through ORT and time N single-frame runs
 //!   optic-host --nv12 PATH W H [N] run the pipeline on a raw NV12 file (no camera)
+//!   optic-host --status        query the running host (pipe QueryStatus + shared mailbox)
 //!
 //! Tray mode shows an icon whose tooltip tracks the active modality; right-click gives a menu
 //! with "显示状态" (balloon) and "退出 OpticBus" (sets the stop flag).
@@ -580,6 +581,128 @@ fn parse_modality(args: &[String]) -> Modality {
     }
 }
 
+/// `--status`: query the running host over the control pipe and the shared mailbox.
+///
+/// Exit code 0 when a host answered, 1 when no host is running or the pipe/shm failed.
+fn run_status() -> i32 {
+    use optic_protocol::status_flags;
+    let pipe_name = PIPE_NAME.trim_end_matches('\0');
+    let client = match PipeClient::connect(pipe_name) {
+        Ok(c) => c,
+        Err(_) => {
+            println!("optic-host: not running (no control pipe {pipe_name})");
+            return 1;
+        }
+    };
+    let req = ControlRequest {
+        magic: OPTIC_MAGIC,
+        op: ControlOp::QueryStatus,
+        modality: Modality::Idle,
+        sample_index: 0,
+        _pad: 0,
+        client_pid: 0,
+        lease_id: 0,
+        target_uv: [0.0; 2],
+        frame_timestamp_us: 0,
+    };
+    let resp = match client.call(&req) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("optic-host: pipe error: {e}");
+            return 1;
+        }
+    };
+    let shm_name = SHM_NAME.trim_end_matches('\0');
+    let mailbox = SharedMailbox::open(shm_name).ok().filter(|m| m.is_initialized());
+    let (version, mb_modality, flags) = mailbox
+        .as_ref()
+        .map(|m| m.status())
+        .unwrap_or((0, 0, 0));
+    let mb_modality = Modality::from_u8(mb_modality).unwrap_or(Modality::Idle);
+    let flag_names: Vec<&str> = [
+        (status_flags::MODALITY_YIELDED, "yielded"),
+        (status_flags::LID_CLOSED, "lid_closed"),
+        (status_flags::CAMERA_RECOVERING, "camera_recovering"),
+        (status_flags::GAZE_CALIBRATED, "gaze_calibrated"),
+    ]
+    .iter()
+    .filter(|(bit, _)| flags & bit != 0)
+    .map(|(_, name)| *name)
+    .collect();
+
+    // Frame rate: poll the newest telemetry timestamp for half a second and divide the number of
+    // distinct frames by the span of their host timestamps.
+    let mut latest = mailbox.as_ref().and_then(|m| m.read_latest());
+    let mut fps = 0.0f64;
+    if let Some(m) = mailbox.as_ref() {
+        let t0 = Instant::now();
+        let mut last_ts = latest.map(|t| t.timestamp_us).unwrap_or(0);
+        let mut first_ts = last_ts;
+        let mut frames = 0u32;
+        while t0.elapsed() < Duration::from_millis(500) {
+            if let Some(t) = m.read_latest() {
+                if t.timestamp_us != last_ts {
+                    if frames == 0 {
+                        first_ts = last_ts;
+                    }
+                    frames += 1;
+                    last_ts = t.timestamp_us;
+                }
+                latest = Some(t);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let span = last_ts.saturating_sub(first_ts) as f64 / 1e6;
+        if frames > 0 && span > 0.0 {
+            fps = frames as f64 / span;
+        }
+    }
+
+    let lease = if resp.lease_id == 0 {
+        "none".to_string()
+    } else {
+        format!("#{}", resp.lease_id)
+    };
+    println!(
+        "optic-host: running | modality {} | lease {lease} | pipe status {} | mailbox modality {} protocol v{version} flags [{}]",
+        modality_name(resp.active_modality),
+        resp.status,
+        modality_name(mb_modality),
+        flag_names.join(","),
+    );
+    match latest {
+        Some(t) => {
+            let face = t.faces[0];
+            println!(
+                "  telemetry: {fps:.1} fps | faces {} (primary valid {}, conf {:.2}, gaze uv ({:.3},{:.3}), e2e {:.1} ms) | hands {} | intruder {} | frame ts {} us",
+                t.face_count,
+                face.valid,
+                face.confidence,
+                face.gaze_screen_uv[0],
+                face.gaze_screen_uv[1],
+                t.e2e_latency_us as f32 / 1000.0,
+                t.hand_count,
+                t.intruder_alert,
+                t.timestamp_us,
+            );
+            if fps < 1.0 {
+                println!("  note: telemetry is not advancing (camera idle, no lease holder, or models missing)");
+            }
+        }
+        None => println!("  telemetry: no frame published yet (camera idle or models missing)"),
+    }
+    0
+}
+
+fn modality_name(m: Modality) -> &'static str {
+    match m {
+        Modality::Idle => "Idle",
+        Modality::Guard => "Guard",
+        Modality::HeadEye => "HeadEye",
+        Modality::Hand => "Hand",
+    }
+}
+
 /// Run the pipeline on a raw NV12 frame file `N` times (offline, no camera or services).
 fn run_nv12(path: &str, width: usize, height: usize, iterations: usize, modality: Modality) -> Result<(), String> {
     let data = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
@@ -743,6 +866,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if args.iter().any(|a| a == "--status") {
+        std::process::exit(run_status());
     }
     let capture_mode = args
         .iter()

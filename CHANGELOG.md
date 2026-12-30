@@ -2,6 +2,29 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.27 — 2026-12-30
+
+### Added
+
+- `optic-host --status`：向正在运行的宿主发 `QueryStatus` 并读共享内存，打印一行状态（模态、租约号、
+  mailbox 协议版本与标志位 yielded/lid_closed/camera_recovering/gaze_calibrated），再打印遥测摘要
+  （0.5 s 采样的 fps、faces/hands/intruder、主脸 valid/conf/gaze uv/e2e、帧时间戳）；宿主未运行时输出
+  `optic-host: not running (no control pipe ...)` 并退出码 1。
+- `optic-parallax-demo --region`：3×3 注视区域网格模式，用 `gaze_screen_uv` 高亮当前格；`RegionTracker`
+  带 6 帧驻留滞回（换格需连续 6 帧映射到同一格，丢帧清空驻留但保留当前格），边界不抖动；无有效人脸时
+  显示“no gaze yet; calibrate first”。`--selftest` 增加区域映射（角/中心/越界钳制/NaN）与滞回断言，
+  单测 +2（demo 3 → 5）。窗口已在真实桌面截图确认渲染。
+- `crates/optic-client/examples/minimal_client.rs`：最小接入示例（连接 → `query_status` → `acquire(HeadEye)`
+  → `TelemetryReader::latest()` 读 5 帧并打印 → `heartbeat` → `release`），无宿主时打印明确提示并退出码 1。
+
+### Verification
+
+- `optic-host --status`：无宿主 → `not running` 退出码 1；宿主托盘模式运行中 → 打印 `running | modality Idle |
+  lease none | pipe status 0 | mailbox modality Idle protocol v1 flags []` 与 `telemetry: no frame published yet`。
+- `optic-parallax-demo --selftest`：`region 0/4/8=0/4/8`；`cargo test -p optic-parallax-demo` 5 项通过；
+  `--region` 窗口截图确认 3×3 网格与状态行。
+- `cargo run -p optic-client --example minimal_client` 编译通过；无宿主时打印 `no optic-host control pipe ...` 退出码 1。
+
 ## v0.1.26 — 2026-12-30
 
 ### Added

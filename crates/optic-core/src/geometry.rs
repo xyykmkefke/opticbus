@@ -475,8 +475,15 @@ pub struct GazeCalibration {
     feat_max: [f32; CALIB_RAW_FEATURES],
 }
 
-/// World gaze `[x, y]` in radians: the eye-in-head angle plus the head orientation, so a head
-/// turn cancels out (turning the head by +θ rotates the eyes by −θ for the same screen point).
+/// Share of the PnP head yaw/pitch applied to the eye-in-head angle. Physically a head turn of
+/// +θ rotates the eyes by −θ (plus ~16% eye-translation parallax), but the PnP yaw itself carries
+/// 1-2 deg run-to-run noise, so the full coefficient overcorrects on some sessions and
+/// undercorrects on others; half of it minimised the error across the measured sessions.
+pub const HEAD_GAZE_GAIN: f32 = 0.5;
+
+/// Head-compensated gaze `[x, y]` in radians: the eye-in-head angle plus [`HEAD_GAZE_GAIN`] times
+/// the head orientation (yaw positive = head to the subject's right, pitch positive = up, the
+/// same signs as [`gaze_angles`]).
 ///
 /// Fitting separate head-pose coefficients does not work with a still head: the stability gate
 /// keeps yaw/pitch within ~1.5 deg during calibration, so the coefficients are unidentifiable
@@ -484,8 +491,8 @@ pub struct GazeCalibration {
 /// shift when the head turned 2.5 deg).
 pub fn world_gaze_rad(gaze_raw_rad: [f32; 2], head_euler_deg: [f32; 3]) -> [f32; 2] {
     [
-        gaze_raw_rad[0] + head_euler_deg[0].to_radians(),
-        gaze_raw_rad[1] + head_euler_deg[1].to_radians(),
+        gaze_raw_rad[0] + HEAD_GAZE_GAIN * head_euler_deg[0].to_radians(),
+        gaze_raw_rad[1] + HEAD_GAZE_GAIN * head_euler_deg[1].to_radians(),
     ]
 }
 
@@ -1068,11 +1075,13 @@ mod tests {
 
     #[test]
     fn world_gaze_cancels_head_turn_and_prediction_clamps_to_the_calibrated_range() {
-        // Turning the head right by θ and the eyes left by θ leaves the world gaze unchanged.
+        // A head turn of +θ moves the head-compensated gaze by HEAD_GAZE_GAIN * θ.
         let theta = 12.0f32.to_radians();
-        let w = world_gaze_rad([-theta, 0.05], [12.0, 0.0, 0.0]);
-        assert!((w[0] - 0.0).abs() < 1e-6, "world={w:?}");
+        let w = world_gaze_rad([0.0, 0.05], [12.0, 0.0, 0.0]);
+        assert!((w[0] - HEAD_GAZE_GAIN * theta).abs() < 1e-6, "world={w:?}");
         assert!((w[1] - 0.05).abs() < 1e-6, "world={w:?}");
+        let cancel = world_gaze_rad([-HEAD_GAZE_GAIN * theta, 0.05], [12.0, 0.0, 0.0]);
+        assert!(cancel[0].abs() < 1e-6, "world={cancel:?}");
 
         let mut samples = Vec::new();
         for &gx in &[-0.25f32, 0.0, 0.25] {

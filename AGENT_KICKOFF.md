@@ -60,13 +60,17 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
    max 22.8% (horizontal 3-12%, vertical systematically 13-19% short: iris vertical moves ~1 px between
    top and bottom rows because the eyelids follow the iris). Usable as a coarse screen-region signal, not
    pointer-grade. See `VERIFICATION.md` 5d.
-8. Next: one live calibration + `--verify` pass by a person with the v5 world-gaze model (the stored
-   v3/v4 calibrations are ignored); memory reduction (shared ORT thread pool / fewer sessions);
-   HeadEye 4 ms gap (lite landmarker); optional YUY2 AVX2 kernel; `cargo tree -e normal` audit
-   check (P2). (`--verify` summary filter fixed in 7124983.)
-9. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
+8. Gaze calibration line closed after three live rounds (13.7% / 19.9% / 16.6% mean error; final
+   model: 8 features, world gaze = eye-in-head + 0.5 x head pose, blink/squint/brow channels,
+   `OGCL` v5 136 B; offline LOTO 9.8% and cross-run 8-10% on run 9). Vertical accuracy is limited by
+   the sensor (iris vertical moves ~1 px across the screen), so further gains need IR or an
+   appearance network. `--verify` summary filter fixed in 7124983.
+9. Next (engineering backlog, no camera needed): memory reduction to the 45 MB budget (shared ORT
+   thread pool / fewer sessions / blendshape MLP without an ORT session); HeadEye 4 ms gap (lite
+   landmarker); optional YUY2 AVX2 kernel; `cargo tree -e normal` audit check (P2).
+10. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
    (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
-10. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
+11. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
 
 ## Risks and fallbacks
 

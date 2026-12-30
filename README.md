@@ -124,7 +124,7 @@ bash scripts/check.sh
 ## 验收记录
 
 - `cargo test --workspace`：**117 项通过**（protocol 3、core 49 + PnP 真实关键点回归 1、host 45、client 5、demo 3、gaze-calibrate 5、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 48 项，不带 feature 47 项）。
-- 注视标定实测（1280×720 笔记本摄像头、戴眼镜、`--verify` 9 点）：**平均误差 13.7% 屏幕、最大 22.8%**（v0.1.15 7 特征模型）；v0.1.17 改为世界注视（眼内角 + 头姿补偿）8 特征后，离线跨轮测试从 14.5% 降到 9–10%，实景待再测一轮。垂直仍是短板（虹膜垂直信号被眼睑跟随压扁），结论是“屏幕区域级”可用，未达指针级，详见 VERIFICATION 5d。
+- 注视标定实测（1280×720 笔记本摄像头、戴眼镜、`--verify` 9 点，三轮）：平均误差 **13.7% / 19.9% / 16.6%** 屏幕（最大 22.8% / 30.6% / 32.4%）；最终模型为 8 特征世界注视（眼内角 + 0.5×头姿，blink/squint/brow 通道，`OGCL` v5），离线留一目标 CV 最好 9.8%、跨轮 8–10%。垂直是物理短板（虹膜垂直信号被眼睑跟随压扁，轮间幅度差 20–30%），结论是“屏幕区域级”可用，未达指针级，详见 VERIFICATION 5d。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实模型推理（ORT 1.20.24 + 5 个 ONNX，`--probe-models 60`）：YuNet 512×288 1.91 ms、Face Landmarker 256×256 4.84 ms、blendshape 0.75 ms、palm 192×192 4.73 ms、hand landmarker 224×224 1.66 ms；HeadEye 单帧约 5.8 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。
 - 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`；默认设备自动曝光（手动 `-6` 时画面平均亮度 Y=20，自动曝光 Y=80 且仍 60.3 fps）；人脸入镜 `--frames 180` 180/180 帧有效遥测；`--sla 120`（含关键点帧）crop 206.9 µs / e2e 7203 µs 均值（p99 11215 µs）/ 60.3 fps，verdict PASS。

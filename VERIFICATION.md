@@ -363,11 +363,26 @@ head within ~1.5 deg while sampling, so those coefficients were unidentifiable (
 13.8/rad) and amplified the 2.6 deg head-pose drift between sessions.
 
 Fix (v0.1.17): world gaze = eye-in-head angle + head orientation (`geometry::world_gaze_rad`),
-fixed physical coefficient 1, 8 features `[1, world_x, world_y, look_x, look_y, blink, squint,
-brow]`, `OGCL` v5 (136 B). Live `--verify` for v5 is pending one calibration pass.
+8 features `[1, world_x, world_y, look_x, look_y, blink, squint, brow]`, `OGCL` v5 (136 B).
+
+Third live round (run 9, world gaze with coefficient 1):
+
+| Stage | Result |
+| --- | --- |
+| Calibration run 9 (54 samples, `COMMIT ok`) | head yaw span 1.3 deg, pitch 2.0 deg; offline LOTO CV 9.8% / target-mean 8.0% / worst target 22.3% (best calibration of the three rounds) |
+| `--verify` with the world-gaze model (k = 1) | **mean 16.6%, max 32.4%**; horizontal -0.03..-0.10 (the +0.09..+0.21 drift of run 8 is gone); vertical still dominant: top row +0.13..+0.32, middle +0.10..+0.22, bottom -0.07..+0.07 |
+| Head pose between runs | calibration yaw ~0.0 deg (span -0.7..+0.6), verify yaw -1.4 deg (span -2.0..-0.8); pitch 3.2 -> 2.2 deg |
+| Offline cross-run sweep over the head-gaze gain k (8 features, blendshapes included) | k=0: 7.9% (max 21.5%); k=0.3: 8.4% (17.9%); k=0.5: 9.5% (17.8%); k=0.7: 11.2% (20.6%); k=0.85: 12.4% (22.7%); k=1.0: 13.6% (24.7%) |
+
+The full physical coefficient (k = 1) helped run 8 (14.5% -> 9.8%) but overcorrected run 9 (7.9% ->
+13.6%): PnP yaw carries 1-2 deg run-to-run noise, so only half of it is applied (`HEAD_GAZE_GAIN =
+0.5`, v0.1.18; live `--verify` for k = 0.5 not yet re-measured).
 
 Verdict: usable as a coarse "which part of the screen" attention signal (horizontal ~1/8 screen,
-vertical ~1/5 screen); not pointer-grade.
+vertical ~1/5 screen); not pointer-grade. Mean error across the three live rounds is 13.7% / 19.9% /
+16.6% - the run-to-run spread is dominated by the vertical signal amplitude and the PnP head-pose
+noise, not by the model. Accuracy work stops here; the remaining levers are sensor-grade (IR camera)
+or an appearance-based gaze network, neither of which fits the current asset budget.
 
 ## 6. Tray host
 

@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.20 — 2026-12-30
+
+### Changed
+
+- 依赖门禁从“扫描 `Cargo.lock` 全文”改为“检查正常依赖图”：`tests/audit_static.rs` 的
+  `audit_normal_dependency_tree_has_no_forbidden_crates` 运行 `cargo tree -e normal --prefix none`
+  （先 `--offline`，冷缓存时回退联网），黑名单不变；dev-only 依赖（例如测试用的 `serde_json`）
+  不会再误触发门禁，而任何进入正常依赖图的禁用 crate 仍会失败。
+
 ## v0.1.19 — 2026-12-30
 
 ### Changed

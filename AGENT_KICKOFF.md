@@ -69,11 +69,12 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
    32 -> 24, landmarker 4.84 -> 4.38 ms, blendshapes 0.75 -> 0.63 ms, HeadEye frame ~5.8 -> ~5.2 ms,
    `--sla 60` e2e 5.56 ms mean / p99 10.26 ms PASS. The 45 MB memory budget is documented as
    unreachable with ONNX Runtime CPU (models-only peak 47.4 MB private, HeadEye 62.4 MB private).
-10. Next: HeadEye 4 ms gap (needs a lite landmarker or an iGPU EP); optional YUY2 AVX2 kernel;
-   `cargo tree -e normal` audit check (P2).
-11. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
+10. (done, v0.1.20) Dependency gate now walks the normal dependency graph (`cargo tree -e normal`),
+   so dev-only crates cannot trip it.
+11. Next: HeadEye 4 ms gap (needs a lite landmarker or an iGPU EP); optional YUY2 AVX2 kernel.
+12. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`
    (`GUID_LIDSWITCH_STATE_CHANGE`) and the `OpenProcess` crash-wait thread are wired into `main.rs`.
-12. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
+13. (done) `optic-parallax-demo` verified on screen against the running host (parallax direction + live `frames`/`e2e`).
 
 ## Risks and fallbacks
 

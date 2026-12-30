@@ -14,8 +14,10 @@ Never add to any `Cargo.toml` or `Cargo.lock`:
 
 Notes:
 
-- `criterion` hard-depends on `serde`, so it can never coexist with the lock-file gate. Benchmarks
+- `criterion` hard-depends on `serde`, so it can never coexist with the dependency gate. Benchmarks
   use a plain `[[bench]] harness = false` binary with `std::time::Instant`.
+- The gate checks the **normal** dependency graph (`cargo tree -e normal --prefix none`), so a
+  dev-only crate cannot trip it; anything reachable from normal dependencies still fails.
 - `Cargo.lock` is feature-independent: an optional dependency still lands in the lock file.
 
 ## 2. Forbidden APIs

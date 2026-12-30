@@ -41,7 +41,7 @@
 | `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器 |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--selftest` 无头校验视差方向与抖动统计 |
 | `apps/optic-gaze-calibrate` | 全屏 9 点（3×3）注视标定窗：头姿稳定性门限（≤1.5°/450 ms）后才采样、每点 6 帧 → 54 样本 → 8 特征拟合；`--verify` 只测不写标定并输出平均/最大误差百分比；`--check` 仅显示实时十字准星；`--selftest` 跑状态机 |
-| `tests/audit_static.rs` | 静态门禁：`Cargo.lock` 黑名单、清单依赖、源码禁用 API、PE 导入表与延迟导入扫描（对真实 `optic-host.exe` 生效） |
+| `tests/audit_static.rs` | 静态门禁：`cargo tree -e normal` 正常依赖图黑名单、清单依赖、源码禁用 API、PE 导入表与延迟导入扫描（对真实 `optic-host.exe` 生效） |
 | `models/README.md` | 离线模型资产清单（权重与 `onnxruntime.dll` 不入库，见 `.gitignore`） |
 | `scripts/check.sh` | 一键检查：全量测试、像素基准、release 宿主构建与 PE 门禁、宿主/演示 `--selftest` |
 | `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁与基准；Windows 任务跑全量测试、release 构建、PE 门禁与宿主自检 |

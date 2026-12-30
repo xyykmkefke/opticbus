@@ -132,8 +132,9 @@ variants measured badly on this CPU:
   MACs, slower in Rust than the 0.63 ms ORT session) or a smaller landmarker.
 - Telemetry slot: 7.36 KB/slot x 4 = 29.4 KB total, writes ~430 KB/s at 60 fps. Only
   `faces[0].blendshapes` is used; shrinking `faces[1..4]` would save 2.5 KB/slot if ABI v2 happens.
-- Audit: add a `cargo tree -e normal` check so dev-only crates cannot trip the lock gate; keep the
-  PE import scan on the release binary (already passing).
+- Audit (done, v0.1.20): the dependency gate now walks the normal dependency graph
+  (`cargo tree -e normal --prefix none`) instead of grepping `Cargo.lock`, so dev-only crates
+  cannot trip it; the PE import scan on the release binary stays.
 
 ## 5. Verification commands
 

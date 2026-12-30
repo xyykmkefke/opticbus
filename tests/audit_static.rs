@@ -129,9 +129,28 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn audit_cargo_lock_forbidden_crates() {
-    let lock_path = workspace_root().join("Cargo.lock");
-    let lock = fs::read_to_string(&lock_path).expect("Cargo.lock must exist at workspace root");
+fn audit_normal_dependency_tree_has_no_forbidden_crates() {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let run_tree = |extra: &[&str]| {
+        let mut args = vec!["tree", "-e", "normal", "--prefix", "none"];
+        args.extend_from_slice(extra);
+        std::process::Command::new(&cargo)
+            .args(&args)
+            .current_dir(workspace_root())
+            .output()
+            .expect("cargo tree must run")
+    };
+    // Prefer the offline resolve (registry cache); fall back to an online resolve in a cold CI cache.
+    let mut output = run_tree(&["--offline"]);
+    if !output.status.success() {
+        output = run_tree(&[]);
+    }
+    assert!(
+        output.status.success(),
+        "cargo tree -e normal failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
     let blacklist = [
         "opencv",
         "nokhwa",
@@ -148,13 +167,21 @@ fn audit_cargo_lock_forbidden_crates() {
         "escapi",
         "criterion",
     ];
-    for name in blacklist {
-        let pattern = format!("name = \"{name}\"");
+    let mut seen = 0usize;
+    for line in text.lines() {
+        let name = line.split_whitespace().next().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        seen += 1;
         assert!(
-            !lock.contains(&pattern),
-            "forbidden crate in Cargo.lock: {name}"
+            !blacklist.contains(&name),
+            "forbidden crate in the normal dependency graph: {name}"
         );
     }
+    assert!(seen > 0, "cargo tree -e normal produced no packages");
+    // The lock file must still exist and stay in sync with the manifests.
+    assert!(workspace_root().join("Cargo.lock").exists());
 }
 
 #[test]

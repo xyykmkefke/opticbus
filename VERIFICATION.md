@@ -346,11 +346,28 @@ Feature measurements on the same recordings (offline, onnxruntime on the dumped 
 - vertical amplitude differs run to run (calibration gy span 0.137 rad vs verify 0.082 rad), which is
   why the linear gain learned in calibration under-predicts the bottom row.
 
+Second live round (run 8, 10-feature model with fitted yaw/pitch terms):
+
+| Stage | Result |
+| --- | --- |
+| Calibration run 8 (54 samples, `COMMIT ok`) | head yaw span only 1.2 deg, pitch 1.8 deg (stability gate keeps the head still) |
+| `--verify` with the 10-feature model | **mean 19.9%, max 30.6%** - worse than run 7 (13.7% / 22.8%) |
+| Offline LOTO CV run 8 | 7 features 20.3%, 10 features 19.4% (run 7: 13.7% / 12.1%) |
+| Head pose between runs | calibration yaw +2.19 deg / pitch +2.87 deg / roll -1.13 deg; verify yaw -0.39 deg / pitch +3.07 deg / roll -3.03 deg |
+| Iris shift caused by the 2.6 deg head yaw change | +0.034 rad in gx (t0..t8), matching the +0.09..+0.21 u error |
+| Cross-run check with only `gx, gy` (fit calib8 -> predict verify3) | raw gaze: mean 14.5% (u error +0.05..+0.16); world gaze `gx + k*yaw`: **k=0.8 -> 9.1%, k=1.0 -> 9.8%, k=1.2 -> 11.4%** (u error within +-0.05) |
+| LOTO CV without fitted head terms (blink/squint/brow kept) | run 7: 12.8% / target-mean 11.3% / worst 20.7%; run 8: 19.0% / 17.6% / 34.9% |
+
+Cause: the 10-feature model fitted free yaw/pitch coefficients, but the stability gate keeps the
+head within ~1.5 deg while sampling, so those coefficients were unidentifiable (pitch weight
+13.8/rad) and amplified the 2.6 deg head-pose drift between sessions.
+
+Fix (v0.1.17): world gaze = eye-in-head angle + head orientation (`geometry::world_gaze_rad`),
+fixed physical coefficient 1, 8 features `[1, world_x, world_y, look_x, look_y, blink, squint,
+brow]`, `OGCL` v5 (136 B). Live `--verify` for v5 is pending one calibration pass.
+
 Verdict: usable as a coarse "which part of the screen" attention signal (horizontal ~1/8 screen,
-vertical ~1/5 screen); not pointer-grade. The model now uses 10 features
-(`[1, gx, gy, look_x, look_y, blink, squint, brow, yaw, pitch]`, `OGCL` v4 168 B); the live
-`--verify` number for the 10-feature model is pending one more calibration pass (the stored v3
-calibration is ignored by v4).
+vertical ~1/5 screen); not pointer-grade.
 
 ## 6. Tray host
 

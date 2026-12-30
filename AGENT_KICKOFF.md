@@ -51,14 +51,17 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 6. (done) Camera exposure default switched to auto: live HeadEye 180/180 valid frames, `--sla 120` PASS with landmark frames (e2e 7.2 ms mean / p99 11.2 ms).
 7. (done) Gaze calibration: 9-point fullscreen flow (`apps/optic-gaze-calibrate`), 6-DoF PnP head pose
    (`geometry::solve_head_pose`, 16-point canonical face + LM, < 0.5 deg vs. reference), blendshape gaze
-   proxy (`vision::blendshape_gaze`), then 10-feature column-normalised ridge with clamped feature
-   ranges (`OGCL` v4, 168 B; `blendshape_calib_features` adds blink/squint/brow: offline LOTO CV
-   13.7% → 12.1%, worst target 24.7% → 19.4%). Real run with glasses: fit RMS 0.121, `--verify` mean error **13.7%** of screen,
+   proxy (`vision::blendshape_gaze`), world gaze = eye-in-head + head orientation, 8-feature
+   column-normalised ridge with clamped feature ranges (`OGCL` v5, 136 B; `blendshape_calib_features`
+   adds blink/squint/brow). Run 7 (7 features) live verify 13.7%; run 8 (10 features with fitted
+   head terms) regressed to 19.9% because the head barely moved during calibration (yaw span 1.2 deg)
+   so the head coefficients were unidentifiable; v0.1.17 replaces them with the physical world-gaze
+   composition (offline cross-run check: 14.5% → 9.8%). Real run with glasses: fit RMS 0.121, `--verify` mean error **13.7%** of screen,
    max 22.8% (horizontal 3-12%, vertical systematically 13-19% short: iris vertical moves ~1 px between
    top and bottom rows because the eyelids follow the iris). Usable as a coarse screen-region signal, not
    pointer-grade. See `VERIFICATION.md` 5d.
-8. Next: one live calibration + `--verify` pass by a person with the 10-feature model (v4 format; the
-   stored v3 calibration is ignored); memory reduction (shared ORT thread pool / fewer sessions);
+8. Next: one live calibration + `--verify` pass by a person with the v5 world-gaze model (the stored
+   v3/v4 calibrations are ignored); memory reduction (shared ORT thread pool / fewer sessions);
    HeadEye 4 ms gap (lite landmarker); optional YUY2 AVX2 kernel; `cargo tree -e normal` audit
    check (P2). (`--verify` summary filter fixed in 7124983.)
 9. (done) `RegisterSuspendResumeNotification`, `RegisterPowerSettingNotification`

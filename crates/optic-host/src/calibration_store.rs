@@ -1,7 +1,7 @@
 //! On-disk calibration store: `%LOCALAPPDATA%\OpticBus\calibration.bin`.
 //!
 //! Container layout (little-endian):
-//! magic "OGST" | version u16 | count u32 | { key u64, OGCL record (168 B) } * count | crc32 u32
+//! magic "OGST" | version u16 | count u32 | { key u64, OGCL record (136 B) } * count | crc32 u32
 
 use optic_core::geometry::{CalibError, GazeCalibration, CALIB_BYTES};
 use std::fs;

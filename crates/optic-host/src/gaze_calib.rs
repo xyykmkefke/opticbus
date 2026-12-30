@@ -252,7 +252,7 @@ mod tests {
             s.submit(i, &f, [0.5 + gx, 0.52]).unwrap();
         }
         let calib = s.commit().expect("fit");
-        assert_eq!(calib.n_features(), 10);
+        assert_eq!(calib.n_features(), 8);
         assert!(s.active().is_some());
         let loaded = CalibrationStore::load(&path).unwrap();
         assert!(loaded.get(key).is_some());

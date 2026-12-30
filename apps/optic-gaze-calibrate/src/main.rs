@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Screen-normalised target positions (u from the left edge, v from the top edge): a 3x3 grid
-/// so the 10-feature fit is over-determined and the residual is a real quality number.
+/// so the 8-feature fit is over-determined and the residual is a real quality number.
 pub const TARGETS: [[f32; 2]; 9] = [
     [0.1, 0.1],
     [0.5, 0.1],
@@ -62,7 +62,7 @@ pub const STABLE_HEAD_DEG: f32 = 1.5;
 pub const STABLE_FALLBACK_MS: u64 = 2500;
 /// Minimum gap between two submitted samples (the host keeps the last frame per slot index).
 pub const SAMPLE_INTERVAL_MS: u64 = 80;
-/// Samples per target; the host fits 10 features once it has 7+ samples, so 6 per target
+/// Samples per target; the host fits 8 features once it has 5+ samples, so 6 per target
 /// averages the per-frame noise instead of interpolating a single noisy frame per dot.
 pub const SAMPLES_PER_TARGET: u32 = 6;
 /// Confidence floor matching the host's `CALIB_MIN_CONFIDENCE`.
@@ -403,6 +403,9 @@ impl AppState {
             if let Some(uv) = self.gaze_uv {
                 self.verify_samples.push((index, target_uv, uv));
                 self.flow.sample_accepted(true);
+                if let Some(t) = self.reader.as_ref().and_then(|r| r.latest()) {
+                    self.log_landmarks(index, target_uv, &t.raw_face_landmarks);
+                }
             } else {
                 self.flow.sample_accepted(false);
             }

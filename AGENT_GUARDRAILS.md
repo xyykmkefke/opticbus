@@ -75,9 +75,10 @@ Origin at the bound display centre, millimetres:
 
 ## 7. Calibration
 
-- Fixed 10-feature affine model `[1, gx, gy, look_x, look_y, blink, squint, brow, yaw, pitch]`
-  fitted once there are ≥ 5 confident samples (column-normalised ridge, λ = 1e-3); every raw
-  feature is clamped to its calibrated range before prediction.
-- Persist as the fixed 168-byte `OGCL` v4 binary record (magic + version + feature count + weights +
-  residual + feature/head ranges + CRC32),
+- Fixed 8-feature affine model `[1, world_x, world_y, look_x, look_y, blink, squint, brow]` where
+  `world = eye-in-head gaze + head yaw/pitch` (physical composition, never fitted head coefficients);
+  fitted once there are ≥ 5 confident samples (column-normalised ridge, λ = 1e-3); every feature is
+  clamped to its calibrated range before prediction.
+- Persist as the fixed 136-byte `OGCL` v5 binary record (magic + version + feature count + weights +
+  residual + feature ranges + CRC32),
   not JSON.

@@ -419,18 +419,18 @@ pub fn gaze_angles(
     Some([sx.asin(), sy.asin()])
 }
 
-// ================= 10-feature ridge-regression screen calibration =================
+// ================= 8-feature ridge-regression screen calibration =================
 
 pub const CALIB_MIN_CONFIDENCE: f32 = 0.5;
 pub const CALIB_MIN_SAMPLES: usize = 5;
 pub const CALIB_RIDGE_LAMBDA: f32 = 1e-3;
 
 const CALIB_MAGIC: [u8; 4] = *b"OGCL";
-const CALIB_FORMAT_VERSION: u16 = 4;
-/// Raw (clamped) features: `[gx, gy, look_x, look_y, blink, squint, brow]`.
+const CALIB_FORMAT_VERSION: u16 = 5;
+/// Clamped features: `[world_x, world_y, look_x, look_y, blink, squint, brow]`.
 const CALIB_RAW_FEATURES: usize = 7;
-const CALIB_RANGE_FLOATS: usize = CALIB_RAW_FEATURES * 2 + 4;
-const CALIB_FEATURES: usize = 10;
+const CALIB_RANGE_FLOATS: usize = CALIB_RAW_FEATURES * 2;
+const CALIB_FEATURES: usize = 8;
 pub const CALIB_BYTES: usize =
     4 + 2 + 2 + CALIB_FEATURES * 2 * 4 + 4 + CALIB_RANGE_FLOATS * 4 + 4;
 
@@ -469,29 +469,37 @@ impl std::error::Error for CalibError {}
 pub struct GazeCalibration {
     weights: [[f32; 2]; CALIB_FEATURES],
     rms_residual: f32,
-    /// Clamp range for the `[gx, gy, look_x, look_y, blink, squint, brow]` features; keeps the
-    /// affine map from extrapolating.
+    /// Clamp range for the `[world_x, world_y, look_x, look_y, blink, squint, brow]` features;
+    /// keeps the affine map from extrapolating.
     feat_min: [f32; CALIB_RAW_FEATURES],
     feat_max: [f32; CALIB_RAW_FEATURES],
-    /// Head `[yaw, pitch]` range in radians seen during calibration.
-    head_min: [f32; 2],
-    head_max: [f32; 2],
 }
 
-/// Feature vector `[1, gx, gy, look_x, look_y, blink, squint, brow, yaw, pitch]`;
-/// `yaw`/`pitch` in radians.
-fn feature_row(gaze: [f32; 2], yaw_pitch: [f32; 2], blend: [f32; 5]) -> [f32; CALIB_FEATURES] {
+/// World gaze `[x, y]` in radians: the eye-in-head angle plus the head orientation, so a head
+/// turn cancels out (turning the head by +θ rotates the eyes by −θ for the same screen point).
+///
+/// Fitting separate head-pose coefficients does not work with a still head: the stability gate
+/// keeps yaw/pitch within ~1.5 deg during calibration, so the coefficients are unidentifiable
+/// and amplify any head-pose drift between sessions (measured: 13.8/rad pitch weight, +0.2 uv
+/// shift when the head turned 2.5 deg).
+pub fn world_gaze_rad(gaze_raw_rad: [f32; 2], head_euler_deg: [f32; 3]) -> [f32; 2] {
+    [
+        gaze_raw_rad[0] + head_euler_deg[0].to_radians(),
+        gaze_raw_rad[1] + head_euler_deg[1].to_radians(),
+    ]
+}
+
+/// Feature vector `[1, world_x, world_y, look_x, look_y, blink, squint, brow]`.
+fn feature_row(world: [f32; 2], blend: [f32; 5]) -> [f32; CALIB_FEATURES] {
     [
         1.0,
-        gaze[0],
-        gaze[1],
+        world[0],
+        world[1],
         blend[0],
         blend[1],
         blend[2],
         blend[3],
         blend[4],
-        yaw_pitch[0],
-        yaw_pitch[1],
     ]
 }
 
@@ -546,10 +554,10 @@ fn solve_ridge(
 
 impl GazeCalibration {
     /// Fit `W = (X^T X + lambda I)^-1 X^T Y` in column-normalised coordinates over the
-    /// 10 features `[1, gx, gy, look_x, look_y, blink, squint, brow, yaw, pitch]`.
+    /// 8 features `[1, world_x, world_y, look_x, look_y, blink, squint, brow]`.
     ///
     /// Ridge is applied to the unit-diagonal Gram matrix: the raw columns differ by orders of
-    /// magnitude (bias 1, gaze ~0.1 rad, head ~0.1 rad), so an unscaled `lambda I` would
+    /// magnitude (bias 1, gaze ~0.1 rad, blendshapes ~0.3), so an unscaled `lambda I` would
     /// shrink the small-variance columns toward zero and throw the fit away.
     pub fn fit(samples: &[CalibrationSample]) -> Result<Self, CalibError> {
         let good: Vec<&CalibrationSample> = samples
@@ -574,28 +582,19 @@ impl GazeCalibration {
 
         let mut feat_min = [f32::INFINITY; CALIB_RAW_FEATURES];
         let mut feat_max = [f32::NEG_INFINITY; CALIB_RAW_FEATURES];
-        let mut head_min = [f32::INFINITY; 2];
-        let mut head_max = [f32::NEG_INFINITY; 2];
         let mut xtx = [[0.0f32; CALIB_FEATURES]; CALIB_FEATURES];
         let mut xty = [[0.0f32; 2]; CALIB_FEATURES];
         for s in &good {
-            let yaw_pitch = [
-                s.head_euler_deg[0].to_radians(),
-                s.head_euler_deg[1].to_radians(),
-            ];
+            let world = world_gaze_rad(s.gaze_raw_rad, s.head_euler_deg);
             let mut raw = [0.0f32; CALIB_RAW_FEATURES];
-            raw[0] = s.gaze_raw_rad[0];
-            raw[1] = s.gaze_raw_rad[1];
+            raw[0] = world[0];
+            raw[1] = world[1];
             raw[2..].copy_from_slice(&s.blend_gaze);
             for k in 0..CALIB_RAW_FEATURES {
                 feat_min[k] = feat_min[k].min(raw[k]);
                 feat_max[k] = feat_max[k].max(raw[k]);
             }
-            for k in 0..2 {
-                head_min[k] = head_min[k].min(yaw_pitch[k]);
-                head_max[k] = head_max[k].max(yaw_pitch[k]);
-            }
-            let f = feature_row(s.gaze_raw_rad, yaw_pitch, s.blend_gaze);
+            let f = feature_row(world, s.blend_gaze);
             for i in 0..p {
                 for j in 0..p {
                     xtx[i][j] += f[i] * f[j];
@@ -631,8 +630,6 @@ impl GazeCalibration {
             rms_residual: 0.0,
             feat_min,
             feat_max,
-            head_min,
-            head_max,
         };
 
         let mut sum = 0.0f64;
@@ -658,34 +655,22 @@ impl GazeCalibration {
         &self.weights
     }
 
-    /// Head `[yaw, pitch]` range in radians covered by the calibration samples.
-    pub fn head_range_rad(&self) -> [[f32; 2]; 2] {
-        [self.head_min, self.head_max]
-    }
-
     pub fn predict_unclamped(
         &self,
         gaze_raw_rad: [f32; 2],
         head_euler_deg: [f32; 3],
         blend_gaze: [f32; 5],
     ) -> [f32; 2] {
-        let gaze = [
-            gaze_raw_rad[0].clamp(self.feat_min[0], self.feat_max[0]),
-            gaze_raw_rad[1].clamp(self.feat_min[1], self.feat_max[1]),
+        let world_raw = world_gaze_rad(gaze_raw_rad, head_euler_deg);
+        let world = [
+            world_raw[0].clamp(self.feat_min[0], self.feat_max[0]),
+            world_raw[1].clamp(self.feat_min[1], self.feat_max[1]),
         ];
         let mut blend = [0.0f32; 5];
         for k in 0..5 {
             blend[k] = blend_gaze[k].clamp(self.feat_min[2 + k], self.feat_max[2 + k]);
         }
-        let yaw_pitch = [
-            head_euler_deg[0]
-                .to_radians()
-                .clamp(self.head_min[0], self.head_max[0]),
-            head_euler_deg[1]
-                .to_radians()
-                .clamp(self.head_min[1], self.head_max[1]),
-        ];
-        let f = feature_row(gaze, yaw_pitch, blend);
+        let f = feature_row(world, blend);
         let mut out = [0.0f32; 2];
         for i in 0..CALIB_FEATURES {
             out[0] += f[i] * self.weights[i][0];
@@ -719,13 +704,7 @@ impl GazeCalibration {
         }
         out[off..off + 4].copy_from_slice(&self.rms_residual.to_le_bytes());
         off += 4;
-        for v in self
-            .feat_min
-            .iter()
-            .chain(self.feat_max.iter())
-            .chain(self.head_min.iter())
-            .chain(self.head_max.iter())
-        {
+        for v in self.feat_min.iter().chain(self.feat_max.iter()) {
             out[off..off + 4].copy_from_slice(&v.to_le_bytes());
             off += 4;
         }
@@ -793,17 +772,11 @@ impl GazeCalibration {
             feat_min[k] = ranges[k];
             feat_max[k] = ranges[CALIB_RAW_FEATURES + k];
         }
-        let h = CALIB_RAW_FEATURES * 2;
-        if ranges[h] > ranges[h + 2] || ranges[h + 1] > ranges[h + 3] {
-            return Err(CalibError::BadFormat("inverted range"));
-        }
         Ok(Self {
             weights,
             rms_residual,
             feat_min,
             feat_max,
-            head_min: [ranges[h], ranges[h + 1]],
-            head_max: [ranges[h + 2], ranges[h + 3]],
         })
     }
 }
@@ -982,10 +955,8 @@ mod tests {
             [0.1, 0.2],
             [-0.08, 0.06],
             [0.12, -0.05],
-            [0.2, 0.0],
-            [0.0, 0.2],
         ];
-        let f = feature_row(gaze, [head[0].to_radians(), head[1].to_radians()], blend);
+        let f = feature_row(world_gaze_rad(gaze, head), blend);
         let mut uv = [0.0f32; 2];
         for i in 0..CALIB_FEATURES {
             uv[0] += f[i] * w[i][0];
@@ -1025,7 +996,7 @@ mod tests {
             }
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        assert_eq!(calib.n_features(), 10);
+        assert_eq!(calib.n_features(), 8);
         assert!(calib.rms_residual() < 0.01, "rms={}", calib.rms_residual());
 
         let probe_gaze = [0.1, -0.12];
@@ -1045,7 +1016,7 @@ mod tests {
                 sample(g, [0.0; 3], [0.1 * i as f32 - 0.2, 0.0, 0.1, 0.2, 0.3])
             })
             .collect();
-        assert_eq!(GazeCalibration::fit(&good).unwrap().n_features(), 10);
+        assert_eq!(GazeCalibration::fit(&good).unwrap().n_features(), 8);
 
         let four: Vec<_> = good.iter().take(4).copied().collect();
         assert!(matches!(
@@ -1056,7 +1027,7 @@ mod tests {
 
     #[test]
     fn five_point_fit_recovers_an_affine_map_without_ridge_bias() {
-        // 5 targets x 6 frames, exactly on a 10-feature affine map: the normalised ridge must
+        // 5 targets x 6 frames, exactly on an 8-feature affine map: the normalised ridge must
         // not bias the fit away from the data.
         let targets = [[0.1f32, 0.1], [0.9, 0.1], [0.5, 0.5], [0.1, 0.9], [0.9, 0.9]];
         let mut samples = Vec::new();
@@ -1079,7 +1050,7 @@ mod tests {
             }
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        assert_eq!(calib.n_features(), 10);
+        assert_eq!(calib.n_features(), 8);
         assert!(
             calib.rms_residual() < 0.01,
             "exact affine data must fit, rms={}",
@@ -1096,7 +1067,13 @@ mod tests {
     }
 
     #[test]
-    fn prediction_clamps_head_pose_and_features_to_the_calibrated_range() {
+    fn world_gaze_cancels_head_turn_and_prediction_clamps_to_the_calibrated_range() {
+        // Turning the head right by θ and the eyes left by θ leaves the world gaze unchanged.
+        let theta = 12.0f32.to_radians();
+        let w = world_gaze_rad([-theta, 0.05], [12.0, 0.0, 0.0]);
+        assert!((w[0] - 0.0).abs() < 1e-6, "world={w:?}");
+        assert!((w[1] - 0.05).abs() < 1e-6, "world={w:?}");
+
         let mut samples = Vec::new();
         for &gx in &[-0.25f32, 0.0, 0.25] {
             for &gy in &[-0.25f32, 0.0, 0.25] {
@@ -1107,10 +1084,9 @@ mod tests {
             }
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        let [lo, hi] = calib.head_range_rad();
-        assert!(lo[0] <= -5.0f32.to_radians() + 1e-3 && hi[0] >= 5.0f32.to_radians() - 1e-3);
         let edge_blend = [0.375, 0.3, 0.45, 0.55, 0.525];
-        let at_edge = calib.predict_unclamped([0.25, -0.25], [5.0, -5.0, 0.0], edge_blend);
+        // gx 0.25 + yaw 20 deg = 0.599 rad, at the top of the calibrated world-gaze range.
+        let at_edge = calib.predict_unclamped([0.25, -0.25], [20.0, -20.0, 0.0], edge_blend);
         let far = calib.predict_unclamped([0.9, -0.9], [45.0, -40.0, 0.0], [3.0, 3.0, 3.0, 3.0, 3.0]);
         assert_eq!(at_edge, far, "features must clamp to the calibrated range");
     }
@@ -1135,7 +1111,7 @@ mod tests {
             });
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        assert_eq!(calib.n_features(), 10);
+        assert_eq!(calib.n_features(), 8);
         assert!(calib.rms_residual() < 0.05, "rms={}", calib.rms_residual());
     }
 
@@ -1154,7 +1130,7 @@ mod tests {
         let calib = GazeCalibration::fit(&samples).unwrap();
         let bytes = calib.to_bytes();
         assert_eq!(bytes.len(), CALIB_BYTES);
-        assert_eq!(CALIB_BYTES, 168);
+        assert_eq!(CALIB_BYTES, 136);
         let back = GazeCalibration::from_bytes(&bytes).unwrap();
         assert_eq!(back.n_features(), calib.n_features());
         assert_eq!(back.weights, calib.weights);

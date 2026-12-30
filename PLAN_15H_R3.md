@@ -69,6 +69,12 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - [x] 8.8 `gaze_calib` / `pipeline` 补 4 项测试（重启保留已提交标定、非有限输入与越界目标、`set_key` 切换、无路径 commit；`camera_model` 偏移与 fx）→ 测试 155 → 159。
 - [x] 8.9 文档与发布 v1.1.2：CHANGELOG v1.1.2、RELEASE_NOTES v1.1.2、VERIFICATION §8.5/§8.8/§8.9、README 迭代记录、重新出包 `dist/OpticBus-v1.1.2.zip`（sha256 `3390303abc4c4fd5d2d46595ac42f0706c6db4564e874823599efd4bcf4fbd67`，`Get-FileHash` 复核）、标签 `v1.1.2`。
 
+## 轨道 9 — 第三轮追加 2（v1.1.3）
+
+- [x] 9.1 `scripts/eval_gaze.py --selftest`（仅 numpy：`region_of` 9 目标 + 边界/越界/非有限、岭回归 `fit`/`predict` + 限幅、区域命中 6/9 与 9/9）；Linux CI 建 venv 装 numpy 运行（此前只 `ast.parse`）。
+- [x] 9.2 README 目录树与仓库实际结构对齐；`AGENT_KICKOFF.md` 增加第三轮状态（文档位置、实测数字、测试 159）。
+- [x] 9.3 文档与发布 v1.1.3：CHANGELOG v1.1.3、RELEASE_NOTES v1.1.3、VERIFICATION §8.10、重新出包 `dist/OpticBus-v1.1.3.zip`、标签 `v1.1.3`。
+
 ## 执行顺序与时间预算（累计 ~15 h）
 
 | 时段 | 任务 |
@@ -92,3 +98,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 6 完成（v1.1.0）——文档/守卫/发布说明、`dist/OpticBus-v1.1.0.zip`（sha256 6647ab28…cb166d，`Get-FileHash` 复核）、标签 `v1.1.0` 已推送。剩余仅轨道 7 `[live]`（等用户在场）。
 - 2026-12-31：轨道 8 完成（v1.1.1）——PnP LM 阈值 1e-5（几何阶段 2.0 µs / 最坏 5.2 µs，回放不变）、`eval_gaze.py` 矩阵模式、CI 断言、4000 帧离线浸泡、重新出包并打标签 v1.1.1。
 - 2026-12-31：轨道 8 追加完成（v1.1.2）——`--adopt-check`（全部 reject）、空闲托盘宿主 `--status --json` 实测、`gaze_calib`/`pipeline` 4 项测试（155 → 159）、重新出包并打标签 v1.1.2。
+- 2026-12-31：轨道 9 完成（v1.1.3）——`eval_gaze.py --selftest` 进 Linux CI（venv + numpy）、README 目录树、AGENT_KICKOFF 第三轮状态；重新出包并打标签 v1.1.3。

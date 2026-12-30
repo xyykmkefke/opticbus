@@ -21,8 +21,12 @@ jobs:
         run: cargo check -p optic-core --features ort-backend
       - name: Pixel and geometry benchmarks (geometry budget is asserted in the bench)
         run: cargo bench -p optic-core
-      - name: Python tool syntax
-        run: python3 -c "import ast; ast.parse(open('scripts/eval_gaze.py', encoding='utf-8').read()); print('eval_gaze.py parses')"
+      - name: Python tool syntax and self-test
+        run: |
+          python3 -c "import ast; ast.parse(open('scripts/eval_gaze.py', encoding='utf-8').read()); print('eval_gaze.py parses')"
+          python3 -m venv /tmp/evalvenv
+          /tmp/evalvenv/bin/pip install --quiet numpy
+          /tmp/evalvenv/bin/python scripts/eval_gaze.py --selftest
 
   windows:
     name: full workspace (Windows)

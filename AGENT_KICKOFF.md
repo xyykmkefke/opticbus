@@ -108,3 +108,24 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 | No camera / camera busy | `camera_mf` exposes enumeration + negotiation as functions; capture loop is exercised only when a device is present |
 | GUI session restrictions for the tray/demo | tray and demo compile; headless `--selftest` covers the logic paths |
 | crates.io unreachable | protocol/core/client/audit have zero external dependencies; only host/demo need `windows` |
+
+## Round 3 state (v1.1.3, 2026-12-31)
+
+Round 3 (`PLAN_15H_R3.md`) is complete except for the `[live]` items that need the user in front of
+the camera. Where things live:
+
+- `PLAN_15H_R3.md` — round-3 tracks 1–6 and the follow-up track 8, each with the commands and
+  numbers; track 7 lists the live items (3-minute soak, `--verify` with the region summary, a
+  YUY2-only live camera).
+- `AGENT_GUARDRAILS.md` section 8 — the round-3 rules (YUY2 as a first-class capture format with a
+  2.666x AVX2 downscale cap and 32 B frame slack, non-finite values never crossing a module
+  boundary, raw-byte pipe decoding, model-adoption rule, verify region reporting, geometry budget,
+  hand-written `--status --json`).
+- `VERIFICATION.md` sections 2b, 5f (region hits), and 8 (round 3) — clippy 0, YUY2 replay
+  comparison, decoder/filter/pipe hardening, geometry benchmark (2.0 us/frame, budget 20 us),
+  region-hit matrix (same-session 9/9, 6/8 cross-session pairs >= 8/9), headless replay soak
+  (4000 frames, flat 53.4-53.6 MB), live idle-host `--status --json`.
+- `OPTIMIZATION.md` P0-4 — PnP LM convergence threshold sweep and the resulting 9.1 -> 5.2 us
+  worst-case improvement.
+- Tests: 159 (`cargo test --workspace`), clippy clean, both CI jobs green; release package
+  `dist/OpticBus-v1.1.3.zip` with a `.sha256` sidecar.

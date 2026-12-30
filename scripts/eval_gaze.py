@@ -28,6 +28,7 @@ Usage:
   python scripts/eval_gaze.py --matrix-calib calib_lm7.txt calib_lm8.txt calib_lm9.txt calib_lm11.txt \
                               --matrix-verify verify_lm4.txt verify_lm6.txt   (cross-session matrix)
   python scripts/eval_gaze.py --matrix-calib ... --matrix-verify ... --adopt-check  (+ adoption rule table)
+  python scripts/eval_gaze.py --selftest        (numpy only: region mapping, ridge fit/predict, region hits)
 
 Requires numpy and onnxruntime (only for the blendshape model).
 """
@@ -687,6 +688,51 @@ def adopt_check(cal_runs, ver_runs, lam):
     print("  (deltas are target-mean error vs the baseline; a candidate needs >= 2 runs better and 0 pairs worse)")
 
 
+def selftest():
+    """Numpy-only checks of the region mapping and the ridge fit/predict (no models, no dumps)."""
+    targets = [(0.1 + 0.4 * (i % 3), 0.1 + 0.4 * (i // 3)) for i in range(9)]
+    for i, (u, v) in enumerate(targets):
+        assert region_of(u, v) == i, (i, region_of(u, v))
+    assert region_of(0.0, 0.0) == 0 and region_of(1.0, 1.0) == 8
+    assert region_of(-0.5, 2.0) == 6
+    assert region_of(float("nan"), 0.5) == 3
+    assert region_of(0.5, float("inf")) == 1
+    assert region_of(1.0 / 3.0, 0.5) == 4 and region_of(0.333, 0.5) == 3
+
+    rng = np.random.default_rng(7)
+    n = 60
+    X = np.column_stack([np.ones(n), rng.normal(size=(n, 3))])
+    W = np.array([[0.5, 0.4], [0.1, -0.05], [0.08, 0.02], [-0.03, 0.07]])
+    Y = X @ W
+    w, lo, hi = fit(X, Y, lam=1e-6)
+    pred = predict(w, lo, hi, X)
+    assert np.allclose(pred, Y, atol=1e-4), float(np.abs(pred - Y).max())
+    assert np.all((pred >= 0.0) & (pred <= 1.0))
+    far = X[:1].copy()
+    far[0, 1:] = [lo[0] - 5.0, hi[1] + 5.0, hi[2] + 1.0]
+    clamped = predict(w, lo, hi, far)
+    ref = predict(w, lo, hi, np.array([[1.0, lo[0], hi[1], hi[2]]]))
+    assert np.allclose(clamped, ref), (clamped, ref)
+
+    T = np.repeat(np.arange(9), 6)
+    U = np.array([targets[t][0] for t in T])
+    V = np.array([targets[t][1] for t in T])
+    pu = U + 0.02
+    pv = V - 0.01
+    pv[T >= 6] = V[T >= 6] - 0.4
+    hits, total = target_region_hits(T, U, V, pu, pv)
+    assert (hits, total) == (6, 9), (hits, total)
+    per = [
+        (t, (U[T == t][0], V[T == t][0]), (float(pu[T == t].mean()), float(pv[T == t].mean())), 0.0)
+        for t in range(9)
+    ]
+    assert per_target_hits(per) == (6, 9)
+    perfect = [(t, targets[t], targets[t], 0.0) for t in range(9)]
+    assert per_target_hits(perfect) == (9, 9)
+    assert region_tag(6, 9) == "region hits 6/9"
+    print("eval_gaze selftest ok: region_of 9 targets + edges, ridge fit/predict + clamp, region hits 6/9 and 9/9")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calib", nargs="+", metavar=("LM", "TRACE"), help="calibration landmark dump + optional trace")
@@ -698,7 +744,11 @@ def main():
     ap.add_argument("--matrix-calib", nargs="+", default=None, help="calibration landmark dumps for the cross-session matrix")
     ap.add_argument("--matrix-verify", nargs="+", default=None, help="verify landmark dumps for the cross-session matrix")
     ap.add_argument("--adopt-check", action="store_true", help="apply the model-adoption rule to every candidate on the matrix")
+    ap.add_argument("--selftest", action="store_true", help="numpy-only self-test of the region mapping and ridge fit")
     args = ap.parse_args()
+    if args.selftest:
+        selftest()
+        return
     if not args.calib and not args.verify and not (args.matrix_calib and args.matrix_verify):
         ap.error("pass --calib and/or --verify, or --matrix-calib with --matrix-verify")
 

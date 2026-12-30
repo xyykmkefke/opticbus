@@ -1,6 +1,6 @@
-# OpticBus v1.1.2 发布说明
+# OpticBus v1.1.3 发布说明
 
-2026-12-31 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。第三轮发布，汇总 v0.1.30–v0.1.34、v1.1.1、v1.1.2。
+2026-12-31 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。第三轮发布，汇总 v0.1.30–v0.1.34、v1.1.1、v1.1.2、v1.1.3。
 
 ## 本轮变化（相对 v1.0.0）
 
@@ -77,6 +77,6 @@
 
 ## 校验
 
-`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.2.zip` 并在旁边写入 `OpticBus-v1.1.2.zip.sha256`
-（`<sha256>  OpticBus-v1.1.2.zip`）；重新校验：`certutil -hashfile OpticBus-v1.1.2.zip SHA256`
-或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.2.zip`。
+`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.3.zip` 并在旁边写入 `OpticBus-v1.1.3.zip.sha256`
+（`<sha256>  OpticBus-v1.1.3.zip`）；重新校验：`certutil -hashfile OpticBus-v1.1.3.zip SHA256`
+或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.3.zip`。

@@ -2,6 +2,24 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.3 — 2026-12-31
+
+### Added
+
+- `scripts/eval_gaze.py --selftest`（仅 numpy，无需模型/dump）：`region_of` 9 目标 + 边界/越界/非有限输入、
+  岭回归 `fit`/`predict` 还原已知线性映射 + 特征限幅 + [0,1] 输出限幅、`target_region_hits` /
+  `per_target_hits` 的 6/9 与 9/9 用例；Linux CI 建 venv 装 numpy 并运行它（此前只做语法检查）。
+
+### Changed
+
+- 文档：README 目录树与仓库实际结构对齐（脚本、基准、计划文件、发布说明）；`AGENT_KICKOFF.md` 增加第三轮状态
+  一节（各文档位置、实测数字、测试数 159）。
+
+### Verification
+
+- `python scripts/eval_gaze.py --selftest` 输出 `eval_gaze selftest ok: ...`；`cargo test --workspace` 159 项通过；
+  `cargo clippy --workspace --all-targets -- -D warnings` 退出 0。
+
 ## v1.1.2 — 2026-12-31
 
 ### Added

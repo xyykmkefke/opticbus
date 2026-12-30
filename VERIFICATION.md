@@ -786,3 +786,11 @@ panel top edge) and fx ~ 790 px for 1280x720 at 78 deg HFOV.
   the recorded dumps; the live readout needs the user in front of the camera).
 - 3-minute soak of the v1.1.0 build (`scripts/soak.ps1`).
 - A YUY2-only live camera.
+
+### 8.10 Python tool self-test in CI (v1.1.3)
+
+`scripts/eval_gaze.py --selftest` runs a numpy-only check (no models, no dumps): `region_of` on the
+9 targets plus edge / out-of-range / non-finite inputs, ridge `fit`/`predict` recovering a known
+linear map with feature clamping and [0, 1] output clamping, and `target_region_hits` /
+`per_target_hits` on synthetic 6/9 and 9/9 cases. The Linux CI job creates a venv, installs numpy
+and runs it, so the Python evaluation math is executed in CI instead of only syntax-checked.

@@ -48,7 +48,7 @@
 | `scripts/package.ps1` | 发布打包：release 构建 → 全量测试 + PE 审计门禁 + 宿主自检 → 组装 `dist/OpticBus-v<ver>/`（exe + onnxruntime.dll + 5 个模型 + 脚本 + 文档）→ zip + SHA-256（`-OutDir -Version -SkipBuild -SkipTests -NoZip`） |
 | `scripts/eval_gaze.py` | 离线注视模型评估（Python + numpy + onnxruntime）：从标定/验证 dump 复算宿主同款特征（虹膜角 + 16 点 PnP 头姿 + blendshape + 8 特征岭回归），输出留一目标 CV、跨轮误差、候选特征集 / k / λ 扫描，每行带 3×3 区域命中 `region hits h/9`；`--matrix-calib ... --matrix-verify ...` 打印跨会话矩阵（误差 + 区域命中），`--adopt-check` 按采纳规则逐个候选给出判定；用于模型回归评估 |
 | `scripts/install.ps1` / `uninstall.ps1` | 安装到 `%LOCALAPPDATA%\OpticBus\app`（exe + ORT DLL + 5 个模型）、开始菜单快捷方式、可选 `-Autostart`；卸载保留标定（`-All` 全删） |
-| `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁、ORT feature 编译、像素基准与 `eval_gaze.py` 语法检查；Windows 任务跑全量测试、release 构建、PE 门禁、宿主 `--selftest`/`--status`、演示与标定 `--selftest`、`install.ps1` 冒烟（桩资产 + 临时目录） |
+| `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁、ORT feature 编译、像素与几何基准、`eval_gaze.py` 语法检查与 `--selftest`（venv + numpy）；Windows 任务跑全量测试、release 构建、PE 门禁、宿主 `--selftest`/`--status`、演示与标定 `--selftest`、`install.ps1` 冒烟（桩资产 + 临时目录） |
 
 ### 工作区文档
 
@@ -259,6 +259,7 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v1.1.3 | 2026-12-31 | `eval_gaze.py --selftest`（仅 numpy：区域映射、岭回归拟合/预测与限幅、区域命中）并进 Linux CI（venv + numpy）；README 目录树与 AGENT_KICKOFF 第三轮状态更新 |
 | v1.1.2 | 2026-12-31 | `eval_gaze.py --adopt-check`（矩阵上逐候选采纳判定，全部 reject）；空闲托盘宿主实测 `--status --json`（`{"running":true,...}`，退出码 0，托盘退出码 0）；`gaze_calib` / `pipeline` 4 项新测试（155 → 159） |
 | v1.1.1 | 2026-12-31 | PnP LM 收敛阈值 1e-9 → 1e-5（每帧几何阶段 2.34 → 2.0 µs，最坏 9.1 → 5.2 µs，回放输出逐位不变）；`eval_gaze.py` 跨会话矩阵模式（误差 + 区域命中）；CI 校验 `--status --json` 与 `region_hits=9/9`；4000 帧离线回放浸泡（工作集 53.4 → 53.6 MB） |
 | v1.1.0 | 2026-12-31 | 第三轮发布（汇总 v0.1.30–v0.1.34）：YUY2 相机端到端、clippy 0 并进 CI、解码/滤波/管道 NaN 加固与 12 项边界测试、几何管线基准（2.34 µs/帧）、`--status --json`、`--verify` 3×3 区域命中统计、`eval_gaze.py` 区域列、`wait_for_frame` |
@@ -288,23 +289,26 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 ```text
 opticbus/
 ├── Cargo.toml / Cargo.lock          # workspace + opticbus-audit 根包
-├── LICENSE / README.md / CHANGELOG.md
-├── .github/workflows/ci.yml
-├── .gitignore / .gitattributes / .editorconfig
+├── LICENSE / README.md / CHANGELOG.md / RELEASE_NOTES.md
+├── PLAN_15H.md / PLAN_15H_R3.md     # 第一/二轮与第三轮自主工作计划与状态日志
 ├── AGENT_KICKOFF.md / AGENT_GUARDRAILS.md
 ├── VERIFICATION.md / OPTIMIZATION.md
+├── .github/workflows/ci.yml
+├── .gitignore / .gitattributes / .editorconfig
 ├── models/README.md                 # 离线权重清单（*.onnx / *.dll 不入库）
 ├── scripts/
-│   ├── check.sh
-│   ├── install.ps1
-│   └── uninstall.ps1
+│   ├── check.sh                     # 一键门禁：测试 + 基准 + release 宿主 + PE 门禁 + 三个 selftest
+│   ├── install.ps1 / uninstall.ps1
+│   ├── soak.ps1                     # 3 分钟实景浸泡（--sla + 内存/线程采样）
+│   ├── eval_gaze.py                 # 离线注视模型评估（CV / 跨会话矩阵 / 采纳规则 / --selftest）
+│   └── package.ps1                  # 发布打包（zip + sha256）
 ├── src/lib.rs                       # 根包占位，仅承载 tests/
-├── tests/audit_static.rs
+├── tests/audit_static.rs            # 禁用依赖 / 禁用 API / PE 导入表门禁
 ├── crates/
-│   ├── optic-protocol/
-│   ├── optic-core/
-│   ├── optic-host/
-│   └── optic-client/
+│   ├── optic-protocol/              # no_std 冻结协议
+│   ├── optic-core/                  # 纯算力内核 + benches/{pixel_pipeline,geometry_pipeline}.rs
+│   ├── optic-host/                  # 单实例托盘宿主 + IPC + 采集 + 管线
+│   └── optic-client/                # 租约守卫 + 遥测读取器 + examples/minimal_client.rs
 └── apps/
     ├── optic-parallax-demo/
     └── optic-gaze-calibrate/

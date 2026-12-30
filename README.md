@@ -22,7 +22,7 @@
 | 项目名 | OpticBus |
 | 版本 | v0.1.1（发布标签 `v0.1.1`；基线 `v0.1.0`） |
 | 仓库位置 | 本目录即仓库根目录（Cargo workspace 根） |
-| 远端 | `origin` → `https://github.com/xyykmkefke/opticbus.git`（private） |
+| 远端 | `origin` → `https://github.com/xyykmkefke/opticbus.git`（public） |
 | 状态 | M1 纯算力内核、M2 宿主 IPC 与采集、M4 客户端 SDK 与视差演示已完成并实测；ORT 推理后端待离线模型资产就位 |
 | 交付形态 | Rust workspace（`optic-protocol` / `optic-core` / `optic-host` / `optic-client` / `optic-parallax-demo`）；纯本地运行，零网络符号 |
 | 平台 | Windows x86_64（`windows` 0.58）；`optic-protocol` / `optic-core` / 静态门禁可跨平台检查 |

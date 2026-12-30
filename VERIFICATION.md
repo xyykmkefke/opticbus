@@ -1,7 +1,7 @@
 # OpticBus Verification Report
 
-All results below were produced on this machine (`windows-laptop`, i9-14900HX, Windows x86_64,
-rustc 1.100.1) on 2026-12-30. Nothing here is copied from a design document.
+All results below were produced on a Windows x86_64 laptop (i9-14900HX, rustc 1.100.1)
+on 2026-12-30. Nothing here is copied from a design document.
 
 ## 1. Test suite
 

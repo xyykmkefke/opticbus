@@ -393,6 +393,23 @@ vertical ~1/5 screen); not pointer-grade. Mean error across the three valid live
 noise, not by the model. Accuracy work stops here; the remaining levers are sensor-grade (IR camera)
 or an appearance-based gaze network, neither of which fits the current asset budget.
 
+## 5e. Three-minute soak (HeadEye, 10800 frames)
+
+Command: `optic-host.exe --sla 10800` with a 5 s sampler on the process (`soak_head.csv`).
+
+| Metric | Result |
+| --- | --- |
+| Frames / telemetry | 10800 frames, 10772 valid telemetry (99.7%), 858 detect + 9942 landmark frames |
+| Frame rate | 60.0 fps effective over 185.7 s, no camera drop, no crash |
+| Memory | 73.6 MB WS / 63.9 MB private at 5 s -> 73.7 / 63.7 MB at 180 s (peak 75.1 / 65.1); flat, no leak |
+| Threads | 22-29 (shared ORT pool + camera/MF threads) |
+| Latency under desktop load | crop mean 410.7 us (p99 1208), e2e mean 10.01 ms / p99 15.26 ms, interval p50 14.6 ms -> **SLA verdict FAIL** (gate: crop <= 400 us, e2e < 10 ms mean / < 14 ms p99) |
+| Same host, idle 60-frame run | crop mean 179.8 us, e2e mean 5.56 ms / p99 10.26 ms -> PASS |
+
+The gate is a load-sensitive budget: on an idle machine HeadEye e2e is 5.6 ms mean, while with the
+desktop busy (browser + Capy UI + the sampler) the same binary measures 10.0 ms mean and trips the
+gate. Recorded as-is; the soak's purpose was leak/stability evidence, which is clean.
+
 ## 6. Tray host
 
 Commands:

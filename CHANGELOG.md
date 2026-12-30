@@ -2,6 +2,29 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.28 — 2026-12-30
+
+### Added
+
+- `scripts/package.ps1`：发布打包。读 `CHANGELOG.md` 最新版本号（或 `-Version`），`cargo build --release -p optic-host`
+  → `cargo test --workspace` + `cargo test -p opticbus-audit`（PE 门禁）+ `optic-host --selftest`（`-SkipTests`
+  可跳过）→ 组装 `dist/OpticBus-v<ver>/`：`optic-host.exe`、`onnxruntime.dll`、5 个模型 + `models/README.md`、
+  `scripts/{install.ps1,uninstall.ps1,soak.ps1,check.sh,eval_gaze.py}`、`README/CHANGELOG/VERIFICATION/OPTIMIZATION/LICENSE`
+  → `Compress-Archive` 生成 zip 并写 `<zip>.sha256`（`<hash>  <name>.zip`）。缺模型或 DLL 时提前报错；
+  `-OutDir`、`-NoZip` 可调。纯 ASCII，cargo 不在 PATH 时自动找 `%USERPROFILE%\.cargo\bin\cargo.exe`。
+- CI（`.github/workflows/ci.yml`）：
+  - Linux 任务新增 `eval_gaze.py` 语法检查（`ast.parse`）；
+  - Windows 任务新增 `--status` 无宿主退出码 1 检查、`optic-parallax-demo --selftest` 与
+    `optic-gaze-calibrate --selftest`、`scripts/install.ps1 -Dest $env:TEMP\optic-install -NoShortcut`
+    冒烟（用桩 DLL/模型文件，校验安装后的文件并清理临时目录）。
+
+### Verification
+
+- `scripts/package.ps1 -SkipTests`：18 个文件 / 26.2 MB → `dist/OpticBus-v0.1.27.zip` 12.9 MB，
+  sha256 `82676fd8…a850` 与重新 `Get-FileHash` 一致；zip 条目列表核对（exe、dll、5 模型、5 脚本、5 文档）。
+- 安装冒烟在本地真实资产上跑通（`install ok` + 安装后 `--check-models`/`--selftest` 通过）。
+- `.github/workflows/ci.yml` 通过 YAML 解析（core 7 步 / windows 11 步）。
+
 ## v0.1.27 — 2026-12-30
 
 ### Added

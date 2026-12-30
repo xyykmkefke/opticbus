@@ -19,6 +19,8 @@ jobs:
         run: cargo check -p optic-core --features ort-backend
       - name: Pixel pipeline benchmark
         run: cargo bench -p optic-core
+      - name: Python tool syntax
+        run: python3 -c "import ast; ast.parse(open('scripts/eval_gaze.py', encoding='utf-8').read()); print('eval_gaze.py parses')"
 
   windows:
     name: full workspace (Windows)
@@ -37,3 +39,31 @@ jobs:
         run: cargo test -p opticbus-audit
       - name: Host selftest
         run: .\target\release\optic-host.exe --selftest
+      - name: Status mode without a running host
+        run: |
+          .\target\release\optic-host.exe --status
+          if ($LASTEXITCODE -ne 1) { throw "--status must exit 1 when no host is running" }
+      - name: Demo and gaze-calibrate selftests
+        run: |
+          cargo build -p optic-parallax-demo -p optic-gaze-calibrate
+          .\target\debug\optic-parallax-demo.exe --selftest
+          if ($LASTEXITCODE -ne 0) { throw "demo selftest failed" }
+          .\target\debug\optic-gaze-calibrate.exe --selftest
+          if ($LASTEXITCODE -ne 0) { throw "gaze-calibrate selftest failed" }
+      - name: Installer smoke test (stub assets, temp destination)
+        run: |
+          New-Item -ItemType Directory -Force -Path models | Out-Null
+          $models = @("face_detection_yunet_2026may.onnx", "face_landmarker_v2.onnx", "face_blendshapes.onnx", "palm_detection.onnx", "hand_landmarker.onnx")
+          foreach ($n in $models) {
+            if (-not (Test-Path (Join-Path "models" $n))) { Set-Content -Path (Join-Path "models" $n) -Value "stub" -NoNewline }
+          }
+          if (-not (Test-Path "target\release\onnxruntime.dll")) { Set-Content -Path "target\release\onnxruntime.dll" -Value "stub" -NoNewline }
+          $dest = Join-Path $env:TEMP "optic-install"
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Dest $dest -NoShortcut
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed" }
+          $expect = @("optic-host.exe", "onnxruntime.dll", "models\face_blendshapes.onnx", "models\hand_landmarker.onnx")
+          foreach ($n in $expect) {
+            if (-not (Test-Path (Join-Path $dest $n))) { throw "missing installed file $n" }
+          }
+          Remove-Item -Recurse -Force $dest
+          Write-Output "installer smoke ok"

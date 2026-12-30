@@ -45,9 +45,10 @@
 | `models/README.md` | 离线模型资产清单（权重与 `onnxruntime.dll` 不入库，见 `.gitignore`） |
 | `scripts/check.sh` | 一键检查：全量测试、像素基准、release 宿主构建与 PE 门禁、宿主/演示/标定 `--selftest` |
 | `scripts/soak.ps1` | 浸泡测试：跑 `optic-host --sla N` 并按间隔采样工作集/私有内存/线程数写 CSV，结束时打印漂移与 SLA verdict（`-Frames -IntervalSec -Modality -Csv -RequirePass`，会打开真实相机） |
+| `scripts/package.ps1` | 发布打包：release 构建 → 全量测试 + PE 审计门禁 + 宿主自检 → 组装 `dist/OpticBus-v<ver>/`（exe + onnxruntime.dll + 5 个模型 + 脚本 + 文档）→ zip + SHA-256（`-OutDir -Version -SkipBuild -SkipTests -NoZip`） |
 | `scripts/eval_gaze.py` | 离线注视模型评估（Python + numpy + onnxruntime）：从标定/验证 dump 复算宿主同款特征（虹膜角 + 16 点 PnP 头姿 + blendshape + 8 特征岭回归），输出留一目标 CV、跨轮误差、候选特征集 / k / λ 扫描；用于模型回归评估 |
 | `scripts/install.ps1` / `uninstall.ps1` | 安装到 `%LOCALAPPDATA%\OpticBus\app`（exe + ORT DLL + 5 个模型）、开始菜单快捷方式、可选 `-Autostart`；卸载保留标定（`-All` 全删） |
-| `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁与基准；Windows 任务跑全量测试、release 构建、PE 门禁与宿主自检 |
+| `.github/workflows/ci.yml` | Linux 任务跑协议/内核/审计门禁、ORT feature 编译、像素基准与 `eval_gaze.py` 语法检查；Windows 任务跑全量测试、release 构建、PE 门禁、宿主 `--selftest`/`--status`、演示与标定 `--selftest`、`install.ps1` 冒烟（桩资产 + 临时目录） |
 
 ### 工作区文档
 

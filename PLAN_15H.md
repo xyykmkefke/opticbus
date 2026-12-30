@@ -47,9 +47,9 @@
 
 ## 轨道 6 — 打包与 CI（纯离线）
 
-- [ ] 6.1 CI（`.github/workflows/ci.yml`）Windows job 增加：`optic-gaze-calibrate --selftest`、`scripts/install.ps1 -Dest $env:TEMP\optic-install -NoShortcut` 冒烟 + 清理；Linux job 跑 `cargo test -p opticbus-audit`（已含 `cargo tree -e normal`）。
-- [ ] 6.2 `scripts/package.ps1`：release 构建 → 门禁 → 打 zip（exe + dll + models + scripts + README/CHANGELOG/VERIFICATION），输出 sha256。
-- [ ] 6.3 `git tag v1.0.0` + 发布说明（汇总四轮实景、浸泡、性能/内存数字与已知限制）——所有轨道收尾后执行。
+- [x] 6.1 CI（`.github/workflows/ci.yml`）：Linux job 已有 `cargo test -p opticbus-audit`（含 `cargo tree -e normal`），新增 `eval_gaze.py` 语法检查；Windows job 新增 `--status` 无宿主退出码 1 检查、demo + gaze-calibrate `--selftest`、`scripts/install.ps1 -Dest $env:TEMP\optic-install -NoShortcut` 冒烟（桩资产 + 校验安装文件 + 清理）。YAML 解析通过；安装冒烟已本地实跑。
+- [x] 6.2 `scripts/package.ps1`：版本取 CHANGELOG 最新标题 → release 构建 → 全量测试 + PE 门禁 + 宿主自检 → 组装 `dist/OpticBus-v<ver>/`（exe、dll、5 模型、5 脚本、5 文档）→ zip + `<zip>.sha256`；实测 18 文件 26.2 MB → 12.9 MB zip，sha256 复核一致；`dist/` 已进 .gitignore。
+- [ ] 6.3 `git tag v1.0.0` + 发布说明（汇总四轮实景、浸泡、性能/内存数字与已知限制）——所有轨道收尾后执行（轨道 7 之后）。
 
 ## 轨道 7 — 文档（纯离线）
 
@@ -85,3 +85,4 @@
 - 2026-12-30：轨道 3 完成（v0.1.25）——`ipc_pipe` 畸形消息 UB 修复 + 12 个鲁棒性测试（host 45 → 57）+ `scripts/soak.ps1` 入库。下一步轨道 4（离线注视模型评估）。
 - 2026-12-30：轨道 4 完成（v0.1.26）——`scripts/eval_gaze.py` + 4 轮 LOTO / 8 组跨轮候选评估；无候选满足采纳规则，模型不改。下一步轨道 5（`--status`、demo 区域模式、最小客户端示例）。
 - 2026-12-30：轨道 5 完成（v0.1.27）——`--status`、`--region`（6 帧滞回 + 截图确认）、`examples/minimal_client.rs`。下一步轨道 6（CI 增项 + 打包脚本）。
+- 2026-12-30：轨道 6 完成（v0.1.28）——CI 增项（Linux 语法检查 / Windows `--status`、demo+标定 selftest、install 冒烟）+ `scripts/package.ps1`（zip 12.9 MB + sha256 已复核）。6.3 的 v1.0.0 标签留到轨道 7 之后。

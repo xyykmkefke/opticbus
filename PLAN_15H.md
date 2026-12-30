@@ -1,0 +1,82 @@
+# OpticBus 自主工作计划 — 15 小时（第二轮）
+
+目标：在已完成的 v1.0 功能面上，把剩下的“规格未达标项”和“工程硬化项”尽量往前推。
+所有任务都可离线完成（不依赖用户在场）；需要实景确认的项目标为 `[live]`，等用户说开始再做。
+状态标记：`[ ]` 待做 · `[~]` 进行中 · `[x]` 完成 · `[!]` 受阻/放弃（记录原因）。
+
+## 轨道 1 — HeadEye 4 ms：地标模型量化（最高优先级）
+
+当前：Face Landmarker fp32 4.38 ms + blendshape 0.63 ms + 裁剪 0.2 ms ≈ 5.2 ms（目标 < 4 ms）。
+线程 4/6/8 都试过，地标模型恒为 4.4 ms → 算力问题，只能换数值格式或换模型。
+
+- [ ] 1.1 `onnxruntime.quantization.quantize_dynamic` 量化 `face_landmarker_v2.onnx` → int8（QInt8 / QUInt8 两种，MatMul/Conv/Gemm），产出到 `~/.capy/work/`，不动仓库里的模型。
+- [ ] 1.2 延迟：`optic-host --probe-models 60` 对比 fp32 / int8（把 int8 临时替换 `models/face_landmarker_v2.onnx` 测，测完恢复）。
+- [ ] 1.3 精度（离线）：
+  - `--nv12 exp_auto.nv12 1280 720` 重放同一帧，比较 fp32 与 int8 的 `euler_deg` / `gaze_rad` / `uv` / `blendshape_max`（阈值：角度差 < 1°、gaze 差 < 0.02 rad）；
+  - `cargo test -p optic-core` 的 PnP 真实关键点回归（5 组 fixture，容差 0.5°）——若 fixture 用的是 dump 的关键点则不经过模型，另用 run-11 的 478 关键点做 blendshape/几何一致性检查；
+  - 多帧重放（`--nv12 ... 20`）逐帧比较。
+- [ ] 1.4 决策：延迟 < 3.2 ms 且精度过阈值 → 接入为可选资产 `face_landmarker_int8.onnx`（模型表探测优先 int8、缺文件回退 fp32，`--probe-models` 标注），写测试 + 文档 + `[live]` 实景确认清单；否则记录负面结果（延迟/精度数字）到 OPTIMIZATION.md 并关闭该方向。
+- [ ] 1.5 附带：试 fp16 转换（`onnxconverter_common.float16` 若可用）对比；记录结论。
+
+## 轨道 2 — YUY2 AVX2 裁剪内核（规格补齐，纯离线）
+
+当前只有 NV12 的 AVX2 内核；YUY2（Y0 U Y1 V）走标量回退（本机相机协商 NV12，但部分 UVC 相机只出 YUY2）。
+
+- [ ] 2.1 `pixel.rs`：`crop_affine_yuy2_avx2`，与 NV12 内核同结构（16 字节窗口 + `vpshufb` + i32 双线性 + BT.601），NCHW/NHWC 两种布局。
+- [ ] 2.2 与标量逐位一致的随机化测试（≥200 组随机变换/尺寸），前置条件（monotone、窗口余量）与 NV12 相同。
+- [ ] 2.3 `benches/pixel_pipeline.rs` 增加 YUY2 基准行；README/OPTIMIZATION 记录实测 µs。
+
+## 轨道 3 — 鲁棒性测试（纯离线）
+
+- [ ] 3.1 `ipc_pipe`：畸形/截断/超长消息、未知 op、错误长度头、零长度 payload 的健壮性测试（宿主不得 panic，返回错误响应）。
+- [ ] 3.2 `lease`：同优先级抢占、快速 acquire/release 抖动（1000 次）、三客户端竞争、崩溃回收竞态。
+- [ ] 3.3 `calibration_store`：损坏/截断/超长/重复键/版本不符文件的行为测试；原子写（临时文件 + rename）确认。
+- [ ] 3.4 `scripts/soak.ps1`：把浸泡脚本入库（参数化帧数/输出 CSV），文档化用法与判读方法。
+
+## 轨道 4 — 注视标定模型离线评估（纯离线，模型改动需 `[live]` 确认）
+
+- [ ] 4.1 `scripts/eval_gaze.py`（或 `tools/`）：输入任意两轮 dump（`calib_lmN.txt` + trace），复算特征、8 特征岭回归、留一目标 CV、跨轮误差、k 扫描、特征集对比，输出表格；用于回归评估。
+- [ ] 4.2 在第 7/8/9/11 轮数据上评估候选改进：二次项（world_x²、world_y²）、u/v 分开特征集、λ 扫描、按轴限幅；只采纳在两轮以上一致改善且不劣化的改动。
+- [ ] 4.3 若采纳：改 `geometry.rs`（OGCL 版本 +1）、补测试、写文档，列入 `[live]` 待验证。
+
+## 轨道 5 — 产品面小功能（纯离线可测）
+
+- [ ] 5.1 `optic-host --status`：连接已运行宿主，走 `QueryStatus` 管道 op，打印一行状态（模态、租约、fps、有效帧、模型状态）；无宿主时给出明确提示。
+- [ ] 5.2 `optic-parallax-demo --gaze`（或新增 `--region` 模式）：用 `gaze_screen_uv` 高亮 3×3 区域，`--selftest` 校验映射与滞回；README 说明精度预期（区域级）。
+- [ ] 5.3 `examples/minimal_client.rs`（或 `apps/optic-client-example`）：30 行展示 acquire → 读遥测 → 释放；进 README 快速开始。
+
+## 轨道 6 — 打包与 CI（纯离线）
+
+- [ ] 6.1 CI（`.github/workflows/ci.yml`）Windows job 增加：`optic-gaze-calibrate --selftest`、`scripts/install.ps1 -Dest $env:TEMP\optic-install -NoShortcut` 冒烟 + 清理；Linux job 跑 `cargo test -p opticbus-audit`（已含 `cargo tree -e normal`）。
+- [ ] 6.2 `scripts/package.ps1`：release 构建 → 门禁 → 打 zip（exe + dll + models + scripts + README/CHANGELOG/VERIFICATION），输出 sha256。
+- [ ] 6.3 `git tag v1.0.0` + 发布说明（汇总四轮实景、浸泡、性能/内存数字与已知限制）——所有轨道收尾后执行。
+
+## 轨道 7 — 文档（纯离线）
+
+- [ ] 7.1 README：mermaid 架构图（相机 → 裁剪 → ORT → 几何/滤波/标定 → Seqlock → 客户端）、客户端 SDK API 表（租约 op、遥测字段、标定 op）。
+- [ ] 7.2 `models/README.md`：补 int8 变体说明（若 1.4 通过）与获取方式。
+- [ ] 7.3 每项落地后更新 CHANGELOG / VERIFICATION / AGENT_KICKOFF / 本文件状态。
+
+## 轨道 8 — 实景确认（`[live]`，等用户说开始）
+
+- [ ] 8.1 int8 地标模型实景：`--sla 60` + 一次标定/验证，对比 fp32 的 9.9% 基线。
+- [ ] 8.2 轨道 4 若改了模型：一次标定 + `--verify`。
+- [ ] 8.3 新构建 3 分钟浸泡复测（内存曲线 + 负载下 SLA）。
+
+## 执行顺序与时间预算（累计 ~15 h）
+
+| 时段 | 任务 |
+| --- | --- |
+| 0.0–2.0 h | 轨道 1（量化实验 + 决策 + 接入或关闭） |
+| 2.0–5.0 h | 轨道 2（YUY2 AVX2 内核 + 测试 + 基准） |
+| 5.0–7.0 h | 轨道 3（IPC/租约/存储鲁棒性 + soak 脚本入库） |
+| 7.0–9.0 h | 轨道 4（评估脚本 + 模型候选实验） |
+| 9.0–11.0 h | 轨道 5（--status、demo 区域模式、最小客户端） |
+| 11.0–12.5 h | 轨道 6（CI + 打包脚本；标签留到最后） |
+| 12.5–14.0 h | 轨道 7（文档与架构图） |
+| 14.0–15.0 h | 收尾：全量门禁、CHANGELOG、v1.0.0 标签、状态汇总 |
+| 任意空档 | 轨道 8（用户在场时） |
+
+## 状态日志
+
+- 2026-12-30：计划创建；`onnx 1.24.0` 已装好，从轨道 1.1 开始。

@@ -448,7 +448,7 @@ impl AppState {
                 let got: Vec<[f32; 2]> = self
                     .verify_samples
                     .iter()
-                    .filter(|(i, _, _)| *i == t)
+                    .filter(|(i, _, _)| *i as u32 / SAMPLES_PER_TARGET == t as u32)
                     .map(|(_, _, uv)| *uv)
                     .collect();
                 if got.is_empty() {

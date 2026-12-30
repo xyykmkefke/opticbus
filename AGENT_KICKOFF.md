@@ -35,9 +35,9 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 | B. Host IPC core | done | real shm + named pipe tests, 20k-frame torn-read test, preemption over the pipe, `read_by_timestamp` slot lookup |
 | C. Host camera + power | done | real UVC capture 1280x720@60 NV12, exposure manual -6, 16 B frame slack for the AVX2 windows; `PowerNotifier` registers S0ix + lid notifications in `main.rs` |
 | D. Host orchestration | done | `--selftest` (lease + calibration round-trip over the real pipe), `--frames N`, `--sla N` report with gate verdicts, crash-watch thread, tray icon + menu (`tray.rs`), lazy `MfGuard` |
-| E. ORT integration | not started | `models/` and `onnxruntime.dll` absent; `ort` not yet a dependency of `optic-core` |
+| E. ORT integration | skeleton landed, runtime unverified | `optic-core::ort_backend` behind `--features ort-backend` (pinned `ort`/`ort-sys` 2.0.0-rc.9 = ORT 1.20.x): session config, input layout probing, per-modality model groups, `run_image`; compiles in CI and its pure helpers are tested; `models/` and `onnxruntime.dll` still absent |
 | F. Calibration store | done (synthetic telemetry) | `gaze_calib.rs` session + 4 pipe ops (pair by timestamp, index slots, ridge fit, `OGST` persistence, clear); keyed by camera name (EDID hash deferred); real landmark input needs ORT |
-| G. Client SDK + demo | done (demo window compile-only) | RAII lease + telemetry reader tested; parallax math tested; window not launched interactively |
+| G. Client SDK + demo | done | RAII lease + telemetry reader + calibration helpers tested; demo verified on a real desktop by screen capture (layered transparency, 3-layer card, live `frames`/`e2e` from the host); parallax shift still needs ORT landmarks |
 | H. Audit hardening | done | PE import scan on the real release binary; source + manifest + lock gates; SLA gate verdicts in `--sla` |
 | I. Docs | done | `AGENT_GUARDRAILS.md`, `VERIFICATION.md`, `OPTIMIZATION.md`, `models/README.md`, `CHANGELOG.md` up to v0.1.4 |
 

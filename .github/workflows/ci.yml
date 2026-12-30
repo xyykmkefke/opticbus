@@ -42,7 +42,9 @@ jobs:
       - name: Status mode without a running host
         run: |
           .\target\release\optic-host.exe --status
-          if ($LASTEXITCODE -ne 1) { throw "--status must exit 1 when no host is running" }
+          $code = $LASTEXITCODE
+          if ($code -ne 1) { throw "--status must exit 1 when no host is running (got $code)" }
+          exit 0
       - name: Demo and gaze-calibrate selftests
         run: |
           cargo build -p optic-parallax-demo -p optic-gaze-calibrate

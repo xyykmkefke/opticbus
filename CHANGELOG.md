@@ -2,6 +2,17 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.8 — 2026-12-30
+
+### Added
+
+- `optic-core::models`：把模型资产表（文件名、按模态的加载顺序、颜色顺序/范围、`tensor_spec_from_dims` 布局探测）从 `ort_backend` 拆出来，默认编译即可用；`ort_backend`（`ort-backend` feature）改为引用它。
+- `optic-host --check-models`：逐模态列出 5 个 ONNX 文件的存在与大小，并在 exe 同目录或 `PATH` 找到 `onnxruntime.dll` 时用 `GetFileVersionInfoW` 读出版本并判断是否匹配 `ort 2.0.0-rc.9`（1.20.x）。本机实测：`models/` 全缺；`C:\Windows\System32\onnxruntime.dll` 是 Windows 自带的 **1.17.2609**，与 rc.9 不匹配，需把 1.20.x 的 DLL 放到 `optic-host.exe` 同目录。
+
+### Tests
+
+- 92 项通过：protocol 3、core 35（启用 `ort-backend` 时 36）、host 40、client 5、demo 3、audit 6。
+
 ## v0.1.7 — 2026-12-30
 
 ### Added

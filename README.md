@@ -78,7 +78,7 @@
 ## 快速开始
 
 ```bash
-# 1. 全量测试（90 项）
+# 1. 全量测试（92 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -102,11 +102,11 @@ target/debug/optic-parallax-demo.exe
 bash scripts/check.sh
 ```
 
-模型资产（不入库）：按 `models/README.md` 把 5 个 ONNX 文件与 `onnxruntime.dll` 放入 `models/` 后，再接 `ort` 后端。
+模型资产（不入库）：按 `models/README.md` 把 5 个 ONNX 文件放入 `models/`、把 `onnxruntime.dll` 1.20.x 放到 `optic-host.exe` 同目录，然后用 `optic-host --check-models` 核对（注意 Windows 11 自带的 `System32\onnxruntime.dll` 是 1.17，不匹配 `ort 2.0.0-rc.9`）。
 
 ## 验收记录
 
-- `cargo test --workspace`：**90 项通过**（protocol 3、core 33、host 40、client 5、demo 3、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 3 项 ORT 后端纯逻辑测试。
+- `cargo test --workspace`：**92 项通过**（protocol 3、core 35、host 40、client 5、demo 3、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端编译与测试（core 36 项）。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms），120 帧裁剪均值 127.5–133.3 µs（AVX2 内核）；`--sla 120` 判定 PASS（crop 132.4 µs / e2e 135.1 µs 均值）。
 - 托盘宿主：空闲工作集 12.8 MB / 私有 3.5 MB；`OpticBusTrayWindow` 存在，`WM_COMMAND` 退出命令使宿主干净退出。
@@ -138,6 +138,7 @@ bash scripts/check.sh
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.8 | 2026-12-30 | 模型资产表拆到 `optic-core::models`；`optic-host --check-models` 探测 5 个模型文件与 `onnxruntime.dll` 版本 |
 | v0.1.7 | 2026-12-30 | 读回 `MF_MT_FRAME_RATE` 实际帧率；`--sla` 增加有效帧率；客户端 `TelemetryReader::by_timestamp`；清理告警 |
 | v0.1.6 | 2026-12-30 | 修复演示窗透明层（缺 `WS_EX_LAYERED`）与不持租约导致 `frames 0`；托盘循环 e2e 改为按帧测量 |
 | v0.1.5 | 2026-12-30 | `ort-backend` 后端骨架（会话配置、输入布局探测、模态模型组，版本锁死 rc.9）；显示器身份哈希；客户端标定便捷方法 |

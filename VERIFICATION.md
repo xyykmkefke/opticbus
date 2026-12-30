@@ -10,12 +10,12 @@ Command: `cargo test --workspace`
 | Crate / target | Tests | Result |
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine; +3 `ort_backend` with `--features ort-backend`) | 33 | pass |
+| `optic-core` (pixel, filter, geometry, engine, models; +1 `ort_backend` with `--features ort-backend`) | 35 | pass |
 | `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display) | 40 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers) | 5 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **90** | **pass** |
+| **Total** | **92** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -129,7 +129,7 @@ Interactive run (host started hidden, demo launched, screen captured after 4 s):
 
 | Item | Status | Reason |
 | --- | --- | --- |
-| ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | not measured | `models/` is empty and no `onnxruntime.dll` is present; `optic-core::ort_backend` compiles against `ort 2.0.0-rc.9`/`ort-sys 2.0.0-rc.9` (ORT 1.20.x) behind `--features ort-backend` and its pure helpers are tested, but no session has been created |
+| ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | not measured | `models/` has no weights; the only `onnxruntime.dll` on this machine is the Windows inbox 1.17 (`C:\Windows\System32`), which `ort 2.0.0-rc.9` (needs 1.20.x) cannot use. `optic-host --check-models` reports all five files missing and the DLL version mismatch; `optic-core::ort_backend` compiles behind `--features ort-backend` and its pure helpers are tested, but no session has been created |
 | 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe (5 samples -> fit -> `OGST` store -> clear) in `--selftest`; real landmark input still needs ORT |
 | Monitor identity in the calibration key | implemented, unverified on real hardware | `display::primary_monitor_hash()` hashes the primary display's interface path (`EnumDisplayDevicesW` + `EDD_GET_DEVICE_INTERFACE_NAME`); the probe returned `None` in this agent session, so the key stays `device_key(camera_name, 0)` here |
 | Total RSS `< 45 MB` | not measured | requires ORT sessions |
@@ -138,6 +138,23 @@ Interactive run (host started hidden, demo launched, screen captured after 4 s):
 | Tray icon rendering and click interaction | window + icon registration + exit path verified on this machine | `OpticBusTrayWindow` exists while the host runs, `Shell_NotifyIconW(NIM_ADD)` succeeded, posting `WM_COMMAND` exit shuts the host down; visual appearance and right-click menu were not clicked through by a person |
 | Demo window parallax movement on screen | window, layering and live frame counter verified by screen capture | offsets stay at 0 until ORT produces face landmarks, so the parallax shift itself is still covered only by the headless math test |
 | S0ix / lid-switch notifications | registered on a hidden window in `main.rs`; message classification tested | actual lid switch / sleep not toggled in this session |
+
+## 5b. Model asset probe
+
+Command: `target/release/optic-host.exe --check-models`
+
+```
+model directory: models
+  Guard:
+    [missing] face_detection_yunet_2026may.onnx
+  HeadEye:
+    [missing] face_landmarker_v2.onnx
+    [missing] face_blendshapes.onnx
+  Hand:
+    [missing] palm_detection.onnx
+    [missing] hand_landmarker.onnx
+  onnxruntime.dll: on PATH — version 1.17.2609 (ort 2.0.0-rc.9 needs 1.20.x)
+```
 
 ## 6. Tray host
 

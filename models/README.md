@@ -26,3 +26,8 @@ Notes:
   against `ort` rc.9 on current rustc. The backend lives in `optic-core::ort_backend` behind the
   `ort-backend` feature (`cargo check -p optic-core --features ort-backend` is in CI); it probes
   each model's first input for NCHW/NHWC and rejects unsupported dims loudly.
+- Windows 11 ships an inbox `C:\Windows\System32\onnxruntime.dll` at **1.17** (measured on the
+  dev machine: `1.17.2609`). `load-dynamic` would pick it up from `PATH` and fail the API-version
+  handshake, so put the 1.20.x DLL **next to `optic-host.exe`** (the loader searches the exe
+  directory before `PATH`). `optic-host --check-models` lists every expected file and prints the
+  version of the DLL it would load.

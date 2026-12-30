@@ -5,6 +5,7 @@
 //!   optic-host --selftest      exercise shm + pipe + publish/read without a camera
 //!   optic-host --frames N      capture N frames from device 0, crop them, publish telemetry
 //!   optic-host --sla N         same loop, then print the p50/p99 SLA report and gate verdict
+//!   optic-host --check-models  list the ONNX files and onnxruntime.dll the ORT backend needs
 //!
 //! Tray mode shows an icon whose tooltip tracks the active modality; right-click gives a menu
 //! with "显示状态" (balloon) and "退出 OpticBus" (sets the stop flag).
@@ -142,6 +143,92 @@ fn start_services() -> Result<(Arc<HostState>, Arc<AtomicBool>), String> {
     });
     let _watcher = optic_host::ipc_pipe::spawn_crash_watcher(Arc::clone(&state), Arc::clone(&stop));
     Ok((state, stop))
+}
+
+/// `(major, minor, build, revision)` from a PE's fixed file info, when available.
+fn file_version(path: &std::path::Path) -> Option<(u16, u16, u16, u16)> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let w = wide(&path.to_string_lossy());
+    unsafe {
+        let mut handle = 0u32;
+        let size = GetFileVersionInfoSizeW(PCWSTR(w.as_ptr()), Some(&mut handle));
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(PCWSTR(w.as_ptr()), 0, size, buf.as_mut_ptr() as *mut _).is_err() {
+            return None;
+        }
+        let mut info: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut len = 0u32;
+        let root = wide("\\");
+        if !VerQueryValueW(
+            buf.as_ptr() as *const _,
+            PCWSTR(root.as_ptr()),
+            &mut info,
+            &mut len,
+        )
+        .as_bool()
+            || info.is_null()
+            || len < 16
+        {
+            return None;
+        }
+        let p = info as *const u32;
+        let ms = *p.add(2);
+        let ls = *p.add(3);
+        Some((
+            (ms >> 16) as u16,
+            (ms & 0xFFFF) as u16,
+            (ls >> 16) as u16,
+            (ls & 0xFFFF) as u16,
+        ))
+    }
+}
+
+fn run_check_models() -> Result<(), String> {
+    let dir = std::path::PathBuf::from("models");
+    println!("model directory: {}", dir.display());
+    for modality in [Modality::Guard, Modality::HeadEye, Modality::Hand] {
+        println!("  {:?}:", modality);
+        for entry in optic_core::models::model_table(modality) {
+            let path = dir.join(entry.file);
+            match std::fs::metadata(&path) {
+                Ok(m) => println!("    [ok]      {:40} {:>10} bytes", entry.file, m.len()),
+                Err(_) => println!("    [missing] {}", entry.file),
+            }
+        }
+    }
+    let dll = "onnxruntime.dll";
+    let next_to_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(dll)));
+    let on_path = std::env::var_os("PATH")
+        .and_then(|p| std::env::split_paths(&p).map(|d| d.join(dll)).find(|p| p.exists()));
+    let found = next_to_exe
+        .filter(|p| p.exists())
+        .map(|p| ("next to optic-host.exe", p))
+        .or_else(|| on_path.map(|p| ("on PATH", p)));
+    match found {
+        Some((where_, path)) => match file_version(&path) {
+            Some((maj, min, build, _)) => {
+                let ok = maj == 1 && min == 20;
+                println!(
+                    "  {dll}: {where_} — version {maj}.{min}.{build} ({})",
+                    if ok {
+                        "matches ort 2.0.0-rc.9"
+                    } else {
+                        "ort 2.0.0-rc.9 needs 1.20.x"
+                    }
+                );
+            }
+            None => println!("  {dll}: {where_} — version unreadable"),
+        },
+        None => println!("  {dll}: missing (place next to optic-host.exe or on PATH)"),
+    }
+    Ok(())
 }
 
 fn run_selftest() -> Result<(), String> {
@@ -359,6 +446,15 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--check-models") {
+        match run_check_models() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("model check failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.iter().any(|a| a == "--selftest") {
         match run_selftest() {
             Ok(()) => std::process::exit(0),

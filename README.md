@@ -36,8 +36,8 @@
 | 路径 | 说明 |
 | --- | --- |
 | `crates/optic-protocol` | `#![no_std]` 零依赖冻结 ABI：`TelemetryMailbox`（原子头 + 4 槽 Seqlock）、`VisionTelemetry`、`FaceTelemetry`、`HandTelemetry`、管道控制请求/响应、SDDL 常量；`const` 尺寸断言 + 布局测试锁定偏移 |
-| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影/头部欧拉角/视线角/5-7 特征岭回归校准 + 72 B `OGCL` 记录、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
-| `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 崩溃回收监视线程、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧、`power.rs` 合盖与 S0ix 状态机、`calibration_store.rs` 校准落盘、`main.rs`（`--selftest` / `--frames N` / 常驻） |
+| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 NCHW 路径含运行时分派的 AVX2 8 像素内核，与标量逐位一致）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影/头部欧拉角/视线角/5-7 特征岭回归校准 + 72 B `OGCL` 记录、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
+| `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 崩溃回收监视线程、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（帧缓冲带 16 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`main.rs`（`--selftest` / `--frames N` / `--sla N` / 常驻托盘） |
 | `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器 |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--selftest` 无头校验视差方向与抖动统计 |
 | `tests/audit_static.rs` | 静态门禁：`Cargo.lock` 黑名单、清单依赖、源码禁用 API、PE 导入表与延迟导入扫描（对真实 `optic-host.exe` 生效） |
@@ -78,7 +78,7 @@
 ## 快速开始
 
 ```bash
-# 1. 全量测试（76 项）
+# 1. 全量测试（87 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -90,6 +90,9 @@ target/release/optic-host.exe --selftest
 
 # 4. 真实摄像头采集 N 帧（NV12 720p60 + 曝光封顶 + 裁剪）
 target/release/optic-host.exe --frames 60
+
+# 4b. SLA 报告：crop / e2e / interval 分位 + 门禁判定（失败退出码 1）
+target/release/optic-host.exe --sla 120
 
 # 5. 演示窗（需宿主运行）或无头自检
 target/debug/optic-parallax-demo.exe --selftest
@@ -103,9 +106,10 @@ bash scripts/check.sh
 
 ## 验收记录
 
-- `cargo test --workspace`：**76 项通过**（protocol 3、core 32、host 28、client 4、demo 3、audit 6）。
+- `cargo test --workspace`：**87 项通过**（protocol 3、core 33、host 38、client 4、demo 3、audit 6）。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
-- 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms），60 帧裁剪均值 395.9 µs。
+- 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms），120 帧裁剪均值 127.5–133.3 µs（AVX2 内核）；`--sla 120` 判定 PASS（crop 132.4 µs / e2e 135.1 µs 均值）。
+- 托盘宿主：空闲工作集 12.8 MB / 私有 3.5 MB；`OpticBusTrayWindow` 存在，`WM_COMMAND` 退出命令使宿主干净退出。
 - PE 门禁：`target/release/optic-host.exe` 导入表无 `WS2_32.DLL` / `WINHTTP.DLL` / `WININET.DLL` / `WSOCK32.DLL`。
 - 详见 `VERIFICATION.md`。
 
@@ -115,17 +119,18 @@ bash scripts/check.sh
 
 | 路径 | 均值 | p50 | p99 |
 | --- | --- | --- | --- |
-| NV12 720p → FaceLandmarker 256×256 NCHW RGB | 533 µs | 496 µs | 1004 µs |
-| NV12 720p → YuNet 320×240 NCHW BGR | 570 µs | 564 µs | 682 µs |
-| NV12 720p → Palm 192×192 NCHW RGB | 286 µs | 268 µs | 499 µs |
-| NV12 720p → Hand 224×224 NCHW RGB | 389 µs | 374 µs | 573 µs |
-| NV12 720p → 1280×720 NCHW RGB（整帧，未用于生产） | 6811 µs | 6844 µs | 7123 µs |
+| NV12 720p → FaceLandmarker 256×256 NCHW RGB | 120 µs | 120 µs | 130 µs |
+| NV12 720p → YuNet 320×240 NCHW BGR | 144 µs | 139 µs | 241 µs |
+| NV12 720p → Palm 192×192 NCHW RGB | 71 µs | 71 µs | 76 µs |
+| NV12 720p → Hand 224×224 NCHW RGB | 95 µs | 92 µs | 233 µs |
+| NV12 720p → 1280×720 NCHW RGB（整帧，未用于生产） | 1658 µs | 1660 µs | 1713 µs |
+| NV12 720p → FaceLandmarker（紧切片，标量回退） | 432 µs | 432 µs | 539 µs |
 
 ## 已知限制
 
 - `models/` 为空且未提供 `onnxruntime.dll`，ORT 推理后端尚未接入；HeadEye < 4 ms / Hand < 8 ms 的推理半程未实测。
-- 宿主常驻模式的托盘图标尚未接入 `main.rs`；S0ix/合盖通知已在隐藏窗口上注册，`power.rs` 状态机与消息分类已测试。
-- 校准的 4 个管道 op（`StartGazeCalibration` 等）仍返回 `INVALID_REQUEST`，待真实关键点流接入。
+- 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
+- 校准的 4 个管道 op 已实现并在真实管道上用合成遥测走通（5 样本 → 拟合 → `OGST` 落盘 → 清除），真实关键点输入仍待 ORT 接入；标定键暂用摄像头名（EDID 哈希未实现）。
 - 演示窗仅完成编译与无头自检，未做交互式目视验证。
 - 崩溃回收监视线程轮询间隔 20 ms，尚未达到 < 2 ms 的检测延迟。
 
@@ -133,6 +138,9 @@ bash scripts/check.sh
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.4 | 2026-12-30 | 托盘图标与右键菜单（模态提示、状态气泡、退出）；无 shell 时退回无托盘运行 |
+| v0.1.3 | 2026-12-30 | `--sla N` 延迟报告与门禁判定；标定管道 4 个 op（配对/拟合/落盘/清除）+ 真实管道 selftest；修复 MF 守卫每帧释放 |
+| v0.1.2 | 2026-12-30 | AVX2 8 像素裁剪内核（16 字节窗口 + `vpshufb`），256×256 裁剪 533 → 120 µs；采集缓冲 16 B 行尾余量 |
 | v0.1.1 | 2026-12-30 | 接入 S0ix/合盖电源通知（隐藏窗口 + `PowerNotifier`）；修复旋转 ROI 负步长越界隐患并补测试 |
 | v0.1.0 | 2026-12-30 | 初始仓库：修正后的冻结协议、纯算力内核与基准、宿主 IPC/采集/租约/崩溃回收/校准存储、客户端 SDK、视差演示、静态门禁与 CI |
 

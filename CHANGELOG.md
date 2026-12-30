@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.2 — 2026-12-30
+
+### Added
+
+- `optic-core`：`pixel.rs` 新增 AVX2 NV12 裁剪内核 `crop_affine_nv12_avx2`（运行时 `is_x86_feature_detected!("avx2")` 分派，标量路径保留为回退）。每轮处理 8 个目标像素：由每通道源偏移构造字节重排掩码（亮度 `d*0x0101+0x0100`，色度 `d*0x02020202+0x03020100`），每个源行加载两个 16 字节窗口并用 `vpshufb` 选取双线性采样点，整数双线性与 `f32` BT.601 与标量路径完全同序，结果逐位一致；NCHW 三平面用 `_mm256_storeu_ps` 写出。分派条件：`m[0] >= 0`、`m[0] <= 4.0`、NCHW、目标宽度 ≥ 8、亮度 15 B / 色度 14 B 的行尾余量（不满足时走标量）。
+- `optic-host`：`camera_mf::read_frame` 在帧缓冲尾部保留 `FRAME_SLACK = 16` 字节余量，`main.rs` 统一用 `nv12_frame` 构造 `Nv12Frame`（亮度切片覆盖整个缓冲、色度切片从 Y 平面末尾开始），使真实采集路径命中 AVX2 快路径。
+- 测试：`avx2_matches_scalar_bit_for_bit`（旋转 / 非镜像缩放 / 恒等仿射 × RGB/BGR × 含 5 列尾部，逐位比较 AVX2 与标量输出）。
+- 基准：新增紧切片标量回退用例。
+
+### Changed
+
+- 性能：256×256 裁剪 533 µs → 120 µs（4.4×），YuNet 320×240 570 → 144 µs，Palm 192×192 286 → 71 µs，Hand 224×224 389 → 95 µs，全帧 720p 6811 → 1658 µs；真实 UVC 60 fps 流 120 帧裁剪均值 127.5–133.3 µs（原 395.9 µs）。被否决的两个方案记录在 `OPTIMIZATION.md`：标量加载+栈数组打包 416 µs（store-forwarding 停顿），`vpgatherdd` 470 µs（该 CPU gather 延迟过高）。
+
+### Tests
+
+- 77 项通过：protocol 3、core 33、host 28、client 4、demo 3、audit 6。
+
 ## v0.1.1 — 2026-12-30
 
 ### Added

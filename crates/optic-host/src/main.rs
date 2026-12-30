@@ -7,7 +7,7 @@
 
 use optic_core::engine::Roi;
 use optic_core::pixel::{crop_affine_nv12, Nv12Frame, TensorBuffer, TensorSpec};
-use optic_host::camera_mf::{enumerate_devices, CameraSession, FrameFormat, MfGuard};
+use optic_host::camera_mf::{enumerate_devices, CameraSession, CapturedFrame, FrameFormat, MfGuard};
 use optic_host::ipc_pipe::{serve_pipe, HostState, PipeClient};
 use optic_host::ipc_shm::SharedMailbox;
 use optic_protocol::{
@@ -20,6 +20,18 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
+
+fn nv12_frame<'a>(captured: &'a CapturedFrame<'a>, fmt: &optic_host::camera_mf::CameraFormat) -> Nv12Frame<'a> {
+    let y_plane = fmt.width * fmt.height;
+    Nv12Frame {
+        y: captured.data,
+        uv: &captured.data[y_plane..],
+        width: fmt.width,
+        height: fmt.height,
+        y_stride: fmt.width,
+        uv_stride: fmt.width,
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -196,16 +208,7 @@ fn run_capture(frames: usize) -> Result<(), String> {
         };
         let t0 = Instant::now();
         if captured.format == FrameFormat::Nv12 && captured.data.len() >= fmt.width * fmt.height * 3 / 2 {
-            let y = &captured.data[..fmt.width * fmt.height];
-            let uv = &captured.data[fmt.width * fmt.height..];
-            let nv12 = Nv12Frame {
-                y,
-                uv,
-                width: fmt.width,
-                height: fmt.height,
-                y_stride: fmt.width,
-                uv_stride: fmt.width,
-            };
+            let nv12 = nv12_frame(&captured, &fmt);
             crop_affine_nv12(&nv12, &inv, &spec, tensor.as_mut_slice())
                 .map_err(|e| format!("crop: {e}"))?;
         }
@@ -312,14 +315,7 @@ fn main() {
                 if captured.format == FrameFormat::Nv12
                     && captured.data.len() >= fmt.width * fmt.height * 3 / 2
                 {
-                    let nv12 = Nv12Frame {
-                        y: &captured.data[..fmt.width * fmt.height],
-                        uv: &captured.data[fmt.width * fmt.height..],
-                        width: fmt.width,
-                        height: fmt.height,
-                        y_stride: fmt.width,
-                        uv_stride: fmt.width,
-                    };
+                    let nv12 = nv12_frame(&captured, &fmt);
                     let roi = Roi::new(fmt.width as f32 * 0.5, fmt.height as f32 * 0.5, 360.0, 360.0);
                     let inv = roi.inverse_affine(spec.width, spec.height);
                     let _ = crop_affine_nv12(&nv12, &inv, &spec, tensor.as_mut_slice());

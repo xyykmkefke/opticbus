@@ -240,6 +240,58 @@ fn write_rgb(
     }
 }
 
+/// Bilinear NV12 sample at fixed-point coordinate `uc` (16.16) for one destination pixel.
+/// `uc` must already be clamped to `[0, (width - 1) << 16]`; row offsets and weights come
+/// from the destination row.
+#[inline(always)]
+unsafe fn nv12_sample(
+    y_ptr: *const u8,
+    uv_ptr: *const u8,
+    w: usize,
+    cw: usize,
+    yr0: usize,
+    yr1: usize,
+    cr0: usize,
+    cr1: usize,
+    ify: i32,
+    fy_i: i32,
+    icfy: i32,
+    cfy_i: i32,
+    uc: i32,
+) -> (f32, f32, f32) {
+    let x0 = (uc >> 16) as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let fx_i = (uc >> 8) & 0xFF;
+    let ifx = 256 - fx_i;
+
+    // SAFETY: `x0 < w`, `x1 < w`, rows fit inside the validated Y plane.
+    // Bilinear sums stay below 2^31 (255 * 256 * 256 * 2 < 2^25).
+    let y00 = *y_ptr.add(yr0 + x0) as i32;
+    let y01 = *y_ptr.add(yr0 + x1) as i32;
+    let y10 = *y_ptr.add(yr1 + x0) as i32;
+    let y11 = *y_ptr.add(yr1 + x1) as i32;
+    let y_top = y00 * ifx + y01 * fx_i;
+    let y_bot = y10 * ifx + y11 * fx_i;
+    let yv = ((y_top * ify + y_bot * fy_i) >> 16) as f32;
+
+    let cuf = (uc >> 1).min(((cw as i32) - 1) << 16);
+    let cx0 = (cuf >> 16) as usize;
+    let cx1 = (cx0 + 1).min(cw - 1);
+    let cfx_i = (cuf >> 8) & 0xFF;
+    let icfx = 256 - cfx_i;
+    let c00 = cr0 + cx0 * 2;
+    let c01 = cr0 + cx1 * 2;
+    let c10 = cr1 + cx0 * 2;
+    let c11 = cr1 + cx1 * 2;
+    let cb_top = *uv_ptr.add(c00) as i32 * icfx + *uv_ptr.add(c01) as i32 * cfx_i;
+    let cb_bot = *uv_ptr.add(c10) as i32 * icfx + *uv_ptr.add(c11) as i32 * cfx_i;
+    let cb = ((cb_top * icfy + cb_bot * cfy_i) >> 16) as f32;
+    let cr_top = *uv_ptr.add(c00 + 1) as i32 * icfx + *uv_ptr.add(c01 + 1) as i32 * cfx_i;
+    let cr_bot = *uv_ptr.add(c10 + 1) as i32 * icfx + *uv_ptr.add(c11 + 1) as i32 * cfx_i;
+    let cr = ((cr_top * icfy + cr_bot * cfy_i) >> 16) as f32;
+    (yv, cb, cr)
+}
+
 fn validate_nv12(frame: &Nv12Frame) -> Result<(), PixelError> {
     if frame.width < 2 || frame.height < 2 {
         return Err(PixelError::InvalidFrame);
@@ -292,6 +344,8 @@ fn validate_affine(inv: &Affine2x3) -> Result<(), PixelError> {
 ///
 /// Source coordinates are tracked in 16.16 fixed point and the bilinear weights in 8-bit
 /// fixed point, so the inner loop has no float->int conversions and no branches on data.
+/// On x86_64 with AVX2 this dispatches to an 8-pixel vector kernel that produces the same
+/// bits as the scalar loop; see `crop_affine_nv12_avx2` for its preconditions.
 pub fn crop_affine_nv12(
     frame: &Nv12Frame,
     inv: &Affine2x3,
@@ -302,6 +356,38 @@ pub fn crop_affine_nv12(
     validate_dst(spec, dst)?;
     validate_affine(inv)?;
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        let w = frame.width;
+        let h = frame.height;
+        let du = (inv.m[0] * 65536.0) as i64;
+        let y_need = (h - 1) * frame.y_stride + w + 15;
+        let uv_need = (h / 2 - 1) * frame.uv_stride + w + 14;
+        if spec.layout == TensorLayout::Nchw
+            && spec.width >= 8
+            && inv.m[0] >= 0.0
+            && du <= 262_144
+            && frame.y.len() >= y_need
+            && frame.uv.len() >= uv_need
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: AVX2 is available at runtime, all slices were validated above, and the
+            // step/slack bounds checked here are the invariants the kernel relies on.
+            unsafe { crop_affine_nv12_avx2(frame, inv, spec, dst) };
+            return Ok(());
+        }
+    }
+
+    crop_affine_nv12_scalar(frame, inv, spec, dst);
+    Ok(())
+}
+
+fn crop_affine_nv12_scalar(
+    frame: &Nv12Frame,
+    inv: &Affine2x3,
+    spec: &TensorSpec,
+    dst: &mut [f32],
+) {
     let m = inv.m;
     let w = frame.width;
     let h = frame.height;
@@ -343,42 +429,12 @@ pub fn crop_affine_nv12(
 
         for x in 0..spec.width {
             let uc = uf.max(0).min((w as i64 - 1) << 16) as i32;
-            let x0 = (uc >> 16) as usize;
-            let x1 = (x0 + 1).min(w - 1);
-            let fx_i = (uc >> 8) & 0xFF;
-            let ifx = 256 - fx_i;
-
-            // SAFETY: `x0 < w`, `x1 < w`, rows fit inside the validated Y plane.
-            // Bilinear sums stay below 2^31 (255 * 256 * 256 * 2 < 2^25).
+            // SAFETY: `uc` is clamped to the frame width; rows fit the validated planes.
             let (yv, cb, cr) = unsafe {
-                let y00 = *y_ptr.add(yr0 + x0) as i32;
-                let y01 = *y_ptr.add(yr0 + x1) as i32;
-                let y10 = *y_ptr.add(yr1 + x0) as i32;
-                let y11 = *y_ptr.add(yr1 + x1) as i32;
-                let y_top = y00 * ifx + y01 * fx_i;
-                let y_bot = y10 * ifx + y11 * fx_i;
-                let yv = ((y_top * ify + y_bot * fy_i) >> 16) as f32;
-
-                let cuf = (uc >> 1).min(((cw as i32) - 1) << 16);
-                let cx0 = (cuf >> 16) as usize;
-                let cx1 = (cx0 + 1).min(cw - 1);
-                let cfx_i = (cuf >> 8) & 0xFF;
-                let icfx = 256 - cfx_i;
-                let c00 = cr0 + cx0 * 2;
-                let c01 = cr0 + cx1 * 2;
-                let c10 = cr1 + cx0 * 2;
-                let c11 = cr1 + cx1 * 2;
-                let cb_top = *uv_ptr.add(c00) as i32 * icfx + *uv_ptr.add(c01) as i32 * cfx_i;
-                let cb_bot = *uv_ptr.add(c10) as i32 * icfx + *uv_ptr.add(c11) as i32 * cfx_i;
-                let cb = ((cb_top * icfy + cb_bot * cfy_i) >> 16) as f32;
-                let cr_top =
-                    *uv_ptr.add(c00 + 1) as i32 * icfx + *uv_ptr.add(c01 + 1) as i32 * cfx_i;
-                let cr_bot =
-                    *uv_ptr.add(c10 + 1) as i32 * icfx + *uv_ptr.add(c11 + 1) as i32 * cfx_i;
-                let cr = ((cr_top * icfy + cr_bot * cfy_i) >> 16) as f32;
-                (yv, cb, cr)
+                nv12_sample(
+                    y_ptr, uv_ptr, w, cw, yr0, yr1, cr0, cr1, ify, fy_i, icfy, cfy_i, uc,
+                )
             };
-
             write_rgb(
                 dst,
                 nchw,
@@ -393,7 +449,314 @@ pub fn crop_affine_nv12(
             uf += du_fixed;
         }
     }
-    Ok(())
+}
+
+/// AVX2 NV12 crop for NCHW destinations: eight destination pixels per iteration.
+///
+/// Each chunk samples four source bytes per pixel with two 16-byte loads per row and a
+/// `vpshufb` whose mask is built from the per-lane source offsets, so the inner loop has no
+/// scalar loads, no gathers and no branches on data. The integer bilinear and `f32` BT.601
+/// math is identical to the scalar reference, so both paths are bit-for-bit equal.
+///
+/// The dispatcher only selects this path when `m[0] >= 0` (monotone x), `m[0] <= 4.0` (every
+/// chunk stays inside a 16-byte source window) and both planes have the tail slack the
+/// 16-byte loads need; everything else falls back to the scalar kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn crop_affine_nv12_avx2(
+    frame: &Nv12Frame,
+    inv: &Affine2x3,
+    spec: &TensorSpec,
+    dst: &mut [f32],
+) {
+    use core::arch::x86_64::*;
+
+    let m = inv.m;
+    let w = frame.width;
+    let h = frame.height;
+    let cw = w / 2;
+    let ch = h / 2;
+    let max_u = (w - 1) as f32;
+    let max_v = (h - 1) as f32;
+    let y_ptr = frame.y.as_ptr();
+    let uv_ptr = frame.uv.as_ptr();
+
+    let bgr = spec.order == ColorOrder::Bgr;
+    let scale = if spec.unit_range { 1.0 / 255.0 } else { 1.0 };
+    let plane = spec.width * spec.height;
+    let dst_w = spec.width;
+    let du_fixed = (m[0] * 65536.0) as i64;
+    let max_uc = ((w as i64 - 1) << 16) as i32;
+    let max_cuf = (((cw as i64) - 1) << 16) as i32;
+
+    let v_255 = _mm256_set1_ps(255.0);
+    let v_zero = _mm256_setzero_ps();
+    let v_16 = _mm256_set1_ps(16.0);
+    let v_128 = _mm256_set1_ps(128.0);
+    let v_yk = _mm256_set1_ps(255.0 / 219.0);
+    let v_ck = _mm256_set1_ps(255.0 / 224.0);
+    let v_rv = _mm256_set1_ps(1.402);
+    let v_gu = _mm256_set1_ps(0.344_136);
+    let v_gv = _mm256_set1_ps(0.714_136);
+    let v_bu = _mm256_set1_ps(1.772);
+    let v_scale = _mm256_set1_ps(scale);
+    let v_256 = _mm256_set1_epi32(256);
+    let v_ff = _mm256_set1_epi32(0xFF);
+    let v_ffff = _mm256_set1_epi32(0xFFFF);
+    let v_zero_i = _mm256_setzero_si256();
+    let v_max_uc = _mm256_set1_epi32(max_uc);
+    let v_max_cuf = _mm256_set1_epi32(max_cuf);
+    let v_max_x = _mm256_set1_epi32(w as i32 - 1);
+    let v_max_cx = _mm256_set1_epi32(cw as i32 - 1);
+    let v_lane = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+    let v_k = _mm256_mullo_epi32(
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+        _mm256_set1_epi32(du_fixed as i32),
+    );
+    let v_du8 = _mm256_set1_epi32((du_fixed * 8) as i32);
+    let v_y_mul = _mm256_set1_epi32(0x0101);
+    let v_y_add = _mm256_set1_epi32(0x0100);
+    let v_c_mul = _mm256_set1_epi32(0x0202_0202);
+    let v_c_add = _mm256_set1_epi32(0x0302_0100);
+    let v_rep16 = _mm256_set1_epi32(0x0001_0001);
+
+    let dst_ptr = dst.as_mut_ptr();
+    let chunks = spec.width / 8;
+
+    for y in 0..spec.height {
+        let yf = y as f32;
+        let vf = fixed16(m[4] * yf + m[5], max_v);
+        let y0 = (vf >> 16) as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy_i = ((vf >> 8) & 0xFF) as i32;
+        let ify = 256 - fy_i;
+
+        let cvf = (vf >> 1).min((ch as i64 - 1) << 16);
+        let cy0 = (cvf >> 16) as usize;
+        let cy1 = (cy0 + 1).min(ch - 1);
+        let cfy_i = ((cvf >> 8) & 0xFF) as i32;
+        let icfy = 256 - cfy_i;
+
+        let yr0 = y0 * frame.y_stride;
+        let yr1 = y1 * frame.y_stride;
+        let cr0 = cy0 * frame.uv_stride;
+        let cr1 = cy1 * frame.uv_stride;
+
+        let v_ify = _mm256_set1_epi32(ify);
+        let v_fy = _mm256_set1_epi32(fy_i);
+        let v_icfy = _mm256_set1_epi32(icfy);
+        let v_cfy = _mm256_set1_epi32(cfy_i);
+
+        let uf_base = fixed16(m[1] * yf + m[2], max_u);
+        let uf_end = uf_base + ((dst_w - 1) as i64) * du_fixed;
+        let row_off = y * dst_w;
+
+        if uf_base.abs() >= (1 << 30) || uf_end.abs() >= (1 << 30) {
+            // Extreme affine offsets do not fit the i32 lane stepping: scalar row.
+            let mut uf = uf_base;
+            for x in 0..spec.width {
+                let uc = uf.max(0).min(max_uc as i64) as i32;
+                // SAFETY: `uc` is clamped to the frame width; rows fit the validated planes.
+                let (yv, cb, cr) = nv12_sample(
+                    y_ptr, uv_ptr, w, cw, yr0, yr1, cr0, cr1, ify, fy_i, icfy, cfy_i, uc,
+                );
+                write_rgb(
+                    dst,
+                    true,
+                    bgr,
+                    scale,
+                    plane,
+                    dst_w,
+                    x,
+                    y,
+                    yuv_to_rgb(yv, cb, cr),
+                );
+                uf += du_fixed;
+            }
+            continue;
+        }
+
+        let mut v_uf = _mm256_set1_epi32(uf_base as i32);
+
+        for c in 0..chunks {
+            let x = c * 8;
+            let t = _mm256_add_epi32(v_uf, v_k);
+            v_uf = _mm256_add_epi32(v_uf, v_du8);
+            let uc = _mm256_min_epi32(_mm256_max_epi32(t, v_zero_i), v_max_uc);
+
+            let x0 = _mm256_srli_epi32(uc, 16);
+            let fx = _mm256_and_si256(_mm256_srli_epi32(uc, 8), v_ff);
+            let ifx = _mm256_sub_epi32(v_256, fx);
+            let m_last = _mm256_cmpeq_epi32(x0, v_max_x);
+
+            let cuf = _mm256_min_epi32(_mm256_srli_epi32(uc, 1), v_max_cuf);
+            let cx0 = _mm256_srli_epi32(cuf, 16);
+            let cfx = _mm256_and_si256(_mm256_srli_epi32(cuf, 8), v_ff);
+            let icfx = _mm256_sub_epi32(v_256, cfx);
+            let m_last_c = _mm256_cmpeq_epi32(cx0, v_max_cx);
+
+            // Byte-granular shuffle masks: luma reads bytes [d, d+1] of its 16-byte window,
+            // chroma reads the full (Cb, Cr) pair for both taps at [2d, 2d+1, 2d+2, 2d+3].
+            let x_base = _mm256_permutevar8x32_epi32(x0, v_lane);
+            let mask_y = _mm256_add_epi32(
+                _mm256_mullo_epi32(_mm256_sub_epi32(x0, x_base), v_y_mul),
+                v_y_add,
+            );
+            let c_base = _mm256_permutevar8x32_epi32(cx0, v_lane);
+            let mask_c = _mm256_add_epi32(
+                _mm256_mullo_epi32(_mm256_sub_epi32(cx0, c_base), v_c_mul),
+                v_c_add,
+            );
+
+            let x_lo = _mm_cvtsi128_si32(_mm256_castsi256_si128(x0)) as usize;
+            let x_hi = _mm_cvtsi128_si32(_mm256_extracti128_si256(x0, 1)) as usize;
+            let cx_lo = _mm_cvtsi128_si32(_mm256_castsi256_si128(cx0)) as usize;
+            let cx_hi = _mm_cvtsi128_si32(_mm256_extracti128_si256(cx0, 1)) as usize;
+
+            // SAFETY: the dispatcher guarantees 15 bytes of luma and 14 bytes of chroma slack
+            // past the last sampled row, so each 16-byte window load stays inside the slice.
+            let s0 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_loadu_si128(y_ptr.add(yr0 + x_lo) as *const __m128i)),
+                _mm_loadu_si128(y_ptr.add(yr0 + x_hi) as *const __m128i),
+                1,
+            );
+            let s1 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_loadu_si128(y_ptr.add(yr1 + x_lo) as *const __m128i)),
+                _mm_loadu_si128(y_ptr.add(yr1 + x_hi) as *const __m128i),
+                1,
+            );
+            let w0 = _mm256_shuffle_epi8(s0, mask_y);
+            let w1 = _mm256_shuffle_epi8(s1, mask_y);
+            let y00 = _mm256_and_si256(w0, v_ff);
+            let y01 = _mm256_and_si256(_mm256_srli_epi32(w0, 8), v_ff);
+            let y10 = _mm256_and_si256(w1, v_ff);
+            let y11 = _mm256_and_si256(_mm256_srli_epi32(w1, 8), v_ff);
+            let y01 = _mm256_blendv_epi8(y01, y00, m_last);
+            let y11 = _mm256_blendv_epi8(y11, y10, m_last);
+
+            let q0 = _mm256_shuffle_epi8(
+                _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(
+                        _mm_loadu_si128(uv_ptr.add(cr0 + cx_lo * 2) as *const __m128i),
+                    ),
+                    _mm_loadu_si128(uv_ptr.add(cr0 + cx_hi * 2) as *const __m128i),
+                    1,
+                ),
+                mask_c,
+            );
+            let q1 = _mm256_shuffle_epi8(
+                _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(
+                        _mm_loadu_si128(uv_ptr.add(cr1 + cx_lo * 2) as *const __m128i),
+                    ),
+                    _mm_loadu_si128(uv_ptr.add(cr1 + cx_hi * 2) as *const __m128i),
+                    1,
+                ),
+                mask_c,
+            );
+            let q0 = _mm256_blendv_epi8(
+                q0,
+                _mm256_mullo_epi32(_mm256_and_si256(q0, v_ffff), v_rep16),
+                m_last_c,
+            );
+            let q1 = _mm256_blendv_epi8(
+                q1,
+                _mm256_mullo_epi32(_mm256_and_si256(q1, v_ffff), v_rep16),
+                m_last_c,
+            );
+
+            let cb00 = _mm256_and_si256(q0, v_ff);
+            let cr00 = _mm256_and_si256(_mm256_srli_epi32(q0, 8), v_ff);
+            let cb01 = _mm256_and_si256(_mm256_srli_epi32(q0, 16), v_ff);
+            let cr01 = _mm256_srli_epi32(q0, 24);
+            let cb10 = _mm256_and_si256(q1, v_ff);
+            let cr10 = _mm256_and_si256(_mm256_srli_epi32(q1, 8), v_ff);
+            let cb11 = _mm256_and_si256(_mm256_srli_epi32(q1, 16), v_ff);
+            let cr11 = _mm256_srli_epi32(q1, 24);
+
+            let y_top = _mm256_add_epi32(_mm256_mullo_epi32(y00, ifx), _mm256_mullo_epi32(y01, fx));
+            let y_bot = _mm256_add_epi32(_mm256_mullo_epi32(y10, ifx), _mm256_mullo_epi32(y11, fx));
+            let yv_i = _mm256_srai_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(y_top, v_ify),
+                    _mm256_mullo_epi32(y_bot, v_fy),
+                ),
+                16,
+            );
+            let yv = _mm256_cvtepi32_ps(yv_i);
+
+            let cb_top =
+                _mm256_add_epi32(_mm256_mullo_epi32(cb00, icfx), _mm256_mullo_epi32(cb01, cfx));
+            let cb_bot =
+                _mm256_add_epi32(_mm256_mullo_epi32(cb10, icfx), _mm256_mullo_epi32(cb11, cfx));
+            let cb_i = _mm256_srai_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(cb_top, v_icfy),
+                    _mm256_mullo_epi32(cb_bot, v_cfy),
+                ),
+                16,
+            );
+            let cb = _mm256_cvtepi32_ps(cb_i);
+
+            let cr_top =
+                _mm256_add_epi32(_mm256_mullo_epi32(cr00, icfx), _mm256_mullo_epi32(cr01, cfx));
+            let cr_bot =
+                _mm256_add_epi32(_mm256_mullo_epi32(cr10, icfx), _mm256_mullo_epi32(cr11, cfx));
+            let cr_i = _mm256_srai_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(cr_top, v_icfy),
+                    _mm256_mullo_epi32(cr_bot, v_cfy),
+                ),
+                16,
+            );
+            let cr = _mm256_cvtepi32_ps(cr_i);
+
+            let yf_v = _mm256_mul_ps(_mm256_sub_ps(yv, v_16), v_yk);
+            let u_v = _mm256_mul_ps(_mm256_sub_ps(cb, v_128), v_ck);
+            let v_v = _mm256_mul_ps(_mm256_sub_ps(cr, v_128), v_ck);
+
+            let mut r = _mm256_add_ps(yf_v, _mm256_mul_ps(v_rv, v_v));
+            let g = _mm256_sub_ps(
+                _mm256_sub_ps(yf_v, _mm256_mul_ps(v_gu, u_v)),
+                _mm256_mul_ps(v_gv, v_v),
+            );
+            let mut b = _mm256_add_ps(yf_v, _mm256_mul_ps(v_bu, u_v));
+
+            r = _mm256_mul_ps(_mm256_max_ps(_mm256_min_ps(r, v_255), v_zero), v_scale);
+            let g = _mm256_mul_ps(_mm256_max_ps(_mm256_min_ps(g, v_255), v_zero), v_scale);
+            b = _mm256_mul_ps(_mm256_max_ps(_mm256_min_ps(b, v_255), v_zero), v_scale);
+
+            if bgr {
+                core::mem::swap(&mut r, &mut b);
+            }
+
+            let idx = row_off + x;
+            _mm256_storeu_ps(dst_ptr.add(idx), r);
+            _mm256_storeu_ps(dst_ptr.add(plane + idx), g);
+            _mm256_storeu_ps(dst_ptr.add(2 * plane + idx), b);
+        }
+
+        let tail = chunks * 8;
+        for x in tail..spec.width {
+            let uf = uf_base + (x as i64) * du_fixed;
+            let uc = uf.max(0).min(max_uc as i64) as i32;
+            // SAFETY: `uc` is clamped to the frame width; rows fit the validated planes.
+            let (yv, cb, cr) = nv12_sample(
+                y_ptr, uv_ptr, w, cw, yr0, yr1, cr0, cr1, ify, fy_i, icfy, cfy_i, uc,
+            );
+            write_rgb(
+                dst,
+                true,
+                bgr,
+                scale,
+                plane,
+                dst_w,
+                x,
+                y,
+                yuv_to_rgb(yv, cb, cr),
+            );
+        }
+    }
 }
 
 /// Crop + scale + colour-convert a packed YUY2 frame into a model input tensor in one pass.
@@ -745,5 +1108,85 @@ mod tests {
             crop_affine_nv12(&odd, &Affine2x3::IDENTITY, &spec, &mut out),
             Err(PixelError::OddDimensions)
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_scalar_bit_for_bit() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let (w, h) = (96usize, 64usize);
+        let y_stride = w + 16;
+        let uv_stride = w + 16;
+        let y: Vec<u8> = (0..y_stride * h)
+            .map(|i| 16 + ((i * 37 + (i / y_stride) * 11) % 220) as u8)
+            .collect();
+        let uv: Vec<u8> = (0..uv_stride * (h / 2))
+            .map(|i| {
+                if i % 2 == 0 {
+                    64 + (i * 5 % 128) as u8
+                } else {
+                    192 - (i * 3 % 120) as u8
+                }
+            })
+            .collect();
+        let frame = Nv12Frame {
+            y: &y,
+            uv: &uv,
+            width: w,
+            height: h,
+            y_stride,
+            uv_stride,
+        };
+
+        // Rotation + downscale whose inverse maps a 40x32 source window into 37x29 dest
+        // pixels (five tail columns past the last full AVX2 chunk).
+        let c = 0.8f32;
+        let s = 0.6f32;
+        let affines = [
+            Affine2x3 {
+                m: [c, -s, 8.0, s, c, 12.0],
+            },
+            Affine2x3 {
+                m: [-1.4, 0.0, 70.0, 0.0, 1.4, 4.0],
+            },
+            Affine2x3::IDENTITY,
+        ];
+        let specs = [
+            TensorSpec {
+                width: 37,
+                height: 29,
+                layout: TensorLayout::Nchw,
+                order: ColorOrder::Rgb,
+                unit_range: true,
+            },
+            TensorSpec {
+                width: 37,
+                height: 29,
+                layout: TensorLayout::Nchw,
+                order: ColorOrder::Bgr,
+                unit_range: false,
+            },
+            TensorSpec {
+                width: 64,
+                height: 48,
+                layout: TensorLayout::Nchw,
+                order: ColorOrder::Rgb,
+                unit_range: false,
+            },
+        ];
+
+        for inv in &affines {
+            for spec in &specs {
+                let mut avx = vec![0.0f32; spec.len()];
+                let mut scalar = vec![0.0f32; spec.len()];
+                crop_affine_nv12(&frame, inv, spec, &mut avx).unwrap();
+                crop_affine_nv12_scalar(&frame, inv, spec, &mut scalar);
+                for (i, (a, b)) in avx.iter().zip(scalar.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "lane {i}: avx2={a} scalar={b}");
+                }
+            }
+        }
     }
 }

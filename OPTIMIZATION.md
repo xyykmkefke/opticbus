@@ -7,30 +7,35 @@ from the handoff report.
 
 | Stage | Current | Budget (HeadEye < 4 ms) | Action |
 | --- | --- | --- | --- |
-| NV12 -> 256x256 NCHW RGB crop | 533 us mean / 496 us p50 | <= 400 us | P0-1 AVX2 kernel (target 150-200 us) |
+| NV12 -> 256x256 NCHW RGB crop | 120 us mean / 120 us p50 (AVX2) | <= 400 us | done: P0-1 AVX2 kernel (target 150-200 us) |
 | Face Landmarker inference | not measured (no model/ORT) | ~2.5-3.0 ms | P0-2 ORT session config + single-thread pinning |
 | Blendshape MLP | not measured | <= 0.2 ms | P0-2 same session config |
 | Geometry + 1e filter + calibration | < 20 us (unit scale) | <= 100 us | none |
 | Seqlock publish (7.3 KB) | < 10 us | <= 50 us | none |
 | e2e (dequeue -> publish) | not measured with models | < 10 ms mean, P99 < 14 ms | P0-3 drain reader + timestamp at dequeue |
 
-Hand path: Palm 286 us + Hand 389 us crop, inference budget ~6-7 ms of the 8 ms gate.
+Hand path: Palm 71 us + Hand 95 us crop (AVX2), inference budget ~6-7 ms of the 8 ms gate.
 
 ## 2. P0 — performance work (ordered by expected gain)
 
-### P0-1. AVX2 crop kernel (pixel.rs)
-Current scalar loop is fixed-point integer bilinear + f32 BT.601 conversion; ~8.1 ns/pixel.
-Design:
-- Add `#[target_feature(enable = "avx2")]` variants for `crop_affine_nv12`, dispatched once via
-  `is_x86_feature_detected!("avx2")`, with the current scalar loop kept as fallback.
-- Process 8 destination pixels per iteration: compute 8 fixed-point `u` values with one
-  `_mm256_mullo_epi32` step, derive `x0/x1/fx`, gather the two Y rows with `_mm256_i32gather_epi32`
-  (or scalar loads into `_mm256_set_epi32` — gather on Alder Lake is ~12 cycles, scalar loads may
-  win), do the bilinear in `i32`, convert 8 lanes to `f32`, run BT.601 with `_mm256_fmadd_ps`,
-  clamp with `_mm256_min_ps/_mm256_max_ps`, and write the three NCHW planes with `_mm256_storeu_ps`.
-- Store NCHW planes directly (three contiguous 8-float stores) — this is the layout both model
-  tables expect.
-Expected: 533 us -> 150-200 us (2.5-3.5x), leaving ~3.5 ms of the HeadEye gate to inference.
+### P0-1. AVX2 crop kernel (pixel.rs) — DONE (533 us -> 120 us, 4.4x)
+Shipped as `crop_affine_nv12_avx2` with runtime `is_x86_feature_detected!("avx2")` dispatch and the
+scalar loop as fallback. Final design differs from the first sketch because both gather-based
+variants measured badly on this CPU:
+- v1 scalar loads + stack-array packing into `_mm256_setr_epi32`: 416 us (store-forwarding stalls
+  on byte/u16 arrays).
+- v2 `_mm256_i32gather_epi32` (4 gathers per 8 pixels): 470 us (vpgatherdd is ~60+ cycles here).
+- v3 (shipped) 16-byte window loads + `vpshufb`: per chunk of 8 destination pixels, build a byte
+  shuffle mask from `x0 - base` (`d * 0x0101 + 0x0100` for luma, `d * 0x02020202 + 0x03020100` for
+  chroma), load two 16-byte windows per source row (one per 128-bit half), select the four bilinear
+  taps with `vpshufb`, then the same `i32` bilinear and `f32` BT.601 in the scalar order. NCHW
+  planes are written with three `_mm256_storeu_ps`. Bit-for-bit identical to scalar.
+- Preconditions checked in the dispatcher: `m[0] >= 0` (monotone x), `m[0] <= 4.0` (every chunk fits
+  a 16-byte window), 15 bytes luma / 14 bytes chroma tail slack past the last sampled row
+  (`camera_mf::read_frame` now keeps `FRAME_SLACK = 16` bytes), `spec.width >= 8`, NCHW layout.
+  Rows whose fixed-point `u` offsets exceed +-2^30 also fall back to scalar.
+- Measured: Face 256x256 120 us (was 533), YuNet 320x240 144 us, Palm 192x192 71 us, Hand 224x224
+  95 us, full 720p frame 1658 us; real UVC 60 fps stream 127.5-133.3 us mean over 120 frames.
 
 ### P0-2. ORT session configuration (when assets land)
 - `SessionBuilder`: `intra_op_num_threads = 2`, `inter_op_num_threads = 1`,

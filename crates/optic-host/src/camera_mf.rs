@@ -100,7 +100,12 @@ pub enum ExposureCap {
     Unsupported,
 }
 
+/// Trailing padding kept past the last frame byte so the AVX2 crop kernel can use 16-byte
+/// window loads without reading outside the slice.
+pub const FRAME_SLACK: usize = 16;
+
 pub struct CapturedFrame<'a> {
+    /// Frame bytes in `format` layout followed by `FRAME_SLACK` bytes of padding.
     pub data: &'a [u8],
     pub width: usize,
     pub height: usize,
@@ -362,15 +367,16 @@ impl CameraSession {
             return Ok(None);
         }
         let needed = len as usize;
-        if self.buf.len() < needed {
-            self.buf.resize(needed, 0);
+        let with_slack = needed + FRAME_SLACK;
+        if self.buf.len() < with_slack {
+            self.buf.resize(with_slack, 0);
         }
         unsafe {
             ptr::copy_nonoverlapping(ptr, self.buf.as_mut_ptr(), needed);
             let _ = buffer.Unlock();
         }
         Ok(Some(CapturedFrame {
-            data: &self.buf[..needed],
+            data: &self.buf[..with_slack],
             width: self.format.width,
             height: self.format.height,
             format: self.format.format,

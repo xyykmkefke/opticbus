@@ -18,11 +18,15 @@ fn report(name: &str, mut samples: Vec<f64>) {
     println!("{name:<48} mean {mean:8.1} us | p50 {p50:8.1} us | p99 {p99:8.1} us | max {max:8.1} us");
 }
 
+/// Media Foundation buffers are page-aligned and carry tail slack past the last row; model the
+/// same layout here so the AVX2 16-byte window loads are exercised.
+const SLACK: usize = 64;
+
 fn synthetic_nv12(width: usize, height: usize) -> (Vec<u8>, Vec<u8>) {
-    let y: Vec<u8> = (0..width * height)
+    let y: Vec<u8> = (0..width * height + SLACK)
         .map(|i| 16u8.wrapping_add(((i * 7 + (i / width) * 3) % 220) as u8))
         .collect();
-    let uv: Vec<u8> = (0..(width / 2) * (height / 2) * 2)
+    let uv: Vec<u8> = (0..(width / 2) * (height / 2) * 2 + SLACK)
         .map(|i| if i % 2 == 0 { 128 } else { 128 })
         .collect();
     (y, uv)
@@ -100,4 +104,29 @@ fn main() {
         samples.push(t.elapsed().as_secs_f64() * 1e6);
     }
     report("NV12 720p -> 1280x720 NCHW RGB (full frame)", samples);
+
+    // Tight slices (no tail slack) take the scalar fallback by design.
+    let y_tight = &y[..w * h];
+    let uv_tight = &uv[..(w / 2) * (h / 2) * 2];
+    let tight = Nv12Frame {
+        y: y_tight,
+        uv: uv_tight,
+        width: w,
+        height: h,
+        y_stride: w,
+        uv_stride: w,
+    };
+    let spec = TensorSpec::face_landmarker_256();
+    let inv = face_roi.inverse_affine(spec.width, spec.height);
+    let mut buf = TensorBuffer::new(spec.len());
+    for _ in 0..WARMUP {
+        crop_affine_nv12(&tight, &inv, &spec, buf.as_mut_slice()).unwrap();
+    }
+    let mut samples = Vec::with_capacity(ITERS);
+    for _ in 0..ITERS {
+        let t = Instant::now();
+        crop_affine_nv12(&tight, &inv, &spec, buf.as_mut_slice()).unwrap();
+        samples.push(t.elapsed().as_secs_f64() * 1e6);
+    }
+    report("NV12 720p -> FaceLandmarker (tight slice, scalar)", samples);
 }

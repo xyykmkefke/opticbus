@@ -62,6 +62,9 @@ impl OneEuroFilter {
 
     /// Filter one sample. `dt` is the real elapsed time in seconds since the previous sample.
     pub fn filter(&mut self, x: f32, dt: f32) -> f32 {
+        if !x.is_finite() {
+            return if self.prev_raw.is_some() { self.prev_x_hat } else { 0.0 };
+        }
         let dt = if dt.is_finite() && dt > 1e-4 { dt } else { 1e-4 };
         let Some(prev) = self.prev_raw else {
             self.prev_raw = Some(x);
@@ -176,5 +179,41 @@ mod tests {
         f.filter(1.0, 0.016);
         let y = f.filter(2.0, 0.0);
         assert!(y.is_finite());
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_poison_the_filter() {
+        let mut f = OneEuroFilter::new(OneEuroParams::GAZE_UV);
+        assert_eq!(f.filter(f32::NAN, 0.016), 0.0, "no history yet -> 0.0");
+        assert_eq!(f.filter(0.5, 0.016), 0.5);
+        assert_eq!(f.filter(f32::NAN, 0.016), 0.5, "NaN returns the last filtered value");
+        assert_eq!(f.filter(f32::INFINITY, 0.016), 0.5);
+        let next = f.filter(0.55, 0.016);
+        assert!(next.is_finite() && next > 0.5, "state survived: {next}");
+
+        let mut bank = OneEuroBank::<3>::new(OneEuroParams::EYE_CENTER);
+        let out = bank.update(&[1.0, f32::NAN, -2.0], 0.016);
+        assert_eq!(out[0], 1.0);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[2], -2.0);
+        let out2 = bank.update(&[1.0, 0.5, -2.0], 0.016);
+        assert!(out2.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn extreme_steps_stay_finite_and_reset_restarts_cleanly() {
+        let mut f = OneEuroFilter::new(OneEuroParams::GAZE_UV);
+        for i in 0..40 {
+            let x = if i % 2 == 0 { 1e6 } else { -1e6 };
+            let last = f.filter(x, 0.016);
+            assert!(last.is_finite(), "iter {i}: {last}");
+        }
+        f.reset();
+        assert_eq!(f.filter(0.42, 0.016), 0.42, "first sample after reset passes through");
+        // Zero / negative / NaN dt are clamped to a small positive step, never NaN.
+        for dt in [0.0f32, -1.0, f32::NAN, f32::INFINITY, 1e-9] {
+            let v = f.filter(0.5, dt);
+            assert!(v.is_finite(), "dt={dt} -> {v}");
+        }
     }
 }

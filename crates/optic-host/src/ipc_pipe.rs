@@ -327,8 +327,11 @@ fn decode_request(raw: &RawRequest) -> Option<ControlRequest> {
     })
 }
 
-fn handle_client(handle: HANDLE, pid: u32, state: Arc<HostState>) {
+fn handle_client(handle: HANDLE, pid: u32, state: Arc<HostState>, stop: Arc<AtomicBool>) {
     loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let mut buf = [0u8; REQ_SIZE];
         let mut read = 0u32;
         let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) };
@@ -390,10 +393,11 @@ pub fn serve_pipe(
         let mut pid = 0u32;
         let _ = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
         let state = Arc::clone(&state);
+        let stop = Arc::clone(&stop);
         let owned = SendHandle(handle);
         std::thread::spawn(move || {
             let h = owned;
-            handle_client(h.0, pid, state);
+            handle_client(h.0, pid, state, stop);
         });
     }
     Ok(())

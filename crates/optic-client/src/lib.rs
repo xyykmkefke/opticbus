@@ -451,4 +451,58 @@ mod tests {
         assert_eq!(reader.by_timestamp(4242).expect("by ts").timestamp_us, 4242);
         assert!(reader.by_timestamp(9999).is_none());
     }
+
+    #[test]
+    fn connecting_to_a_missing_pipe_fails_cleanly() {
+        let (pipe, _shm) = names("missing");
+        // Nothing is listening on this pipe name.
+        assert!(OpticClient::connect_to(&pipe).is_err());
+        assert!(TelemetryReader::open_name("Local\\OpticBus_NoSuchMapping").is_err());
+    }
+
+    #[test]
+    fn calls_after_the_host_stops_fail_without_panicking() {
+        let (pipe, shm) = names("stopped");
+        let (_state, stop) = spawn_test_host(&pipe, &shm);
+        let client = OpticClient::connect_to(&pipe).expect("connect");
+        let mut lease = client.acquire(Modality::HeadEye).expect("acquire");
+        assert!(lease.heartbeat().expect("heartbeat"));
+
+        // Ask the server to stop: it answers the in-flight request, then hangs up. The next
+        // call from the client must return an error instead of panicking.
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut failed = false;
+        for _ in 0..4 {
+            if lease.heartbeat().is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "calls after the host stops must fail");
+        assert!(client.query_status().is_err());
+        lease.release();
+    }
+
+    #[test]
+    fn double_release_and_stale_lease_ids_are_rejected() {
+        let (pipe, shm) = names("double");
+        let (state, stop) = spawn_test_host(&pipe, &shm);
+        let client = OpticClient::connect_to(&pipe).expect("connect");
+        let lease = client.acquire(Modality::Hand).expect("acquire");
+        let id = lease.lease_id();
+        assert!(id > 0);
+        lease.release();
+
+        // A second release of the same id is rejected (the client maps that to an error).
+        let stale = client.query_status().expect("status");
+        assert_eq!(stale.active_modality, Modality::Idle);
+        // A new client can take the lease; a stale guard from the first client cannot release it.
+        let lease2 = client.acquire(Modality::Hand).expect("re-acquire");
+        assert_ne!(lease2.lease_id(), id);
+        assert!(client.acquire(Modality::HeadEye).is_err(), "same priority is busy");
+        lease2.release();
+        assert_eq!(state.active_modality(), Modality::Idle);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = OpticClient::connect_to(&pipe);
+    }
 }

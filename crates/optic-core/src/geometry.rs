@@ -1266,4 +1266,155 @@ mod tests {
             Err(CalibError::PoorFit { .. })
         ));
     }
+
+    fn grid_samples() -> Vec<CalibrationSample> {
+        let mut samples = Vec::new();
+        for t in 0..9u8 {
+            let uv = [0.1 + 0.4 * (t % 3) as f32, 0.1 + 0.4 * (t / 3) as f32];
+            for k in 0..6 {
+                let jitter = k as f32 * 0.001;
+                let gx = (uv[0] - 0.5) * 0.3 + jitter;
+                let gy = (0.5 - uv[1]) * 0.2 - jitter;
+                let mut s = sample([gx, gy], [0.0; 3], [gx, gy, 0.2, 0.3, 0.4]);
+                s.target_uv = uv;
+                samples.push(s);
+            }
+        }
+        samples
+    }
+
+    #[test]
+    fn calibration_from_bytes_fuzz_and_single_byte_mutations_never_panic() {
+        let calib = GazeCalibration::fit(&grid_samples()).unwrap();
+        let valid = calib.to_bytes();
+        assert_eq!(valid.len(), CALIB_BYTES);
+        assert!(GazeCalibration::from_bytes(&valid).is_ok());
+
+        let mut state = 0x243F_6A88_85A3_08D3u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut accepted = 0usize;
+        for len in 0..=(CALIB_BYTES + 8) {
+            for _ in 0..8 {
+                let buf: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
+                if let Ok(c) = GazeCalibration::from_bytes(&buf) {
+                    accepted += 1;
+                    assert!(c.weights.iter().flatten().all(|w| w.is_finite()));
+                }
+            }
+        }
+        assert_eq!(accepted, 0, "random bytes must never decode as a calibration");
+
+        // Every single-byte mutation of a valid record is rejected (magic / version / count /
+        // checksum / non-finite field / inverted range).
+        for pos in 0..CALIB_BYTES {
+            let mut m = valid;
+            m[pos] ^= 0x5A;
+            assert!(
+                GazeCalibration::from_bytes(&m).is_err(),
+                "mutation at byte {pos} was accepted"
+            );
+        }
+
+        // A NaN weight with a fixed-up CRC is rejected as non-finite.
+        let mut nan = valid;
+        nan[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+        let crc = crc32(&nan[..CALIB_BYTES - 4]);
+        nan[CALIB_BYTES - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            GazeCalibration::from_bytes(&nan),
+            Err(CalibError::BadFormat("non-finite weight"))
+        ));
+
+        // Inverted feature range with a fixed-up CRC is rejected.
+        let mut inv = valid;
+        // ranges start after 8 header bytes + 8*2*4 weight bytes + 4 residual bytes = 76.
+        let range_at = 76usize;
+        inv[range_at..range_at + 4].copy_from_slice(&10.0f32.to_le_bytes());
+        inv[range_at + CALIB_RAW_FEATURES * 4..range_at + CALIB_RAW_FEATURES * 4 + 4]
+            .copy_from_slice(&(-10.0f32).to_le_bytes());
+        let crc = crc32(&inv[..CALIB_BYTES - 4]);
+        inv[CALIB_BYTES - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            GazeCalibration::from_bytes(&inv),
+            Err(CalibError::BadFormat("inverted range"))
+        ));
+    }
+
+    #[test]
+    fn calibration_fit_survives_non_finite_and_degenerate_samples() {
+        let mut samples = grid_samples();
+        // Two samples with NaN features are filtered out; the remaining 54 still fit.
+        let mut bad = sample([f32::NAN, 0.0], [0.0; 3], [0.0; 5]);
+        bad.target_uv = [0.5, 0.5];
+        samples.push(bad);
+        let mut bad_head = sample([0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0; 5]);
+        bad_head.target_uv = [0.5, 0.5];
+        samples.push(bad_head);
+        let calib = GazeCalibration::fit(&samples).expect("valid samples still fit");
+        let p = calib.predict([0.1, -0.1], [2.0, -1.0, 0.0], [0.1, 0.2, 0.3, 0.4, 0.5]);
+        assert!(p.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+        // All-identical features (singular Gram matrix): either a finite fit or a clean error.
+        let identical: Vec<_> = (0..8)
+            .map(|_| sample([0.05, 0.05], [0.0; 3], [0.0; 5]))
+            .collect();
+        if let Ok(c) = GazeCalibration::fit(&identical) {
+            let q = c.predict([0.05, 0.05], [0.0; 3], [0.0; 5]);
+            assert!(q.iter().all(|v| v.is_finite()));
+        }
+
+        // All-zero targets: no horizontal/vertical groups, so the gates are skipped and the fit
+        // either succeeds with finite output or fails cleanly.
+        let zeros: Vec<_> = grid_samples()
+            .into_iter()
+            .map(|mut s| {
+                s.target_uv = [0.0, 0.0];
+                s
+            })
+            .collect();
+        if let Ok(c) = GazeCalibration::fit(&zeros) {
+            let q = c.predict([0.1, 0.0], [0.0; 3], [0.1, 0.0, 0.2, 0.3, 0.4]);
+            assert!(q.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        }
+    }
+
+    #[test]
+    fn head_pose_and_gaze_reject_or_survive_degenerate_landmarks() {
+        let cam = camera();
+        // All-zero landmarks: PnP cannot converge, the 2D fallback still returns finite angles.
+        let zeros = [[0.0f32; 3]; 478];
+        let e = head_euler_deg(&zeros, &cam);
+        assert!(e.iter().all(|v| v.is_finite()), "zero landmarks -> {e:?}");
+
+        // NaN in the iris landmarks: no gaze angles, no panic in the head pose.
+        let mut nan = neutral_landmarks();
+        nan[LM_RIGHT_IRIS] = [f32::NAN, 0.0, 0.0];
+        assert!(gaze_angles(&nan, &cam, 600.0).is_none());
+        assert!(gaze_angles(&neutral_landmarks(), &cam, 0.0).is_none());
+        assert!(gaze_angles(&neutral_landmarks(), &cam, f32::NAN).is_none());
+        let _ = head_euler_deg(&nan, &cam);
+
+        // Extreme coordinates: finite output, no panic.
+        let mut far = neutral_landmarks();
+        for lm in far.iter_mut() {
+            lm[0] *= 1e4;
+            lm[1] *= 1e4;
+        }
+        let e = head_euler_deg(&far, &cam);
+        assert!(e.iter().all(|v| v.is_finite()), "far landmarks -> {e:?}");
+
+        // Back-projection with NaN or collapsed spacing returns None.
+        assert!(backproject_eyes([f32::NAN, 100.0], [200.0, 100.0], &cam).is_none());
+        assert!(backproject_eyes([100.0, 100.0], [f32::INFINITY, 100.0], &cam).is_none());
+
+        // solve_head_pose returns None for non-finite observations.
+        let mut nan_obs = neutral_landmarks();
+        nan_obs[LM_NOSE_TIP] = [f32::NAN, f32::NAN, 0.0];
+        assert!(solve_head_pose(&nan_obs, &cam, 500.0).is_none());
+    }
 }

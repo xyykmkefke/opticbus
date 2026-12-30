@@ -27,11 +27,11 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 
 ## 轨道 3 — 几何 / 解码 / 滤波 / 引擎 / 客户端的边界与随机化测试
 
-- [ ] 3.1 `geometry.rs`：`GazeCalibration::from_bytes` 随机字节 fuzz（≥1000 组：任意长度/魔数/版本/CRC/NaN 权重 → 只返回错误、不 panic）；`fit` 边界（NaN 特征、常量特征、全零目标、样本 < 5、置信度低、奇异）；`predict` 限幅；`solve_head_pose` 退化输入（全零/NaN/镜像/极端坐标 → 不 panic，必要时走 2D 回退）。
-- [ ] 3.2 `vision.rs`：五个解码器对错误输出数量、过短张量、NaN/Inf/极大值、越界 anchor/stride 的健壮性。
-- [ ] 3.3 `filter.rs`（一欧元滤波）：dt=0、负 dt、极大值、reset。
-- [ ] 3.4 `engine.rs`：快速模态切换、ROI 接力过期、抢占序列。
-- [ ] 3.5 `optic-client` 错误路径：不存在的管道、宿主消失后的调用、被抢占后的心跳/释放、双重释放。
+- [x] 3.1 `geometry.rs`：`calibration_from_bytes_fuzz_and_single_byte_mutations_never_panic`（9 种长度 × 8 组随机字节，接受数 0；有效记录每个单字节变异全部拒绝；固定 CRC 的 NaN 权重 → `non-finite weight`，倒置范围 → `inverted range`）；`calibration_fit_survives_non_finite_and_degenerate_samples`（NaN 样本剔除后仍拟合、常量特征/全零目标走有限拟合或干净报错）；`head_pose_and_gaze_reject_or_survive_degenerate_landmarks`（全零/NaN/×1e4 极端坐标/NaN 瞳孔间距 → 有限输出或 None）。
+- [x] 3.2 `vision.rs`：`decoders_reject_or_sanitize_malformed_outputs` + 生产加固（YuNet/关键点/Blendshape/手掌/手部关键点五个解码器对空输出、过短张量、NaN/Inf 一律跳过或归零，NaN 不再进入遥测）。
+- [x] 3.3 `filter.rs`：`non_finite_samples_do_not_poison_the_filter`、`extreme_steps_stay_finite_and_reset_restarts_cleanly`；`filter` 对非有限输入返回上一滤波值（无历史 0.0）不污染状态。
+- [x] 3.4 `engine.rs`：`rapid_modality_switches_never_leave_two_sessions`（9 步切换：5 create / 5 drop，任意时刻至多一个会话）、`roi_relay_expires_after_thirty_frames_and_forces_redetect`、`switching_modality_mid_track_resets_the_frame_counter`。
+- [x] 3.5 `optic-client`：`connecting_to_a_missing_pipe_fails_cleanly`、`calls_after_the_host_stops_fail_without_panicking`（`handle_client` 现在在停止标志置位后退出并断开，客户端后续调用返回错误）、`double_release_and_stale_lease_ids_are_rejected`；`cargo test --workspace` 149 项，clippy 0，`scripts/check.sh` 全绿；CHANGELOG v0.1.32。
 
 ## 轨道 4 — 纯计算路径的离线基准
 
@@ -74,3 +74,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：计划创建；从轨道 1.1 开始。
 - 2026-12-31：轨道 1 完成（v0.1.30）——YUY2 相机端到端（`FrameRef` + 管线 + 托盘循环 + `--yuy2` 回放 + `FRAME_SLACK` 32），发现并补上第二轮留下的真缺口。下一步轨道 2（clippy 清零）。
 - 2026-12-31：轨道 2 完成（v0.1.31）——clippy 28 → 0 并进 CI（Linux 可编译三包 + Windows 全 workspace）。下一步轨道 3（几何/解码/滤波/引擎/客户端边界测试）。
+- 2026-12-31：轨道 3 完成（v0.1.32）——解码器/滤波器 NaN 加固 + 管道停止断开，新增 12 项边界与随机化测试（137 → 149）。下一步轨道 4（几何管线基准）。

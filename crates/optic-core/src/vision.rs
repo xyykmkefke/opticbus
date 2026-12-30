@@ -122,7 +122,7 @@ pub fn decode_yunet(
             for c in 0..cols {
                 let idx = r * cols + c;
                 let score = (cls.data[idx].clamp(0.0, 1.0) * obj.data[idx].clamp(0.0, 1.0)).sqrt();
-                if score < score_threshold {
+                if !score.is_finite() || score < score_threshold {
                     continue;
                 }
                 let b = &bbox.data[idx * 4..idx * 4 + 4];
@@ -131,6 +131,9 @@ pub fn decode_yunet(
                 let w = b[2].exp() * sf;
                 let h = b[3].exp() * sf;
                 let k = &kps.data[idx * 10..idx * 10 + 10];
+                if ![cx, cy, w, h].iter().all(|v| v.is_finite()) || !k.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
                 let mut keypoints = [[0.0f32; 2]; 5];
                 for (j, kp) in keypoints.iter_mut().enumerate() {
                     *kp = [
@@ -179,15 +182,22 @@ pub struct FaceMesh {
 /// auxiliary scalar.
 pub fn decode_face_landmarker(outputs: &[ModelOutput]) -> Option<FaceMesh> {
     let pts = output_at(outputs, 0, FACE_LANDMARK_COUNT * 3)?;
+    if !pts.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let mut landmarks = [[0.0f32; 3]; FACE_LANDMARK_COUNT];
     for (i, lm) in landmarks.iter_mut().enumerate() {
         *lm = [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]];
     }
     let presence = sigmoid(*outputs.get(1)?.data.first()?);
+    if !presence.is_finite() {
+        return None;
+    }
     let aux = outputs
         .get(2)
         .and_then(|o| o.data.first().copied())
         .map(sigmoid)
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0);
     Some(FaceMesh {
         landmarks,
@@ -211,7 +221,8 @@ pub fn decode_blendshapes(outputs: &[ModelOutput]) -> [f32; BLENDSHAPE_COUNT] {
     let mut scores = [0.0f32; BLENDSHAPE_COUNT];
     if let Some(out) = outputs.first() {
         for (i, s) in scores.iter_mut().enumerate() {
-            *s = out.data.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let v = out.data.get(i).copied().unwrap_or(0.0);
+            *s = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         }
     }
     scores
@@ -329,10 +340,13 @@ pub fn decode_palm(
     let mut dets = Vec::new();
     for i in 0..n {
         let score = sigmoid(cls.data[i]);
-        if score < score_threshold {
+        if !score.is_finite() || score < score_threshold {
             continue;
         }
         let r = &reg.data[i * 18..i * 18 + 18];
+        if !r.iter().all(|v| v.is_finite()) {
+            continue;
+        }
         let anchor = palm_anchor(i);
         let cx = r[0] / scale;
         let cy = r[1] / scale;
@@ -381,9 +395,15 @@ pub struct HandResult {
 /// `Identity_2` = handedness score, `Identity_3` = 21 metric world landmarks.
 pub fn decode_hand_landmarker(outputs: &[ModelOutput]) -> Option<HandResult> {
     let lm = output_at(outputs, 0, HAND_LANDMARK_COUNT * 3)?;
+    let world = output_at(outputs, 3, HAND_LANDMARK_COUNT * 3)?;
+    if !lm.iter().all(|v| v.is_finite()) || !world.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let confidence = *outputs.get(1)?.data.first()?;
     let handedness = *outputs.get(2)?.data.first()?;
-    let world = output_at(outputs, 3, HAND_LANDMARK_COUNT * 3)?;
+    if !confidence.is_finite() || !handedness.is_finite() {
+        return None;
+    }
     let mut landmarks = [[0.0f32; 3]; HAND_LANDMARK_COUNT];
     let mut world_lm = [[0.0f32; 3]; HAND_LANDMARK_COUNT];
     for i in 0..HAND_LANDMARK_COUNT {
@@ -656,5 +676,109 @@ mod tests {
         assert!((f[2] - 0.3).abs() < 1e-6, "{f:?}");
         assert!((f[3] - 0.2).abs() < 1e-6, "{f:?}");
         assert!((f[4] - 0.3).abs() < 1e-6, "{f:?}");
+    }
+
+    #[test]
+    fn decoders_reject_or_sanitize_malformed_outputs() {
+        // Empty output lists.
+        assert!(decode_yunet(&[], 640, 480, 0.5, 0.3).is_empty());
+        assert!(decode_face_landmarker(&[]).is_none());
+        assert_eq!(decode_blendshapes(&[]), [0.0f32; BLENDSHAPE_COUNT]);
+        assert!(decode_palm(&[], 192, 0.5, 0.3).is_empty());
+        assert!(decode_hand_landmarker(&[]).is_none());
+
+        // Truncated tensors.
+        assert!(decode_face_landmarker(&[output("Identity", vec![0.0; 10])]).is_none());
+        let bs = decode_blendshapes(&[output("out", vec![0.5; 3])]);
+        assert_eq!(bs[0], 0.5);
+        assert_eq!(bs[3], 0.0);
+        assert!(decode_hand_landmarker(&[output("a", vec![0.0; 63])]).is_none());
+
+        // YuNet: NaN score must not pass the threshold, NaN box / keypoints are dropped.
+        let stride = 16usize;
+        let (w, h) = (64usize, 32usize);
+        let n = (w / stride) * (h / stride);
+        let mut cls = vec![0.0f32; n];
+        let mut obj = vec![0.0f32; n];
+        let mut bbox = vec![0.0f32; n * 4];
+        let kps = vec![0.0f32; n * 10];
+        cls[0] = f32::NAN;
+        obj[0] = 1.0;
+        cls[1] = 1.0;
+        obj[1] = 1.0;
+        bbox[4] = f32::NAN; // NaN centre in cell 1
+        cls[2] = 1.0;
+        obj[2] = 1.0; // the only finite, above-threshold cell
+        let outputs = vec![
+            output("cls_16", cls),
+            output("obj_16", obj),
+            output("bbox_16", bbox),
+            output("kps_16", kps),
+        ];
+        let dets = decode_yunet(&outputs, w, h, 0.5, 0.3);
+        assert_eq!(dets.len(), 1, "only the finite cell survives: {dets:?}");
+        assert!(dets[0].score.is_finite() && dets[0].x1.is_finite());
+
+        // Landmarker: NaN landmark or NaN presence logit -> None.
+        let mut pts = vec![0.0f32; FACE_LANDMARK_COUNT * 3];
+        pts[5] = f32::NAN;
+        assert!(decode_face_landmarker(&[output("Identity", pts), output("p", vec![1.0])]).is_none());
+        assert!(decode_face_landmarker(&[
+            output("Identity", vec![0.0; FACE_LANDMARK_COUNT * 3]),
+            output("p", vec![f32::NAN]),
+        ])
+        .is_none());
+
+        // Blendshapes: NaN -> 0, out-of-range clamped.
+        let mut vals = vec![0.25f32; BLENDSHAPE_COUNT];
+        vals[0] = f32::NAN;
+        vals[1] = 7.0;
+        vals[2] = -3.0;
+        let bs = decode_blendshapes(&[output("out", vals)]);
+        assert_eq!(bs[0], 0.0);
+        assert_eq!(bs[1], 1.0);
+        assert_eq!(bs[2], 0.0);
+        assert_eq!(bs[3], 0.25);
+
+        // Palm: NaN score rejected, NaN regressors dropped.
+        let mut reg = vec![0.0f32; PALM_ANCHOR_COUNT * 18];
+        let mut pcls = vec![-20.0f32; PALM_ANCHOR_COUNT];
+        pcls[0] = f32::NAN;
+        pcls[1] = 10.0;
+        for v in reg[18..36].iter_mut() {
+            *v = f32::NAN;
+        }
+        pcls[2] = 10.0;
+        reg[36 + 2] = 96.0;
+        reg[36 + 3] = 96.0;
+        let palms = decode_palm(&[output("reg", reg), output("cls", pcls)], 192, 0.5, 0.3);
+        assert_eq!(palms.len(), 1, "only the finite anchor survives");
+        assert!(palms[0].score.is_finite());
+
+        // Hand landmarker: NaN landmark / confidence / handedness -> None.
+        let mut hand = vec![0.0f32; HAND_LANDMARK_COUNT * 3];
+        hand[0] = f32::NAN;
+        let world = vec![0.0f32; HAND_LANDMARK_COUNT * 3];
+        assert!(decode_hand_landmarker(&[
+            output("a", hand),
+            output("b", vec![1.0]),
+            output("c", vec![1.0]),
+            output("d", world.clone()),
+        ])
+        .is_none());
+        assert!(decode_hand_landmarker(&[
+            output("a", vec![0.0; HAND_LANDMARK_COUNT * 3]),
+            output("b", vec![f32::NAN]),
+            output("c", vec![1.0]),
+            output("d", world.clone()),
+        ])
+        .is_none());
+        assert!(decode_hand_landmarker(&[
+            output("a", vec![0.0; HAND_LANDMARK_COUNT * 3]),
+            output("b", vec![1.0]),
+            output("c", vec![f32::INFINITY]),
+            output("d", world),
+        ])
+        .is_none());
     }
 }

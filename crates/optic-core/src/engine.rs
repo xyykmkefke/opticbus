@@ -460,4 +460,82 @@ mod tests {
         assert!((u - 100.0).abs() < 1e-3, "u={u}");
         assert!((v - 108.0).abs() < 1e-3, "v={v}");
     }
+
+    #[test]
+    fn rapid_modality_switches_never_leave_two_sessions() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut engine = Engine::new(MockBackend {
+            log: Rc::clone(&log),
+            fail_on: None,
+        });
+        let sequence = [
+            Modality::HeadEye,
+            Modality::Hand,
+            Modality::Guard,
+            Modality::Idle,
+            Modality::Hand,
+            Modality::HeadEye,
+            Modality::HeadEye,
+            Modality::Idle,
+            Modality::Idle,
+        ];
+        for m in sequence {
+            engine.set_modality(m).expect("mock never fails");
+            assert_eq!(engine.active_modality(), m);
+            assert_eq!(engine.has_session(), m != Modality::Idle);
+        }
+        // Every create is matched by a drop, so no session leaks across switches.
+        let log = log.borrow();
+        let creates = log.iter().filter(|e| e.starts_with("create:")).count();
+        let drops = log.iter().filter(|e| e.starts_with("drop:")).count();
+        assert_eq!(creates, 5, "log: {log:?}");
+        assert_eq!(drops, 5, "log: {log:?}");
+        // No two consecutive creates without a drop in between.
+        let mut open = 0i32;
+        for e in log.iter() {
+            if e.starts_with("create:") {
+                open += 1;
+                assert_eq!(open, 1, "two sessions alive at once: {log:?}");
+            } else {
+                open -= 1;
+            }
+        }
+        assert_eq!(open, 0);
+    }
+
+    #[test]
+    fn roi_relay_expires_after_thirty_frames_and_forces_redetect() {
+        let mut tracker = RoiTracker::new(Modality::HeadEye);
+        tracker.on_detect(Some(Roi::new(320.0, 180.0, 200.0, 200.0)), 0.9);
+        assert_eq!(tracker.next_action(), TrackAction::Detect, "frame 0 detects");
+        let mut landmarks = 0;
+        for i in 1..30 {
+            match tracker.next_action() {
+                TrackAction::Landmark { .. } => landmarks += 1,
+                other => panic!("frame {i}: expected Landmark, got {other:?}"),
+            }
+        }
+        assert_eq!(landmarks, 29);
+        assert_eq!(tracker.next_action(), TrackAction::Detect, "frame 30 re-detects");
+
+        // A failed detection clears the relay: the next frame must detect again.
+        tracker.on_detect(None, 0.0);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
+    }
+
+    #[test]
+    fn switching_modality_mid_track_resets_the_frame_counter() {
+        let mut tracker = RoiTracker::new(Modality::HeadEye);
+        tracker.on_detect(Some(Roi::new(320.0, 180.0, 200.0, 200.0)), 0.9);
+        for _ in 0..5 {
+            let _ = tracker.next_action();
+        }
+        tracker.reset(Modality::Guard);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
+        assert_eq!(tracker.next_action(), TrackAction::Skip);
+        tracker.reset(Modality::Idle);
+        for _ in 0..10 {
+            assert_eq!(tracker.next_action(), TrackAction::Skip);
+        }
+    }
 }

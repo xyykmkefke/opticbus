@@ -2,6 +2,32 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.32 — 2026-12-31
+
+### Fixed
+
+- 模型输出解码对畸形张量（空输出、过短、NaN/Inf）做拒绝或清洗，NaN 不再进入遥测与后续拟合：
+  - `decode_yunet`：非有限 score 跳过；非有限框 / 关键点跳过；
+  - `decode_face_landmarker`：非有限关键点或 presence → `None`，非有限 aux → 0；
+  - `decode_blendshapes`：非有限值归零（此前 `clamp` 会保留 NaN）；
+  - `decode_palm`：非有限 score 或 18 维回归量 → 跳过该 anchor；
+  - `decode_hand_landmarker`：非有限关键点 / 世界坐标 / 置信度 / 左右手 → `None`。
+- `OneEuroFilter::filter`：非有限输入直接返回上一个滤波值（无历史时 0.0），不污染内部状态。
+- 管道服务端 `handle_client` 接收停止标志：宿主开始停止后，已连接客户端在下一次循环退出并被断开，停止中的宿主不再继续服务请求。
+
+### Added
+
+- 12 项边界与随机化测试（总数 137 → 149）：
+  - geometry：`calibration_from_bytes_fuzz_and_single_byte_mutations_never_panic`（9 种长度 × 8 组随机字节全部拒绝；有效记录每个单字节变异全部拒绝；固定 CRC 的 NaN 权重 → `non-finite weight`；倒置范围 → `inverted range`）、`calibration_fit_survives_non_finite_and_degenerate_samples`、`head_pose_and_gaze_reject_or_survive_degenerate_landmarks`；
+  - vision：`decoders_reject_or_sanitize_malformed_outputs`；
+  - filter：`non_finite_samples_do_not_poison_the_filter`、`extreme_steps_stay_finite_and_reset_restarts_cleanly`；
+  - engine：`rapid_modality_switches_never_leave_two_sessions`、`roi_relay_expires_after_thirty_frames_and_forces_redetect`、`switching_modality_mid_track_resets_the_frame_counter`；
+  - optic-client：`connecting_to_a_missing_pipe_fails_cleanly`、`calls_after_the_host_stops_fail_without_panicking`、`double_release_and_stale_lease_ids_are_rejected`。
+
+### Verification
+
+- `cargo test --workspace` 149 项通过；`cargo clippy --workspace --all-targets -- -D warnings` 退出 0；`bash scripts/check.sh` 全部通过。
+
 ## v0.1.31 — 2026-12-31
 
 ### Changed

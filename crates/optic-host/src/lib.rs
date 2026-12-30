@@ -9,3 +9,4 @@ pub mod lease;
 pub mod power;
 pub mod power_notify;
 pub mod sla;
+pub mod tray;

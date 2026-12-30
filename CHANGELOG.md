@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.4 — 2026-12-30
+
+### Added
+
+- `optic-host`：`tray.rs` 托盘图标——独立消息循环线程创建隐藏窗口并 `Shell_NotifyIconW(NIM_ADD)` 注册图标（默认应用图标），悬停提示随活动模态更新（空闲 / HeadEye / Hand / Guard），右键菜单含「显示状态」（气泡提示）与「退出 OpticBus」（置停止标志并投递 `WM_CLOSE`），`WM_DESTROY` 时 `NIM_DELETE`；无交互式 shell（CI / session 0）时 `TrayIcon::start` 返回错误，宿主自动退回无托盘运行。
+- `optic-host`：`main.rs` 托盘循环接入托盘图标与模态提示更新；退出时先停托盘再停电源通知。
+- 测试：托盘提示 UTF-16 截断不拆代理对、托盘线程启停（无 shell 时校验错误信息）。
+
+### Tests
+
+- 87 项通过：protocol 3、core 33、host 38、client 4、demo 3、audit 6。
+
+### Verification
+
+- 真实桌面运行托盘宿主：进程内存在 `OpticBusTrayWindow` 与 `OpticBusPowerWindow`；向托盘窗口投递 `WM_COMMAND` 退出命令后宿主在 1 s 内以退出码 0 结束。
+- 空闲托盘宿主内存：工作集 12.8 MB / 私有 3.5 MB / 10 线程（Media Foundation 延迟到首次租约打开相机时才启动）。
+
 ## v0.1.3 — 2026-12-30
 
 ### Added

@@ -11,11 +11,11 @@ Command: `cargo test --workspace`
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
 | `optic-core` (pixel, filter, geometry, engine) | 33 | pass |
-| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla) | 36 | pass |
+| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray) | 38 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader) | 4 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **85** | **pass** |
+| **Total** | **87** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -118,10 +118,29 @@ Foreground layer shifts left when the head moves right and down when the head mo
 | Total RSS `< 45 MB` | not measured | requires ORT sessions |
 | Tray icon and layered demo window rendering | compile-verified only | not launched interactively in this session |
 | Crash-reclaim `< 2 ms` end-to-end | watcher wired into `main.rs`, tested with a real child process | poll interval is 20 ms, so detection is bounded by the poll, not yet sub-2 ms |
-| Tray icon (`Shell_NotifyIconW`) and menu | not implemented | host still runs headless; only the hidden power-notification window exists |
+| Tray icon rendering and click interaction | window + icon registration + exit path verified on this machine | `OpticBusTrayWindow` exists while the host runs, `Shell_NotifyIconW(NIM_ADD)` succeeded, posting `WM_COMMAND` exit shuts the host down; visual appearance and right-click menu were not clicked through by a person |
 | S0ix / lid-switch notifications | registered on a hidden window in `main.rs`; message classification tested | actual lid switch / sleep not toggled in this session |
 
-## 6. Deviations from the handoff report (all verified)
+## 6. Tray host
+
+Commands:
+
+```
+target/release/optic-host.exe          (started hidden, 4 s idle)
+# window probe: EnumWindows -> OpticBusTrayWindow, OpticBusPowerWindow
+# PostMessageW(tray, WM_COMMAND, 2, 0) -> host exits with code 0
+```
+
+Observed:
+
+- Idle tray host: working set 12.8 MB, private bytes 3.5 MB, 10 threads; Media Foundation is not
+  started until the first lease opens the camera (lazy `MfGuard`).
+- `OpticBusTrayWindow` and `OpticBusPowerWindow` both exist for the host PID; `FindWindowW` cannot
+  see them from a different window station, so the probe enumerates windows by PID instead.
+- The tray menu's "退出 OpticBus" command sets the stop flag and posts `WM_CLOSE`; the host process
+  exits within ~1 s and removes the icon on `WM_DESTROY`.
+
+## 7. Deviations from the handoff report (all verified)
 
 1. String constants in `optic-protocol` fixed (`\\` escapes); `TelemetryMailbox` header made atomic
    (`magic`, packed `status`, `write_index`); `bool` -> `u8`; `QueryStatus` op added; `ControlRequest`

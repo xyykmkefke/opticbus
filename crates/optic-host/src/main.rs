@@ -5,6 +5,9 @@
 //!   optic-host --selftest      exercise shm + pipe + publish/read without a camera
 //!   optic-host --frames N      capture N frames from device 0, crop them, publish telemetry
 //!   optic-host --sla N         same loop, then print the p50/p99 SLA report and gate verdict
+//!
+//! Tray mode shows an icon whose tooltip tracks the active modality; right-click gives a menu
+//! with "显示状态" (balloon) and "退出 OpticBus" (sets the stop flag).
 
 use optic_core::engine::Roi;
 use optic_core::pixel::{crop_affine_nv12, Nv12Frame, TensorBuffer, TensorSpec};
@@ -95,6 +98,15 @@ fn empty_telemetry() -> VisionTelemetry {
             joints_3d: [[0.0; 3]; 21],
         }; 2],
         raw_face_landmarks: [[0.0; 3]; 478],
+    }
+}
+
+fn modality_label(modality: Modality) -> &'static str {
+    match modality {
+        Modality::Idle => "空闲",
+        Modality::HeadEye => "HeadEye",
+        Modality::Hand => "Hand",
+        Modality::Guard => "Guard",
     }
 }
 
@@ -389,6 +401,8 @@ fn main() {
 
     let policy = Arc::new(std::sync::Mutex::new(optic_host::power::PowerPolicy::new()));
     let notifier = optic_host::power_notify::PowerNotifier::start(Arc::clone(&policy)).ok();
+    let tray = optic_host::tray::TrayIcon::start(Arc::clone(&stop), "OpticBus — 空闲").ok();
+    let mut last_modality = Modality::Idle;
 
     let mut mf: Option<MfGuard> = None;
     let mut session: Option<CameraSession> = None;
@@ -398,6 +412,12 @@ fn main() {
 
     while !stop.load(Ordering::Relaxed) {
         let modality = state.active_modality();
+        if modality != last_modality {
+            last_modality = modality;
+            if let Some(tray) = tray.as_ref() {
+                tray.set_tooltip(&format!("OpticBus — {}", modality_label(modality)));
+            }
+        }
         let capture_allowed = policy
             .lock()
             .map(|p| p.should_capture())
@@ -452,6 +472,9 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
+    }
+    if let Some(tray) = tray {
+        tray.stop();
     }
     if let Some(notifier) = notifier {
         notifier.stop();

@@ -63,16 +63,17 @@ variants measured badly on this CPU:
 | Crash-reclaim watcher (`OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForSingleObject(0)`) | implemented this round | poll 20 ms; tested with a real child process |
 | Calibration store (`%LOCALAPPDATA%\OpticBus\calibration.bin`, `OGST` container + CRC32) | implemented this round | keyed by FNV-1a(camera id) ^ EDID hash; tested round-trip |
 | Power notifications (`RegisterSuspendResumeNotification`, `GUID_LIDSWITCH_STATE_CHANGE`) | implemented this round | hidden message window in `main.rs`, `classify_power_broadcast` tested |
-| Tray icon + single-instance exit path | plan | `Shell_NotifyIconW` in a message-loop thread |
+| Tray icon + single-instance exit path | implemented | `tray.rs`: `Shell_NotifyIconW` on its own message-loop thread, tooltip tracks the active modality, right-click menu with status balloon and exit; falls back to headless when the shell is unavailable |
 | Calibration pipe ops (`StartGazeCalibration`..`ClearGazeCalibration`) | implemented | `gaze_calib.rs` session: frame pairing by timestamp (`SharedMailbox::read_by_timestamp`), index-addressed sample slots, ridge fit, `OGST` persistence; only accepted from the active lease holder; verified over the real pipe in `--selftest` |
 | `--sla` report mode in `optic-host` | implemented | `sla.rs` + `optic-host --sla N`: crop/e2e/interval mean+p50+p99+max and gate verdicts (crop mean <= 400 us, e2e mean < 10 ms / p99 < 14 ms) |
 
 ## 4. P2 — memory and audit
 
-- RSS: keep ORT arena off; idle host should stay under 8 MB because MF starts lazily on first
-  lease (done: `MfGuard` is now created on the first camera open and dropped when the modality
-  returns to `Idle` or the power policy stops capture; the old loop also dropped the guard after
-  the first frame while keeping the session alive, which is fixed).
+- RSS: keep ORT arena off; MF now starts lazily on the first camera open and is dropped when the
+  modality returns to `Idle` or the power policy stops capture (the old loop also dropped the
+  guard after the first frame while keeping the session alive, which is fixed). Measured idle
+  tray host: 12.8 MB working set / 3.5 MB private bytes / 10 threads — the working set is above
+  the 8 MB sketch because it includes shared system DLL pages; private bytes are 3.5 MB.
 - Telemetry slot: 7.36 KB/slot x 4 = 29.4 KB total, writes ~430 KB/s at 60 fps. Only
   `faces[0].blendshapes` is used; shrinking `faces[1..4]` would save 2.5 KB/slot if ABI v2 happens.
 - Audit: add a `cargo tree -e normal` check so dev-only crates cannot trip the lock gate; keep the

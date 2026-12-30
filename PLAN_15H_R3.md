@@ -80,7 +80,7 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - [x] 10.1 `scripts/soak.ps1 -Replay <nv12>` 离线浸泡模式（不开相机）：完整管线回放 + CSV 采样 + 2 s 漂移基线 + `-RequirePass`；实测 800 帧 5.1 s、ws 53.5 → 53.6 MB、私有 53.9 → 53.9 MB、`replay verdict: DONE`。
 - [x] 10.2 非测试代码 `unwrap/expect/panic!` 审计（28 处，全部有依据；生产路径无对外部输入的 `unwrap`）；`--probe-models 20` 刷新（YuNet 1.78/2.20、Face 4.65、blendshapes 0.67、palm 4.74、hand 1.38 ms）；`--check-models` 5 模型 + ORT 1.20.24。
 - [x] 10.3 Linux CI 增加 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`（三包，本地已过）。
-- [x] 10.4 文档与发布 v1.1.4：CHANGELOG v1.1.4、RELEASE_NOTES v1.1.4、VERIFICATION §8.11、README 迭代记录、重新出包 `dist/OpticBus-v1.1.4.zip`、标签 `v1.1.4`。
+- [x] 10.4 文档与发布 v1.1.4：CHANGELOG v1.1.4、RELEASE_NOTES v1.1.4、VERIFICATION §8.11、README 迭代记录、重新出包 `dist/OpticBus-v1.1.4.zip`（sha256 `6d04b3f8ec328839c5d1cffa2bb0d03fe0de9e5c52a48d6d0d7d01290c8c985a`，`Get-FileHash` 复核）、标签 `v1.1.4`。
 
 ## 执行顺序与时间预算（累计 ~15 h）
 

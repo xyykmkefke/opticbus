@@ -1,0 +1,19 @@
+# Rust build output
+/target/
+**/target/
+
+# Offline model weights and ONNX Runtime DLL (large binaries, loaded at runtime)
+models/*.onnx
+models/*.dll
+
+# Local calibration / logs
+*.log
+calibration.bin
+calibration.bin.tmp
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

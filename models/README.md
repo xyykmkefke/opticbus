@@ -1,0 +1,23 @@
+# Model assets (offline, not committed)
+
+Runtime loads these by relative path from `models/`. None of them are in the repository yet, so
+M1's inference half is unverified. Verified facts about each asset (2026-12-29):
+
+| File expected by the host | Upstream source | Verified I/O | Licence |
+| --- | --- | --- | --- |
+| `face_detection_yunet_2026may.onnx` | `opencv/opencv_zoo` `models/face_detection_yunet/` | dynamic H/W, **BGR `[0,255]`**, `[1,3,H,W]`, detects 10–300 px faces, 5 keypoints | MIT |
+| `face_landmarker_v2.onnx` | MediaPipe Face Landmarker 478-pt model (e.g. `yakhyo/mediapipe-face-mesh-onnx`, `t9749/mediapipe-face-landmarker-onnx`) | `[1,256,256,3]` **NHWC** RGB `[0,1]` -> 478x3 + presence | Apache-2.0 |
+| `face_blendshapes.onnx` (**extra, required**) | MediaPipe `face_blendshapes.tflite` conversion | `[1,146,2]` landmark subset -> 52 scores | Apache-2.0 |
+| `palm_detection.onnx` | MediaPipe palm detector (`opencv_zoo` `palm_detection_mediapipe` or hand bundle conversion) | `[1,192,192,3]` NHWC RGB `[0,1]` -> boxes + 7 keypoints | Apache-2.0 |
+| `hand_landmarker.onnx` | MediaPipe hand landmarker (full ~10.9 MB, lite smaller) | `[1,224,224,3]` NHWC RGB `[0,1]` -> 21x3 + presence + handedness + world landmarks (metres) | Apache-2.0 |
+| `onnxruntime.dll` | ONNX Runtime **1.20.x** | required by `ort 2.0.0-rc.9` (`load-dynamic`) | MIT |
+
+Notes:
+
+- The Face Landmarker is **two** models (landmark + blendshape MLP); budget two inference calls per
+  HeadEye frame.
+- Common ONNX conversions are NHWC, while the report's table lists NCHW. The host must probe
+  `session.inputs[0]` at load time and set `TensorSpec.layout` accordingly.
+- MediaPipe handedness assumes a mirrored selfie input; swap left/right for non-mirrored frames.
+- `onnxruntime.dll` version must match the `ort` crate's target (rc.9 -> ORT 1.20). Do not pair it
+  with 1.3x.

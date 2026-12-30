@@ -1,0 +1,416 @@
+//! Media Foundation capture: device enumeration, format negotiation, exposure cap, frame reads.
+
+use core::ffi::c_void;
+use core::ptr;
+use optic_protocol::Modality;
+use windows::core::{GUID, Interface};
+use windows::Win32::Media::DirectShow::{
+    CameraControl_Exposure, CameraControl_Flags_Manual, IAMCameraControl,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMFActivate, IMFAttributes, IMFSample, IMFSourceReader, MFCreateAttributes,
+    MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFShutdown,
+    MFStartup, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFMediaType_Video,
+    MFSTARTUP_LITE, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+#[derive(Debug)]
+pub enum CameraError {
+    Mf(windows::core::Error),
+    NoDevice,
+    NegotiationFailed,
+    NotInitialized,
+}
+
+impl core::fmt::Display for CameraError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CameraError::Mf(e) => write!(f, "Media Foundation error: {e}"),
+            CameraError::NoDevice => write!(f, "no video capture device found"),
+            CameraError::NegotiationFailed => write!(f, "camera rejected every requested format"),
+            CameraError::NotInitialized => write!(f, "Media Foundation is not initialised"),
+        }
+    }
+}
+
+impl std::error::Error for CameraError {}
+
+impl From<windows::core::Error> for CameraError {
+    fn from(e: windows::core::Error) -> Self {
+        CameraError::Mf(e)
+    }
+}
+
+/// Owns `MFStartup` / `CoInitializeEx` for the lifetime of the host.
+pub struct MfGuard {
+    _com: bool,
+}
+
+impl MfGuard {
+    pub fn start() -> Result<Self, CameraError> {
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE)? };
+        Ok(Self { _com: com })
+    }
+}
+
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            if self._com {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub index: usize,
+    pub name: String,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FrameFormat {
+    Nv12,
+    Yuy2,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CameraFormat {
+    pub width: usize,
+    pub height: usize,
+    pub fps: u32,
+    pub format: FrameFormat,
+    /// Subtype the device was asked for; MJPG goes through MF's decoder into NV12.
+    pub device_subtype: &'static str,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExposureCap {
+    /// Manual exposure locked at `value_log2` (2^value seconds), capped at `max_log2`.
+    Manual { value_log2: i32, max_log2: i32 },
+    /// Device did not accept `IAMCameraControl`; caller falls back to 60 fps negotiation.
+    Unsupported,
+}
+
+pub struct CapturedFrame<'a> {
+    pub data: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+    pub format: FrameFormat,
+    pub timestamp_100ns: i64,
+}
+
+pub struct CameraSession {
+    reader: IMFSourceReader,
+    format: CameraFormat,
+    exposure: ExposureCap,
+    buf: Vec<u8>,
+}
+
+fn enumerate_activates() -> Result<Vec<IMFActivate>, CameraError> {
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or(CameraError::NoDevice)?;
+        attrs.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        )?;
+        let mut count = 0u32;
+        let mut list: *mut Option<IMFActivate> = ptr::null_mut();
+        MFEnumDeviceSources(&attrs, &mut list, &mut count)?;
+        if list.is_null() || count == 0 {
+            return Ok(Vec::new());
+        }
+        let slice = core::slice::from_raw_parts(list, count as usize);
+        let mut out = Vec::with_capacity(count as usize);
+        for item in slice {
+            if let Some(a) = item.clone() {
+                out.push(a);
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, CameraError> {
+    let activates = enumerate_activates()?;
+    let mut devices = Vec::with_capacity(activates.len());
+    for (index, activate) in activates.iter().enumerate() {
+        let mut name_buf = [0u16; 256];
+        let name = match unsafe {
+            activate.GetString(
+                &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                &mut name_buf,
+                None,
+            )
+        } {
+            Ok(()) => {
+                let end = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+                String::from_utf16_lossy(&name_buf[..end])
+            }
+            Err(_) => format!("camera {index}"),
+        };
+        devices.push(DeviceInfo { index, name });
+    }
+    Ok(devices)
+}
+
+impl CameraSession {
+    /// Open a capture device and negotiate an NV12 1280x720 stream.
+    pub fn open(device_index: usize) -> Result<Self, CameraError> {
+        let activates = enumerate_activates()?;
+        let activate = activates.get(device_index).ok_or(CameraError::NoDevice)?;
+        let source: windows::Win32::Media::MediaFoundation::IMFMediaSource =
+            unsafe { activate.ActivateObject()? };
+
+        let mut attrs: Option<IMFAttributes> = None;
+        unsafe { MFCreateAttributes(&mut attrs, 2)? };
+        let attrs = attrs.ok_or(CameraError::NoDevice)?;
+        unsafe {
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+        }
+        let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, &attrs)? };
+
+        let mut session = Self {
+            reader,
+            format: CameraFormat {
+                width: 0,
+                height: 0,
+                fps: 0,
+                format: FrameFormat::Nv12,
+                device_subtype: "unknown",
+            },
+            exposure: ExposureCap::Unsupported,
+            buf: Vec::new(),
+        };
+        session.format = session.negotiate(1280, 720, 60)?;
+        session.buf.resize(session.format.width * session.format.height * 3 / 2, 0);
+        session.exposure = session.cap_exposure(-6).unwrap_or(ExposureCap::Unsupported);
+        Ok(session)
+    }
+
+    pub fn format(&self) -> CameraFormat {
+        self.format
+    }
+
+    pub fn exposure(&self) -> ExposureCap {
+        self.exposure
+    }
+
+    /// Try NV12, then YUY2, then MJPG (decoded by MF to NV12) at the requested size and fps.
+    fn negotiate(
+        &mut self,
+        width: usize,
+        height: usize,
+        fps: u32,
+    ) -> Result<CameraFormat, CameraError> {
+        let attempts: [(&str, GUID, FrameFormat); 3] = [
+            ("NV12", MFVideoFormat_NV12, FrameFormat::Nv12),
+            ("YUY2", MFVideoFormat_YUY2, FrameFormat::Yuy2),
+            ("MJPG", MFVideoFormat_MJPG, FrameFormat::Nv12),
+        ];
+        for (name, subtype, output_format) in attempts {
+            for candidate_fps in [fps, 30] {
+                let Ok(media_type) = (unsafe { MFCreateMediaType() }) else {
+                    continue;
+                };
+                let frame_size = ((width as u64) << 32) | height as u64;
+                let frame_rate = ((candidate_fps as u64) << 32) | 1u64;
+                unsafe {
+                    if media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).is_err() {
+                        continue;
+                    }
+                    if media_type.SetGUID(&MF_MT_SUBTYPE, &subtype).is_err() {
+                        continue;
+                    }
+                    let _ = media_type.SetUINT64(&MF_MT_FRAME_SIZE, frame_size);
+                    let _ = media_type.SetUINT64(
+                        &windows::Win32::Media::MediaFoundation::MF_MT_FRAME_RATE,
+                        frame_rate,
+                    );
+                }
+                if unsafe {
+                    self.reader.SetCurrentMediaType(
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                        None,
+                        &media_type,
+                    )
+                }
+                .is_ok()
+                {
+                    let actual = self.current_size(width, height);
+                    return Ok(CameraFormat {
+                        width: actual.0,
+                        height: actual.1,
+                        fps: candidate_fps,
+                        format: output_format,
+                        device_subtype: name,
+                    });
+                }
+            }
+        }
+        Err(CameraError::NegotiationFailed)
+    }
+
+    fn current_size(&self, fallback_w: usize, fallback_h: usize) -> (usize, usize) {
+        let Ok(mt) = (unsafe {
+            self.reader
+                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+        }) else {
+            return (fallback_w, fallback_h);
+        };
+        let Ok(size) = (unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }) else {
+            return (fallback_w, fallback_h);
+        };
+        let w = (size >> 32) as usize;
+        let h = (size & 0xFFFF_FFFF) as usize;
+        if w == 0 || h == 0 {
+            (fallback_w, fallback_h)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Lock manual exposure at the largest supported value `<= max_log2` (2^value seconds).
+    /// `-6` = 1/64 s = 15.625 ms.
+    pub fn cap_exposure(&self, max_log2: i32) -> Result<ExposureCap, CameraError> {
+        unsafe {
+            let mut control: *mut c_void = ptr::null_mut();
+            let iid = IAMCameraControl::IID;
+            self.reader.GetServiceForStream(
+                MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                &GUID::zeroed(),
+                &iid,
+                &mut control,
+            )?;
+            if control.is_null() {
+                return Ok(ExposureCap::Unsupported);
+            }
+            let control = IAMCameraControl::from_raw(control);
+            let (mut min, mut max, mut step, mut default, mut caps) = (0i32, 0i32, 0i32, 0i32, 0i32);
+            control.GetRange(
+                CameraControl_Exposure.0,
+                &mut min,
+                &mut max,
+                &mut step,
+                &mut default,
+                &mut caps,
+            )?;
+
+            let mut chosen = max.min(max_log2);
+            if step > 0 {
+                // Round down to the device's stepping grid.
+                chosen = min + ((chosen - min) / step) * step;
+            }
+            if chosen < min || chosen > max {
+                return Ok(ExposureCap::Unsupported);
+            }
+            control.Set(
+                CameraControl_Exposure.0,
+                chosen,
+                CameraControl_Flags_Manual.0,
+            )?;
+            Ok(ExposureCap::Manual {
+                value_log2: chosen,
+                max_log2,
+            })
+        }
+    }
+
+    /// Read the next frame; `Ok(None)` on stream ticks / end of stream.
+    pub fn read_frame(&mut self) -> Result<Option<CapturedFrame<'_>>, CameraError> {
+        let mut stream_index = 0u32;
+        let mut flags = 0u32;
+        let mut timestamp = 0i64;
+        let mut sample: Option<IMFSample> = None;
+        unsafe {
+            self.reader.ReadSample(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                0,
+                Some(&mut stream_index),
+                Some(&mut flags),
+                Some(&mut timestamp),
+                Some(&mut sample),
+            )?;
+        }
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err(CameraError::Mf(windows::core::Error::from_win32()));
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            return Ok(None);
+        }
+        if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 || sample.is_none() {
+            return Ok(None);
+        }
+        let sample: IMFSample = sample.unwrap();
+        let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+        let mut ptr: *mut u8 = ptr::null_mut();
+        let mut len = 0u32;
+        unsafe { buffer.Lock(&mut ptr, None, Some(&mut len))? };
+        if ptr.is_null() || len == 0 {
+            let _ = unsafe { buffer.Unlock() };
+            return Ok(None);
+        }
+        let needed = len as usize;
+        if self.buf.len() < needed {
+            self.buf.resize(needed, 0);
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(ptr, self.buf.as_mut_ptr(), needed);
+            let _ = buffer.Unlock();
+        }
+        Ok(Some(CapturedFrame {
+            data: &self.buf[..needed],
+            width: self.format.width,
+            height: self.format.height,
+            format: self.format.format,
+            timestamp_100ns: timestamp,
+        }))
+    }
+}
+
+/// Small helper used by the host scheduler to decide whether capture should be running.
+pub fn modality_needs_camera(modality: Modality) -> bool {
+    modality != Modality::Idle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modality_camera_requirement() {
+        assert!(!modality_needs_camera(Modality::Idle));
+        assert!(modality_needs_camera(Modality::Guard));
+        assert!(modality_needs_camera(Modality::HeadEye));
+        assert!(modality_needs_camera(Modality::Hand));
+    }
+
+    #[test]
+    fn enumeration_does_not_panic() {
+        let guard = match MfGuard::start() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        match enumerate_devices() {
+            Ok(devices) => {
+                for d in &devices {
+                    assert!(d.index < 64);
+                }
+            }
+            Err(CameraError::NoDevice) => {}
+            Err(other) => panic!("enumeration failed: {other}"),
+        }
+        drop(guard);
+    }
+}

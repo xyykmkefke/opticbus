@@ -1,0 +1,36 @@
+# Changelog
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
+
+## v0.1.0 — 2026-12-30
+
+### Added
+
+- `optic-protocol`：`#![no_std]` 零依赖冻结 ABI——原子头 `TelemetryMailbox`（`magic` / 打包 `status` / `write_index` + 4 槽 Seqlock）、`VisionTelemetry`、`FaceTelemetry`、`HandTelemetry`、`ControlRequest`/`ControlResponse`（含 `QueryStatus` 与 `frame_timestamp_us`）、SDDL 常量；7 项 `const` 尺寸断言与布局测试。
+- `optic-core`：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601）；`filter.rs` 多通道一欧元滤波；`geometry.rs` IPD 反投影、头部欧拉角、视线角、5/7 特征岭回归校准与 72 B `OGCL` 记录；`engine.rs` 互斥模态状态机与 30 帧 ROI 接力；无 criterion 像素基准。
+- `optic-host`：`lease.rs` 优先级租约仲裁；`ipc_shm.rs` 命名共享内存 Seqlock（DACL + 强制标签合并描述符）；`ipc_pipe.rs` 消息模式命名管道服务端/客户端、`GetNamedPipeClientProcessId` 身份、崩溃回收监视线程；`camera_mf.rs` MF 枚举/格式协商/曝光封顶/取帧；`power.rs` 合盖与 S0ix 状态机；`calibration_store.rs` `OGST` 容器 + CRC32；`main.rs` 单实例互斥、`--selftest`、`--frames N`。
+- `optic-client`：RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）与无锁遥测读取器。
+- `apps/optic-parallax-demo`：3 层视差偏移模型（向右歪头前景左移、向上歪头前景下移）、抖动 RMS 统计、透明窗与 `--selftest`。
+- `tests/audit_static.rs`：lock/清单/源码禁用项扫描 + PE 导入表与延迟导入解析（含解析器自测）。
+- 工程文件：`README.md`、`CHANGELOG.md`、`LICENSE`、`.github/workflows/ci.yml`、`scripts/check.sh`、`.gitignore`、`.gitattributes`、`.editorconfig`。
+
+### Changed
+
+- 相对交接报告修正：协议字符串转义、邮箱头原子化、跨进程布尔字段改 `u8`、`windows` features 补齐 6 项、弃用 `criterion`、校准改二进制、5 点用 5 特征、内置摄像头偏移改为屏幕顶边下方。
+
+### Tests
+
+- 73 项通过：protocol 3、core 31、host 26、client 4、demo 3、audit 6。
+- 真实系统调用覆盖：共享内存 2 万帧并发无撕裂、命名管道双客户端抢占、真实子进程退出后租约回收、`MFStartup` + 设备枚举。
+
+### Verification
+
+- 真实摄像头 `USB2.0 HD UVC WebCam`：`1280x720 @60fps NV12`，曝光手动 `-6`（15.625 ms），60 帧裁剪均值 395.9 µs。
+- 像素基准：256×256 裁剪 533 µs 均值 / 496 µs p50；YuNet 320×240 570 µs；Palm 286 µs；Hand 389 µs。
+- PE 门禁：`optic-host.exe` 无网络 DLL 导入。
+- 详见 `VERIFICATION.md`。
+
+### Known limitations
+
+- 离线模型权重与 `onnxruntime.dll` 未就位，ORT 推理后端未接入；推理延迟门禁未实测。
+- 托盘图标、S0ix/合盖通知注册、校准管道 op 尚未接入 `main.rs`。

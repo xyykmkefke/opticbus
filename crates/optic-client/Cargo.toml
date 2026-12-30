@@ -1,0 +1,9 @@
+[package]
+name = "optic-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+optic-protocol.workspace = true
+optic-host = { path = "../optic-host" }

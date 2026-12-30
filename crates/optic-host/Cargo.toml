@@ -1,0 +1,18 @@
+[package]
+name = "optic-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "optic_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "optic-host"
+path = "src/main.rs"
+
+[dependencies]
+optic-protocol.workspace = true
+optic-core.workspace = true
+windows.workspace = true

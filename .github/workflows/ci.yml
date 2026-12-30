@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core:
+    name: protocol + core + static gates (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Protocol, core and audit gates
+        run: cargo test -p optic-protocol -p optic-core -p opticbus-audit
+      - name: Pixel pipeline benchmark
+        run: cargo bench -p optic-core
+
+  windows:
+    name: full workspace (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace
+        run: cargo check --workspace
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Release host and PE network-import gate
+        run: cargo build --release -p optic-host
+      - name: Audit gates against the release binary
+        run: cargo test -p opticbus-audit
+      - name: Host selftest
+        run: .\target\release\optic-host.exe --selftest

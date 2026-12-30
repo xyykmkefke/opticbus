@@ -1,0 +1,576 @@
+//! Named-pipe control channel: lease arbitration and status queries.
+//!
+//! The server trusts the client identity from `GetNamedPipeClientProcessId`, never from
+//! `ControlRequest::client_pid`.
+
+use crate::ipc_shm::{build_sd, wide, SharedMailbox, ShmError};
+use crate::lease::{AcquireOutcome, LeaseTable};
+use core::mem::size_of;
+use core::ptr;
+use optic_protocol::{
+    control_status, ControlOp, ControlRequest, ControlResponse, Modality, IPC_SDDL_FULL,
+    OPTIC_MAGIC,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use windows::core::{Error as WinError, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, BOOL, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+
+#[derive(Copy, Clone)]
+struct SendHandle(HANDLE);
+// SAFETY: a connected pipe instance handle is owned exclusively by the worker thread it is moved to.
+unsafe impl Send for SendHandle {}
+
+pub const REQ_SIZE: usize = size_of::<ControlRequest>();
+pub const RESP_SIZE: usize = size_of::<ControlResponse>();
+const PIPE_BUFFER: u32 = 4096;
+
+#[derive(Debug)]
+pub enum PipeError {
+    Create(WinError),
+    Connect(WinError),
+    Io(WinError),
+    Security(ShmError),
+}
+
+impl core::fmt::Display for PipeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            PipeError::Create(e) => write!(f, "CreateNamedPipeW/CreateFileW failed: {e}"),
+            PipeError::Connect(e) => write!(f, "ConnectNamedPipe failed: {e}"),
+            PipeError::Io(e) => write!(f, "pipe I/O failed: {e}"),
+            PipeError::Security(e) => write!(f, "pipe security setup failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PipeError {}
+
+pub struct HostState {
+    leases: Mutex<LeaseTable>,
+    mailbox: SharedMailbox,
+    start: Instant,
+}
+
+impl HostState {
+    pub fn new(mailbox: SharedMailbox, heartbeat_timeout_us: u64) -> Self {
+        Self {
+            leases: Mutex::new(LeaseTable::new(heartbeat_timeout_us)),
+            mailbox,
+            start: Instant::now(),
+        }
+    }
+
+    pub fn now_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    pub fn active_modality(&self) -> Modality {
+        self.leases.lock().unwrap().active_modality()
+    }
+
+    /// Apply a request from a client whose PID was obtained from the pipe handle.
+    pub fn handle(&self, pid: u32, req: &ControlRequest) -> ControlResponse {
+        let now = self.now_us();
+        let mut table = self.leases.lock().unwrap();
+
+        if req.magic != OPTIC_MAGIC {
+            return ControlResponse {
+                magic: OPTIC_MAGIC,
+                status: control_status::INVALID_REQUEST,
+                active_modality: table.active_modality(),
+                _pad: [0; 2],
+                lease_id: 0,
+                frame_timestamp_us: 0,
+            };
+        }
+
+        let (status, lease_id) = match req.op {
+            ControlOp::AcquireLease => match table.acquire(pid, req.modality, now) {
+                AcquireOutcome::Granted {
+                    lease_id,
+                    preempted: _,
+                } => (control_status::OK, lease_id),
+                AcquireOutcome::Yielded {
+                    active_lease_id, ..
+                } => (control_status::YIELDED_TO_HIGHER_PRIORITY, active_lease_id),
+                AcquireOutcome::Busy {
+                    active_lease_id, ..
+                } => (control_status::BUSY, active_lease_id),
+            },
+            ControlOp::ReleaseLease => {
+                if table.release(pid, req.lease_id) {
+                    (control_status::OK, req.lease_id)
+                } else {
+                    (control_status::INVALID_REQUEST, 0)
+                }
+            }
+            ControlOp::Heartbeat => {
+                if table.heartbeat(pid, req.lease_id, now) {
+                    (control_status::OK, req.lease_id)
+                } else {
+                    (control_status::INVALID_REQUEST, 0)
+                }
+            }
+            ControlOp::QueryStatus => (
+                control_status::OK,
+                if table.active_lease_id() == 0 {
+                    req.lease_id
+                } else {
+                    table.active_lease_id()
+                },
+            ),
+            ControlOp::StartGazeCalibration
+            | ControlOp::SubmitGazeSample
+            | ControlOp::CommitGazeCalibration
+            | ControlOp::ClearGazeCalibration => (control_status::INVALID_REQUEST, 0),
+        };
+
+        let active = table.active_modality();
+        let active_lease = table.active_lease_id();
+        drop(table);
+        self.mailbox.set_status(active, 0);
+
+        ControlResponse {
+            magic: OPTIC_MAGIC,
+            status,
+            active_modality: active,
+            _pad: [0; 2],
+            lease_id: if lease_id != 0 { lease_id } else { active_lease },
+            frame_timestamp_us: 0,
+        }
+    }
+
+    /// Publish one telemetry frame (host side, single writer).
+    pub fn publish(&self, telemetry: &optic_protocol::VisionTelemetry, modality: Modality, flags: u8) {
+        self.mailbox.publish(telemetry, modality, flags);
+    }
+
+    pub fn leased_pids(&self) -> Vec<u32> {
+        self.leases
+            .lock()
+            .unwrap()
+            .leases()
+            .iter()
+            .map(|l| l.pid)
+            .collect()
+    }
+
+    pub fn expire_leases(&self) -> usize {
+        let now = self.now_us();
+        let mut table = self.leases.lock().unwrap();
+        let expired = table.expire(now);
+        let active = table.active_modality();
+        drop(table);
+        self.mailbox.set_status(active, 0);
+        expired.len()
+    }
+
+    pub fn on_process_exit(&self, pid: u32) -> usize {
+        let mut table = self.leases.lock().unwrap();
+        let removed = table.on_process_exit(pid);
+        let active = table.active_modality();
+        drop(table);
+        self.mailbox.set_status(active, 0);
+        removed.len()
+    }
+}
+
+fn create_pipe_instance(pipe_name: &str) -> Result<HANDLE, PipeError> {
+    let w = wide(pipe_name);
+    let sd = build_sd(IPC_SDDL_FULL).map_err(PipeError::Security)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: BOOL(0),
+    };
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(w.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            PIPE_BUFFER,
+            PIPE_BUFFER,
+            0,
+            Some(&sa),
+        )
+    };
+    unsafe {
+        LocalFree(HLOCAL(sd.0));
+    }
+    if handle == INVALID_HANDLE_VALUE || handle.0.is_null() {
+        return Err(PipeError::Create(WinError::from_win32()));
+    }
+    Ok(handle)
+}
+
+fn handle_client(handle: HANDLE, pid: u32, state: Arc<HostState>) {
+    loop {
+        let mut buf = [0u8; REQ_SIZE];
+        let mut read = 0u32;
+        let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) };
+        if ok.is_err() || read as usize != REQ_SIZE {
+            break;
+        }
+        let req = unsafe { ptr::read_unaligned(buf.as_ptr() as *const ControlRequest) };
+        let resp = state.handle(pid, &req);
+        let bytes = unsafe {
+            core::slice::from_raw_parts(&resp as *const ControlResponse as *const u8, RESP_SIZE)
+        };
+        let mut written = 0u32;
+        if unsafe { WriteFile(handle, Some(bytes), Some(&mut written), None) }.is_err() {
+            break;
+        }
+    }
+    unsafe {
+        let _ = DisconnectNamedPipe(handle);
+        let _ = CloseHandle(handle);
+    }
+}
+
+/// Accept loop: one thread per connected client, a fresh instance per connection.
+pub fn serve_pipe(
+    pipe_name: &str,
+    state: Arc<HostState>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), PipeError> {
+    while !stop.load(Ordering::Relaxed) {
+        let handle = create_pipe_instance(pipe_name)?;
+        let connected = unsafe { ConnectNamedPipe(handle, None) };
+        if let Err(err) = connected {
+            if err.code() != ERROR_PIPE_CONNECTED.into() {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                return Err(PipeError::Connect(err));
+            }
+        }
+        let mut pid = 0u32;
+        let _ = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
+        let state = Arc::clone(&state);
+        let owned = SendHandle(handle);
+        std::thread::spawn(move || {
+            let h = owned;
+            handle_client(h.0, pid, state);
+        });
+    }
+    Ok(())
+}
+
+/// Poll leased PIDs and revoke leases whose process has exited.
+///
+/// `OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForSingleObject(0)` signals as soon as the process
+/// terminates; the 20 ms poll bounds the detection latency.
+pub fn spawn_crash_watcher(
+    state: Arc<HostState>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            for pid in state.leased_pids() {
+                unsafe {
+                    match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                        Ok(handle) => {
+                            let signaled = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+                            let _ = CloseHandle(handle);
+                            if signaled {
+                                state.on_process_exit(pid);
+                            }
+                        }
+                        Err(_) => {
+                            // Process no longer exists.
+                            state.on_process_exit(pid);
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    })
+}
+
+pub struct PipeClient {
+    handle: HANDLE,
+}
+
+// The client handle is only used from one thread at a time.
+unsafe impl Send for PipeClient {}
+
+impl PipeClient {
+    /// Connect to the control pipe, retrying briefly while the host is still starting.
+    pub fn connect(pipe_name: &str) -> Result<Self, PipeError> {
+        let w = wide(pipe_name);
+        let mut last_err = None;
+        for attempt in 0..50 {
+            match unsafe {
+                CreateFileW(
+                    PCWSTR(w.as_ptr()),
+                    (windows::Win32::Foundation::GENERIC_READ
+                        | windows::Win32::Foundation::GENERIC_WRITE)
+                        .0,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            } {
+                Ok(handle) => return Ok(Self { handle }),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 49 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        Err(PipeError::Create(last_err.expect("at least one attempt")))
+    }
+
+    pub fn call(&self, req: &ControlRequest) -> Result<ControlResponse, PipeError> {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(req as *const ControlRequest as *const u8, REQ_SIZE)
+        };
+        let mut written = 0u32;
+        unsafe { WriteFile(self.handle, Some(bytes), Some(&mut written), None) }
+            .map_err(PipeError::Io)?;
+        let mut buf = [0u8; RESP_SIZE];
+        let mut read = 0u32;
+        unsafe { ReadFile(self.handle, Some(&mut buf), Some(&mut read), None) }
+            .map_err(PipeError::Io)?;
+        if read as usize != RESP_SIZE {
+            return Err(PipeError::Io(WinError::from_win32()));
+        }
+        Ok(unsafe { ptr::read_unaligned(buf.as_ptr() as *const ControlResponse) })
+    }
+}
+
+impl Drop for PipeClient {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    fn unique_pipe(tag: &str) -> String {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!(
+            "\\\\.\\pipe\\OpticBus_Test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            n
+        )
+    }
+
+    fn unique_shm(tag: &str) -> String {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!(
+            "Local\\OpticBus_PipeTest_{}_{}_{}",
+            std::process::id(),
+            tag,
+            n
+        )
+    }
+
+    fn request(op: ControlOp, modality: Modality, lease_id: u64) -> ControlRequest {
+        ControlRequest {
+            magic: OPTIC_MAGIC,
+            op,
+            modality,
+            sample_index: 0,
+            _pad: 0,
+            client_pid: 0,
+            lease_id,
+            target_uv: [0.0; 2],
+            frame_timestamp_us: 0,
+        }
+    }
+
+    fn state(tag: &str) -> Arc<HostState> {
+        let mailbox = SharedMailbox::create(&unique_shm(tag)).unwrap();
+        Arc::new(HostState::new(mailbox, 1_000_000))
+    }
+
+    #[test]
+    fn request_handling_covers_priority_and_identity() {
+        let st = state("handle");
+        let r1 = st.handle(100, &request(ControlOp::AcquireLease, Modality::HeadEye, 0));
+        assert_eq!(r1.status, control_status::OK);
+        assert_eq!(r1.active_modality, Modality::HeadEye);
+        assert!(r1.lease_id > 0);
+
+        let r2 = st.handle(200, &request(ControlOp::AcquireLease, Modality::Guard, 0));
+        assert_eq!(r2.status, control_status::YIELDED_TO_HIGHER_PRIORITY);
+        assert_eq!(r2.active_modality, Modality::HeadEye);
+
+        let r3 = st.handle(200, &request(ControlOp::AcquireLease, Modality::Hand, 0));
+        assert_eq!(r3.status, control_status::OK);
+        assert_eq!(r3.active_modality, Modality::Hand);
+
+        // The preempted HeadEye lease is gone.
+        let r4 = st.handle(
+            100,
+            &request(ControlOp::Heartbeat, Modality::HeadEye, r1.lease_id),
+        );
+        assert_eq!(r4.status, control_status::INVALID_REQUEST);
+
+        // Wrong PID cannot release the Hand lease.
+        let r5 = st.handle(
+            100,
+            &request(ControlOp::ReleaseLease, Modality::Hand, r3.lease_id),
+        );
+        assert_eq!(r5.status, control_status::INVALID_REQUEST);
+
+        let r6 = st.handle(
+            200,
+            &request(ControlOp::ReleaseLease, Modality::Hand, r3.lease_id),
+        );
+        assert_eq!(r6.status, control_status::OK);
+        assert_eq!(r6.active_modality, Modality::Idle);
+
+        let bad = ControlRequest {
+            magic: 0,
+            ..request(ControlOp::QueryStatus, Modality::Idle, 0)
+        };
+        assert_eq!(st.handle(1, &bad).status, control_status::INVALID_REQUEST);
+    }
+
+    #[test]
+    fn pipe_round_trip_uses_real_client_pid() {
+        let pipe_name = unique_pipe("roundtrip");
+        let st = state("pipe_roundtrip");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let st = Arc::clone(&st);
+            let stop = Arc::clone(&stop);
+            let name = pipe_name.clone();
+            std::thread::spawn(move || {
+                let _ = serve_pipe(&name, st, stop);
+            })
+        };
+
+        let client = PipeClient::connect(&pipe_name).expect("connect to pipe");
+        let resp = client
+            .call(&request(ControlOp::AcquireLease, Modality::HeadEye, 0))
+            .expect("acquire");
+        assert_eq!(resp.status, control_status::OK);
+        assert_eq!(resp.active_modality, Modality::HeadEye);
+        assert!(resp.lease_id > 0);
+
+        let status = client
+            .call(&request(ControlOp::QueryStatus, Modality::Idle, 0))
+            .expect("query");
+        assert_eq!(status.status, control_status::OK);
+        assert_eq!(status.active_modality, Modality::HeadEye);
+        assert_eq!(status.lease_id, resp.lease_id);
+
+        let release = client
+            .call(&request(
+                ControlOp::ReleaseLease,
+                Modality::HeadEye,
+                resp.lease_id,
+            ))
+            .expect("release");
+        assert_eq!(release.status, control_status::OK);
+        assert_eq!(release.active_modality, Modality::Idle);
+
+        stop.store(true, Ordering::Relaxed);
+        // Unblock the accept loop with one more connection.
+        let _ = PipeClient::connect(&pipe_name);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn crash_watcher_revokes_lease_when_process_exits() {
+        let st = state("crash");
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = spawn_crash_watcher(Arc::clone(&st), Arc::clone(&stop));
+
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Milliseconds 600"])
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        let resp = st.handle(pid, &request(ControlOp::AcquireLease, Modality::Hand, 0));
+        assert_eq!(resp.status, control_status::OK);
+        assert_eq!(st.active_modality(), Modality::Hand);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline && st.active_modality() != Modality::Idle {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            st.active_modality(),
+            Modality::Idle,
+            "lease should be reclaimed after the process exits"
+        );
+        let _ = child.wait();
+        stop.store(true, Ordering::Relaxed);
+        let _ = watcher.join();
+    }
+
+    #[test]
+    fn second_client_can_preempt_over_the_pipe() {
+        let pipe_name = unique_pipe("preempt");
+        let st = state("pipe_preempt");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let st = Arc::clone(&st);
+            let stop = Arc::clone(&stop);
+            let name = pipe_name.clone();
+            std::thread::spawn(move || {
+                let _ = serve_pipe(&name, st, stop);
+            })
+        };
+
+        let a = PipeClient::connect(&pipe_name).expect("client a");
+        let b = PipeClient::connect(&pipe_name).expect("client b");
+        let ra = a
+            .call(&request(ControlOp::AcquireLease, Modality::HeadEye, 0))
+            .unwrap();
+        assert_eq!(ra.status, control_status::OK);
+        let rb = b
+            .call(&request(ControlOp::AcquireLease, Modality::Hand, 0))
+            .unwrap();
+        assert_eq!(rb.status, control_status::OK);
+        assert_eq!(rb.active_modality, Modality::Hand);
+
+        let rq = a
+            .call(&request(ControlOp::QueryStatus, Modality::Idle, 0))
+            .unwrap();
+        assert_eq!(rq.active_modality, Modality::Hand);
+        assert_eq!(rq.lease_id, rb.lease_id);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = PipeClient::connect(&pipe_name);
+        let _ = server.join();
+    }
+}

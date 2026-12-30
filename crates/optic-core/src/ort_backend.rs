@@ -142,7 +142,7 @@ impl OrtBackend {
     fn build_session(&self, path: &Path) -> Result<Session, String> {
         init_shared_thread_pool(self.config.intra_threads, self.config.inter_threads)?;
         let build = || -> Result<Session, ort::Error> {
-            Ok(Session::builder()?
+            Session::builder()?
                 .with_optimization_level(GraphOptimizationLevel::Level3)?
                 .with_intra_threads(self.config.intra_threads)?
                 .with_inter_threads(self.config.inter_threads)?
@@ -150,7 +150,7 @@ impl OrtBackend {
                 .with_parallel_execution(false)?
                 .with_intra_op_spinning(true)?
                 .with_config_entry("session.use_env_allocators", "1")?
-                .commit_from_file(path)?)
+                .commit_from_file(path)
         };
         build().map_err(|e| e.to_string())
     }

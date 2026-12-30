@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.31 — 2026-12-31
+
+### Changed
+
+- clippy 清零：`cargo clippy --workspace --all-targets -- -D warnings` 无警告（原 28 条）。
+  - `RoiTracker::next` → `next_action`（避免与 `Iterator::next` 混淆）；
+  - `yuv_to_rgb` 用 `f32::clamp`；`write_rgb` / `nv12_sample` / `yuy2_sample` 标注 `too_many_arguments`；
+  - `solve6` / `solve_ridge` 标注 `needless_range_loop`（高斯-约当显式下标更清晰）；
+  - 校验函数用 `is_multiple_of(2)`；`ort_backend` 去掉多余的 `Ok(..?)`；
+  - 测试里 `repeat().take()` → `vec![0xA5u8; extra]`、下标循环改迭代器；`optic-gaze-calibrate` 合并重复 `if` 分支。
+- CI：Linux job 加 `cargo clippy -p optic-protocol -p optic-core -p opticbus-audit --all-targets -- -D warnings`，
+  Windows job 加 `cargo clippy --workspace --all-targets -- -D warnings`。
+
+### Verification
+
+- `cargo clippy --workspace --all-targets -- -D warnings` 退出码 0；`cargo test --workspace` 137 项通过。
+
 ## v0.1.30 — 2026-12-31
 
 ### Fixed

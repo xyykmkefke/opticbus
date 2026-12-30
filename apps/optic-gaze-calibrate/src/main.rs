@@ -736,9 +736,7 @@ fn run_window(check_only: bool, verify: bool) -> Result<(), String> {
                             "Check mode - look at a dot and see where the crosshair lands (ESC closes)"
                                 .to_string(),
                         );
-                    } else if verify {
-                        lease = Some(guard);
-                    } else if guard.start_gaze_calibration().is_ok() {
+                    } else if verify || guard.start_gaze_calibration().is_ok() {
                         lease = Some(guard);
                     } else {
                         flow.finish(false, "Host rejected StartGazeCalibration".to_string());

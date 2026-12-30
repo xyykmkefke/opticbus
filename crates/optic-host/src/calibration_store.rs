@@ -293,7 +293,7 @@ mod tests {
         }
         for extra in [1usize, 4, 16, 4096] {
             let mut extended = bytes.clone();
-            extended.extend(std::iter::repeat(0xA5).take(extra));
+            extended.extend(vec![0xA5u8; extra]);
             assert!(matches!(
                 CalibrationStore::from_bytes(&extended),
                 Err(StoreError::Corrupt(_))

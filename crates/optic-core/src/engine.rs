@@ -121,7 +121,7 @@ impl RoiTracker {
     }
 
     /// Advance one captured frame and return what the pipeline should run.
-    pub fn next(&mut self) -> TrackAction {
+    pub fn next_action(&mut self) -> TrackAction {
         let i = self.frame_index;
         self.frame_index = (self.frame_index + 1) % self.cycle_len();
         match self.modality {
@@ -233,7 +233,7 @@ impl<B: InferenceBackend> Engine<B> {
     }
 
     pub fn frame_action(&mut self) -> TrackAction {
-        self.tracker.next()
+        self.tracker.next_action()
     }
 
     /// Switch the active modality: drop the old session first, then create the new one.
@@ -378,38 +378,38 @@ mod tests {
         let mut tracker = RoiTracker::new(Modality::HeadEye);
         let roi = Roi::new(640.0, 360.0, 200.0, 200.0);
 
-        assert_eq!(tracker.next(), TrackAction::Detect);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
         tracker.on_detect(Some(roi), 0.9);
 
         for i in 1..CYCLE_FRAMES {
-            match tracker.next() {
+            match tracker.next_action() {
                 TrackAction::Landmark { roi: got } => {
                     assert!((got.w - 200.0 * FACE_ROI_EXPAND).abs() < 1e-3, "frame {i}");
                 }
                 other => panic!("frame {i}: expected landmark, got {other:?}"),
             }
         }
-        assert_eq!(tracker.next(), TrackAction::Detect);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
     }
 
     #[test]
     fn low_confidence_forces_redetect() {
         let mut tracker = RoiTracker::new(Modality::HeadEye);
         let roi = Roi::new(640.0, 360.0, 200.0, 200.0);
-        assert_eq!(tracker.next(), TrackAction::Detect);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
         tracker.on_detect(Some(roi), 0.9);
-        assert!(matches!(tracker.next(), TrackAction::Landmark { .. }));
+        assert!(matches!(tracker.next_action(), TrackAction::Landmark { .. }));
         tracker.on_landmark(roi, 0.5);
-        assert_eq!(tracker.next(), TrackAction::Detect);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
     }
 
     #[test]
     fn hand_expands_roi_by_1_3_and_redetects_when_lost() {
         let mut tracker = RoiTracker::new(Modality::Hand);
         let roi = Roi::new(500.0, 400.0, 100.0, 80.0);
-        assert_eq!(tracker.next(), TrackAction::Detect);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
         tracker.on_detect(Some(roi), 0.95);
-        match tracker.next() {
+        match tracker.next_action() {
             TrackAction::Landmark { roi: got } => {
                 assert!((got.w - 130.0).abs() < 1e-3);
                 assert!((got.h - 104.0).abs() < 1e-3);
@@ -417,21 +417,21 @@ mod tests {
             other => panic!("expected landmark, got {other:?}"),
         }
         tracker.on_landmark(roi, 0.2);
-        assert_eq!(tracker.next(), TrackAction::Detect);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
     }
 
     #[test]
     fn guard_runs_at_three_hertz_and_idle_skips() {
         let mut guard = RoiTracker::new(Modality::Guard);
-        assert_eq!(guard.next(), TrackAction::Detect);
+        assert_eq!(guard.next_action(), TrackAction::Detect);
         for _ in 1..GUARD_STRIDE_FRAMES {
-            assert_eq!(guard.next(), TrackAction::Skip);
+            assert_eq!(guard.next_action(), TrackAction::Skip);
         }
-        assert_eq!(guard.next(), TrackAction::Detect);
+        assert_eq!(guard.next_action(), TrackAction::Detect);
 
         let mut idle = RoiTracker::new(Modality::Idle);
         for _ in 0..10 {
-            assert_eq!(idle.next(), TrackAction::Skip);
+            assert_eq!(idle.next_action(), TrackAction::Skip);
         }
     }
 

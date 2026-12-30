@@ -15,6 +15,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Protocol, core and audit gates
         run: cargo test -p optic-protocol -p optic-core -p opticbus-audit
+      - name: Clippy (Linux-buildable crates, warnings are errors)
+        run: cargo clippy -p optic-protocol -p optic-core -p opticbus-audit --all-targets -- -D warnings
       - name: ORT backend feature compiles without runtime assets
         run: cargo check -p optic-core --features ort-backend
       - name: Pixel pipeline benchmark
@@ -31,6 +33,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace
         run: cargo check --workspace
+      - name: Clippy (whole workspace, warnings are errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests
         run: cargo test --workspace
       - name: Release host and PE network-import gate

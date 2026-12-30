@@ -21,9 +21,9 @@ NV12，只有 YUY2-only 的 UVC 相机会走到 YUY2）。结果：这类相机�
 `cargo clippy --workspace --all-targets` 当前 28 条警告（`is_multiple_of`、`clamp`、needless range loop、
 too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、unneeded `Ok(?`、同型转换）。
 
-- [ ] 2.1 修掉全部警告（不改变行为；`too_many_arguments` 用 `#[allow]` 或小结构体，按最小改动选）。
-- [ ] 2.2 CI Linux job 加 `cargo clippy --workspace --all-targets -- -D warnings`。
-- [ ] 2.3 文档 + 提交。
+- [x] 2.1 修掉全部 28 条警告（`next` → `next_action`、`clamp`、`too_many_arguments`/`needless_range_loop` 标注、`is_multiple_of`、去掉多余 `Ok(?)`、`vec![0xA5; n]`、迭代器、合并重复 `if`）。
+- [x] 2.2 CI：Linux job 加 `cargo clippy -p optic-protocol -p optic-core -p opticbus-audit --all-targets -- -D warnings`（host 仅 Windows 可编译），Windows job 加全 workspace clippy。
+- [x] 2.3 `cargo clippy --workspace --all-targets -- -D warnings` 退出 0、137 测试通过；CHANGELOG v0.1.31。
 
 ## 轨道 3 — 几何 / 解码 / 滤波 / 引擎 / 客户端的边界与随机化测试
 
@@ -73,3 +73,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 
 - 2026-12-31：计划创建；从轨道 1.1 开始。
 - 2026-12-31：轨道 1 完成（v0.1.30）——YUY2 相机端到端（`FrameRef` + 管线 + 托盘循环 + `--yuy2` 回放 + `FRAME_SLACK` 32），发现并补上第二轮留下的真缺口。下一步轨道 2（clippy 清零）。
+- 2026-12-31：轨道 2 完成（v0.1.31）——clippy 28 → 0 并进 CI（Linux 可编译三包 + Windows 全 workspace）。下一步轨道 3（几何/解码/滤波/引擎/客户端边界测试）。

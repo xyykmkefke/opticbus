@@ -235,7 +235,7 @@ fn yuv_to_rgb(y: f32, cb: f32, cr: f32) -> [f32; 3] {
     let r = yf + 1.402 * v;
     let g = yf - 0.344_136 * u - 0.714_136 * v;
     let b = yf + 1.772 * u;
-    [r.min(255.0).max(0.0), g.min(255.0).max(0.0), b.min(255.0).max(0.0)]
+    [r.clamp(0.0, 255.0), g.clamp(0.0, 255.0), b.clamp(0.0, 255.0)]
 }
 
 #[inline(always)]
@@ -244,6 +244,7 @@ fn fixed16(v: f32, max: f32) -> i64 {
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn write_rgb(
     dst: &mut [f32],
     nchw: bool,
@@ -280,6 +281,7 @@ fn write_rgb(
 /// `uc` must already be clamped to `[0, (width - 1) << 16]`; row offsets and weights come
 /// from the destination row.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn nv12_sample(
     y_ptr: *const u8,
     uv_ptr: *const u8,
@@ -332,7 +334,7 @@ fn validate_nv12(frame: &Nv12Frame) -> Result<(), PixelError> {
     if frame.width < 2 || frame.height < 2 {
         return Err(PixelError::InvalidFrame);
     }
-    if frame.width % 2 != 0 || frame.height % 2 != 0 {
+    if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2) {
         return Err(PixelError::OddDimensions);
     }
     let y_need = (frame.height - 1) * frame.y_stride + frame.width;
@@ -347,7 +349,7 @@ fn validate_yuy2(frame: &Yuy2Frame) -> Result<(), PixelError> {
     if frame.width < 2 || frame.height < 2 {
         return Err(PixelError::InvalidFrame);
     }
-    if frame.width % 2 != 0 {
+    if !frame.width.is_multiple_of(2) {
         return Err(PixelError::OddDimensions);
     }
     let need = (frame.height - 1) * frame.stride + frame.width * 2;
@@ -860,6 +862,7 @@ fn yuy2_avx2_eligible(frame: &Yuy2Frame, inv: &Affine2x3, spec: &TensorSpec) -> 
 /// # Safety
 /// `x0 = uc >> 16` and the clamped chroma pair must lie inside the validated rows.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn yuy2_sample(
     data_ptr: *const u8,
     w: usize,
@@ -1698,7 +1701,7 @@ mod tests {
                 if i >= stride * h {
                     return 0;
                 }
-                let col = (i % stride) as usize;
+                let col = i % stride;
                 if col >= w * 2 {
                     return 128;
                 }
@@ -2005,8 +2008,8 @@ mod tests {
         let (w, h) = (96usize, 48usize);
         let mut y = vec![0u8; w * h + 32];
         let mut uv = vec![0u8; w * (h / 2) + 32];
-        for i in 0..w * h {
-            y[i] = (16 + ((i * 37 + (i / w) * 11) % 220)) as u8;
+        for (i, slot) in y.iter_mut().take(w * h).enumerate() {
+            *slot = (16 + ((i * 37 + (i / w) * 11) % 220)) as u8;
         }
         for row in 0..h / 2 {
             for col in 0..w {

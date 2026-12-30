@@ -165,6 +165,7 @@ fn project_pose(
     ]
 }
 
+#[allow(clippy::needless_range_loop)]
 fn solve6(mut a: [[f32; 6]; 6], mut b: [f32; 6]) -> Option<[f32; 6]> {
     for col in 0..6 {
         let mut pivot = col;
@@ -530,6 +531,7 @@ fn feature_row(world: [f32; 2], blend: [f32; 5]) -> [f32; CALIB_FEATURES] {
 }
 
 /// Gauss-Jordan elimination with partial pivoting on `[a | b]`, `p` unknowns, 2 outputs.
+#[allow(clippy::needless_range_loop)]
 fn solve_ridge(
     mut a: [[f32; CALIB_FEATURES]; CALIB_FEATURES],
     mut b: [[f32; 2]; CALIB_FEATURES],

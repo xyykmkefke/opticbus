@@ -794,3 +794,41 @@ panel top edge) and fx ~ 790 px for 1280x720 at 78 deg HFOV.
 linear map with feature clamping and [0, 1] output clamping, and `target_region_hits` /
 `per_target_hits` on synthetic 6/9 and 9/9 cases. The Linux CI job creates a venv, installs numpy
 and runs it, so the Python evaluation math is executed in CI instead of only syntax-checked.
+
+### 8.11 Panic audit, model probe refresh, offline soak harness (v1.1.4)
+
+**Panic audit.** Every `unwrap` / `expect` / `panic!` outside `#[cfg(test)]` in `crates/`, `apps/`
+and `tests/` was listed and reviewed (28 sites):
+
+- `pixel.rs` `Tensors`: allocation failure (`expect("tensor allocation failed")`) - abort on OOM.
+- `calibration_store.rs`: `try_into().unwrap()` on a fixed 8-byte slice - cannot fail.
+- `camera_mf.rs`: `sample.unwrap()` directly after `if ... || sample.is_none() { return Ok(None) }`.
+- `ipc_pipe.rs`: `Mutex::lock().unwrap()` (poisoning only), `last_err.expect(...)` in a 50-iteration
+  retry loop that always records an error before returning.
+- `main.rs`: `partial_cmp().unwrap()` on `u64` latency samples (no NaN possible).
+- benches, integration tests and the `spawn_test_host` test helper: test-only.
+
+No `unwrap` on external input remains in the production paths.
+
+**Model probe refresh** (`optic-host --probe-models 20`, release host v1.1.3, same models as
+v1.0.0; 20 runs each, 4 intra threads):
+
+| Model | mean | p50 | p99 |
+| --- | --- | --- | --- |
+| `face_detection_yunet_2026may.onnx` (Guard / HeadEye detect) | 1.78 / 2.20 ms | 1.71 / 2.07 ms | 2.09 / 3.10 ms |
+| `face_landmarker_v2.onnx` | 4.65 ms | 4.56 ms | 5.51 ms |
+| `face_blendshapes.onnx` | 0.67 ms | 0.66 ms | 0.73 ms |
+| `palm_detection.onnx` | 4.74 ms | 4.86 ms | 5.61 ms |
+| `hand_landmarker.onnx` | 1.38 ms | 1.34 ms | 1.72 ms |
+
+`--check-models` reports all 5 models present and `onnxruntime.dll` 1.20.24 next to the host.
+Same picture as v1.0.0 within run-to-run noise; the HeadEye 4 ms gap is unchanged.
+
+**Offline soak harness.** `scripts/soak.ps1 -Replay <nv12> [-Width W -Height H]` runs the replay
+pipeline without the camera, samples working set / private bytes / threads every `-IntervalSec`
+into a CSV and measures drift from the first sample at or after 2 s (so model start-up is not
+counted as a leak). Verified: `-Replay exp_auto.nv12 -Frames 800 -IntervalSec 1 -RequirePass` ->
+5.1 s, `process: mean 5528 us p50 5436 us p99 8148 us max 12217 us over 800 frames`, working set
+53.5 -> 53.6 MB, private 53.9 -> 53.9 MB, max 7 threads, `replay verdict: DONE`, exit 0.
+`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p optic-protocol -p optic-core -p opticbus-audit`
+passes locally and is now a Linux CI step.

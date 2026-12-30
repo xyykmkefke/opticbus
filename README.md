@@ -259,6 +259,7 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v1.1.4 | 2026-12-31 | `soak.ps1 -Replay` 离线浸泡模式（不开相机，CSV + 漂移基线 2 s，实测 800 帧 ws 53.5 → 53.6 MB）；`unwrap/expect` 非测试代码审计（28 处全部为分配失败/固定切片/互斥锁毒化/前置判空）；模型探测刷新（YuNet 1.78–2.20 ms、Face Landmarker 4.65 ms、blendshapes 0.67 ms、palm 4.74 ms、hand 1.38 ms）；Linux CI 增加 `RUSTDOCFLAGS=-D warnings cargo doc` |
 | v1.1.3 | 2026-12-31 | `eval_gaze.py --selftest`（仅 numpy：区域映射、岭回归拟合/预测与限幅、区域命中）并进 Linux CI（venv + numpy）；README 目录树与 AGENT_KICKOFF 第三轮状态更新 |
 | v1.1.2 | 2026-12-31 | `eval_gaze.py --adopt-check`（矩阵上逐候选采纳判定，全部 reject）；空闲托盘宿主实测 `--status --json`（`{"running":true,...}`，退出码 0，托盘退出码 0）；`gaze_calib` / `pipeline` 4 项新测试（155 → 159） |
 | v1.1.1 | 2026-12-31 | PnP LM 收敛阈值 1e-9 → 1e-5（每帧几何阶段 2.34 → 2.0 µs，最坏 9.1 → 5.2 µs，回放输出逐位不变）；`eval_gaze.py` 跨会话矩阵模式（误差 + 区域命中）；CI 校验 `--status --json` 与 `region_hits=9/9`；4000 帧离线回放浸泡（工作集 53.4 → 53.6 MB） |

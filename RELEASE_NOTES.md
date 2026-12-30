@@ -1,6 +1,6 @@
-# OpticBus v1.1.3 发布说明
+# OpticBus v1.1.4 发布说明
 
-2026-12-31 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。第三轮发布，汇总 v0.1.30–v0.1.34、v1.1.1、v1.1.2、v1.1.3。
+2026-12-31 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。第三轮发布，汇总 v0.1.30–v0.1.34 与 v1.1.1–v1.1.4。
 
 ## 本轮变化（相对 v1.0.0）
 
@@ -25,7 +25,7 @@
 | `crates/optic-client` | RAII 租约守卫 + 无锁遥测读取器（`latest` / `by_timestamp` / `wait_for_frame`）；`examples/minimal_client.rs` 最小示例 |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗；`--region` 3×3 注视区域网格（6 帧驻留滞回） |
 | `apps/optic-gaze-calibrate` | 全屏 9 点标定 / `--verify` 精度验证（带 3×3 区域命中）/ `--check` 实时准星 |
-| `scripts/` | `check.sh` 一键门禁、`install.ps1` / `uninstall.ps1`、`soak.ps1` 浸泡测试、`eval_gaze.py` 离线模型评估（含区域命中列）、`package.ps1` 发布打包 |
+| `scripts/` | `check.sh` 一键门禁、`install.ps1` / `uninstall.ps1`、`soak.ps1` 浸泡测试（实景 `--sla` 或 `-Replay <nv12>` 离线模式）、`eval_gaze.py` 离线模型评估（区域命中列 / 跨会话矩阵 / 采纳规则 / `--selftest`）、`package.ps1` 发布打包 |
 
 安装：`powershell -ExecutionPolicy Bypass -File scripts\install.ps1`（装到 `%LOCALAPPDATA%\OpticBus\app`，
 可选 `-Autostart`），或直接解压 zip 后运行 `scripts\install.ps1`（zip 内已含 exe、dll、模型）。
@@ -43,13 +43,15 @@
   均 ≤ 0.05 µs；每帧合计 **2.0 µs 均值 / 2.1 µs p99**（预算 20 µs，基准内断言）；最坏情况（地标与模型不一致，
   PnP 被拒走 2D 回退）5.2 µs（LM 阈值 1e-5 之前为 9.1 µs）。
 - **离线回放浸泡**（`--nv12 exp_auto.nv12 1280 720 4000`，release + 真实模型）：22.7 s、5.7 ms/帧、
-  p99 8.3 ms、工作集 53.4 → 53.6 MB、私有 54.8 → 55.0 MB，4000/4000 帧有效（conf 1.000）。
+  p99 8.3 ms、工作集 53.4 → 53.6 MB、私有 54.8 → 55.0 MB，4000/4000 帧有效（conf 1.000）；可用
+  `scripts\soak.ps1 -Replay <nv12>` 复现（800 帧：ws 53.5 → 53.6 MB、私有 53.9 → 53.9 MB）。
 - **YUY2 回放对照**（同一 1280×720 帧 `exp_auto.nv12` / `exp_auto.yuy2`，release 宿主，3 次迭代）：
   NV12 conf 1.000、euler [5.1, -7.7, -5.5]、gaze [-0.038, -0.067]、uv [0.476, 0.524]、blendshape_max 0.745；
   YUY2 conf 1.000、euler [5.2, -7.5, -5.5]、gaze [-0.042, -0.061]、uv [0.474, 0.520]、blendshape_max 0.742
   （差异来自 4:2:0 与 4:2:2 的垂直色度网格）。`--modality guard` 置 `intruder_alert=1`，`--modality hand` 正常跑完。
-- **推理**（`--probe-models 60`，4 intra 线程，v1.0.0 实测，本轮未改模型）：YuNet 1.68 ms、Face Landmarker 4.38 ms、
-  blendshapes 0.63 ms、palm 4.19 ms、hand landmarker 1.27 ms。HeadEye 关键点帧约 5.2 ms（**超出 4 ms 目标**；
+- **推理**（`--probe-models 20`，4 intra 线程，v1.1.3 release 复测）：YuNet 1.78 / 2.20 ms（Guard / HeadEye）、
+  Face Landmarker 4.65 ms、blendshapes 0.67 ms、palm 4.74 ms、hand landmarker 1.38 ms（v1.0.0 实测为
+  1.68 / 4.38 / 0.63 / 4.19 / 1.27 ms，差异在轮间噪声内）。HeadEye 关键点帧约 5.2 ms（**超出 4 ms 目标**；
   int8 量化实测慢 2.5–6 倍已否决），Hand 4.2 / 1.3 ms（< 8 ms），Guard 1.7 ms。
 - **延迟**（`--sla 60` 空闲机器，v1.0.0 实测）：crop 179.8 µs、e2e 5.56 ms 均值 / 10.26 ms p99、60/60 有效帧 → PASS。
   桌面负载下同一二进制 e2e 10.01 ms 均值 / 15.26 ms p99 → 门禁 FAIL（预算只在空闲机器成立）。
@@ -71,12 +73,12 @@
 - 标定跨会话会漂移：同轮 verify 区域 9/9，跨会话两组配对降到 3/9（见上）。
 - 本机相机协商 NV12，YUY2 实景未测（用 `--yuy2` 回放同一帧代替）。
 - 托盘图标外观与右键菜单未由人工目视确认（图标/菜单路径已在真实桌面验证）。
-- 以下 `[live]` 项待用户在场时执行（`PLAN_15H_R3.md` 轨道 7）：v1.1.2 新构建的 3 分钟浸泡复测、
+- 以下 `[live]` 项待用户在场时执行（`PLAN_15H_R3.md` 轨道 7）：v1.1.4 新构建的 3 分钟浸泡复测、
   带区域命中统计的 `--verify` 实景复测、YUY2-only 实景相机。
   （离线替代：4000 帧回放浸泡、离线回放对照、空闲托盘宿主的 `--status --json` 实测均已完成，见上。）
 
 ## 校验
 
-`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.3.zip` 并在旁边写入 `OpticBus-v1.1.3.zip.sha256`
-（`<sha256>  OpticBus-v1.1.3.zip`）；重新校验：`certutil -hashfile OpticBus-v1.1.3.zip SHA256`
-或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.3.zip`。
+`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.4.zip` 并在旁边写入 `OpticBus-v1.1.4.zip.sha256`
+（`<sha256>  OpticBus-v1.1.4.zip`）；重新校验：`certutil -hashfile OpticBus-v1.1.4.zip SHA256`
+或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.4.zip`。

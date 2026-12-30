@@ -2,6 +2,25 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.4 — 2026-12-31
+
+### Added
+
+- `scripts/soak.ps1 -Replay <nv12> [-Width W -Height H]`：离线浸泡模式（不打开相机），对同一原始 NV12 帧跑
+  `Frames` 次完整管线（裁剪 / 模型 / 几何 / 标定 / 发布），按 `-IntervalSec` 采样工作集/私有字节/线程写入 CSV；
+  漂移基线取 2 s 之后的首个采样（模型启动不计为泄漏）；`-RequirePass` 在缺少 `process: ... over N frames`
+  摘要时退出码 2。实测 `-Frames 800 -IntervalSec 1`：5.1 s、mean 5528 µs / p50 5436 / p99 8148 / max 12217，
+  工作集 53.5 → 53.6 MB、私有 53.9 → 53.9 MB、7 线程、`replay verdict: DONE`、退出码 0。
+- Linux CI 增加 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p optic-protocol -p optic-core -p opticbus-audit`。
+
+### Verification
+
+- 非测试代码 `unwrap/expect/panic!` 审计（28 处）：分配失败、固定 8 字节切片、互斥锁毒化、50 次重试循环的
+  `expect`、`u64` 排序、前置 `is_none()` 判空，其余均为基准/测试；生产路径不再有对外部输入的 `unwrap`。
+- `--probe-models 20`（v1.1.3 release）：YuNet 1.78 / 2.20 ms（Guard / HeadEye）、Face Landmarker 4.65 ms、
+  blendshapes 0.67 ms、palm 4.74 ms、hand 1.38 ms；`--check-models` 5 个模型齐全、`onnxruntime.dll` 1.20.24。
+- 见 `VERIFICATION.md` §8.11。
+
 ## v1.1.3 — 2026-12-31
 
 ### Added

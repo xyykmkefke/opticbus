@@ -19,6 +19,8 @@ jobs:
         run: cargo clippy -p optic-protocol -p optic-core -p opticbus-audit --all-targets -- -D warnings
       - name: ORT backend feature compiles without runtime assets
         run: cargo check -p optic-core --features ort-backend
+      - name: Rustdoc builds without warnings (Linux-buildable crates)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p optic-protocol -p optic-core -p opticbus-audit
       - name: Pixel and geometry benchmarks (geometry budget is asserted in the bench)
         run: cargo bench -p optic-core
       - name: Python tool syntax and self-test

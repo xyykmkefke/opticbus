@@ -75,6 +75,13 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - [x] 9.2 README 目录树与仓库实际结构对齐；`AGENT_KICKOFF.md` 增加第三轮状态（文档位置、实测数字、测试 159）。
 - [x] 9.3 文档与发布 v1.1.3：CHANGELOG v1.1.3、RELEASE_NOTES v1.1.3、VERIFICATION §8.10、重新出包 `dist/OpticBus-v1.1.3.zip`（sha256 `c1af925594b3b4d7544a2590c1a00af48659ebb4e61a7ff411692cea68dd05f0`，`Get-FileHash` 复核）、标签 `v1.1.3`。
 
+## 轨道 10 — 第三轮追加 3（v1.1.4）
+
+- [x] 10.1 `scripts/soak.ps1 -Replay <nv12>` 离线浸泡模式（不开相机）：完整管线回放 + CSV 采样 + 2 s 漂移基线 + `-RequirePass`；实测 800 帧 5.1 s、ws 53.5 → 53.6 MB、私有 53.9 → 53.9 MB、`replay verdict: DONE`。
+- [x] 10.2 非测试代码 `unwrap/expect/panic!` 审计（28 处，全部有依据；生产路径无对外部输入的 `unwrap`）；`--probe-models 20` 刷新（YuNet 1.78/2.20、Face 4.65、blendshapes 0.67、palm 4.74、hand 1.38 ms）；`--check-models` 5 模型 + ORT 1.20.24。
+- [x] 10.3 Linux CI 增加 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`（三包，本地已过）。
+- [x] 10.4 文档与发布 v1.1.4：CHANGELOG v1.1.4、RELEASE_NOTES v1.1.4、VERIFICATION §8.11、README 迭代记录、重新出包 `dist/OpticBus-v1.1.4.zip`、标签 `v1.1.4`。
+
 ## 执行顺序与时间预算（累计 ~15 h）
 
 | 时段 | 任务 |
@@ -99,3 +106,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 8 完成（v1.1.1）——PnP LM 阈值 1e-5（几何阶段 2.0 µs / 最坏 5.2 µs，回放不变）、`eval_gaze.py` 矩阵模式、CI 断言、4000 帧离线浸泡、重新出包并打标签 v1.1.1。
 - 2026-12-31：轨道 8 追加完成（v1.1.2）——`--adopt-check`（全部 reject）、空闲托盘宿主 `--status --json` 实测、`gaze_calib`/`pipeline` 4 项测试（155 → 159）、重新出包并打标签 v1.1.2。
 - 2026-12-31：轨道 9 完成（v1.1.3）——`eval_gaze.py --selftest` 进 Linux CI（venv + numpy）、README 目录树、AGENT_KICKOFF 第三轮状态；重新出包并打标签 v1.1.3。
+- 2026-12-31：轨道 10 完成（v1.1.4）——`soak.ps1 -Replay` 离线浸泡、panic 审计、模型探测刷新、rustdoc 门禁进 CI；重新出包并打标签 v1.1.4。

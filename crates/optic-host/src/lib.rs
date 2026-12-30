@@ -7,3 +7,4 @@ pub mod ipc_pipe;
 pub mod lease;
 pub mod power;
 pub mod power_notify;
+pub mod sla;

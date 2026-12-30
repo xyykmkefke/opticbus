@@ -4,12 +4,14 @@
 //!   optic-host                 run the tray host
 //!   optic-host --selftest      exercise shm + pipe + publish/read without a camera
 //!   optic-host --frames N      capture N frames from device 0, crop them, publish telemetry
+//!   optic-host --sla N         same loop, then print the p50/p99 SLA report and gate verdict
 
 use optic_core::engine::Roi;
 use optic_core::pixel::{crop_affine_nv12, Nv12Frame, TensorBuffer, TensorSpec};
 use optic_host::camera_mf::{enumerate_devices, CameraSession, CapturedFrame, FrameFormat, MfGuard};
 use optic_host::ipc_pipe::{serve_pipe, HostState, PipeClient};
 use optic_host::ipc_shm::SharedMailbox;
+use optic_host::sla::SlaReport;
 use optic_protocol::{
     control_status, ControlOp, ControlRequest, ControlResponse, FaceTelemetry, HandTelemetry,
     Modality, VisionTelemetry, HOST_MUTEX_NAME, OPTIC_MAGIC, PIPE_NAME, SHM_NAME,
@@ -165,7 +167,7 @@ fn run_selftest() -> Result<(), String> {
     Ok(())
 }
 
-fn run_capture(frames: usize) -> Result<(), String> {
+fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
     let _mf = MfGuard::start().map_err(|e| format!("mf start: {e}"))?;
     let devices = enumerate_devices().map_err(|e| format!("enumerate: {e}"))?;
     println!("video devices: {}", devices.len());
@@ -199,28 +201,35 @@ fn run_capture(frames: usize) -> Result<(), String> {
     let inv = roi.inverse_affine(spec.width, spec.height);
     let mut crop_us = Vec::with_capacity(frames);
     let mut e2e_us = Vec::with_capacity(frames);
+    let mut interval_us = Vec::with_capacity(frames);
     let started = Instant::now();
+    let mut last_dequeue: Option<Instant> = None;
 
     let mut seen = 0usize;
     while seen < frames {
         let Some(captured) = session.read_frame().map_err(|e| format!("read: {e}"))? else {
             continue;
         };
+        let dequeue = Instant::now();
+        if let Some(prev) = last_dequeue {
+            interval_us.push(dequeue.duration_since(prev).as_micros() as u64);
+        }
+        last_dequeue = Some(dequeue);
+
         let t0 = Instant::now();
         if captured.format == FrameFormat::Nv12 && captured.data.len() >= fmt.width * fmt.height * 3 / 2 {
             let nv12 = nv12_frame(&captured, &fmt);
             crop_affine_nv12(&nv12, &inv, &spec, tensor.as_mut_slice())
                 .map_err(|e| format!("crop: {e}"))?;
         }
-        let crop_elapsed = t0.elapsed().as_micros() as u64;
-        crop_us.push(crop_elapsed);
+        crop_us.push(t0.elapsed().as_micros() as u64);
 
         let mut frame = empty_telemetry();
         frame.timestamp_us = started.elapsed().as_micros() as u64;
-        frame.e2e_latency_us = started.elapsed().as_micros() as u32;
+        frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
         frame.faces[0].confidence = 0.0;
-        e2e_us.push(frame.e2e_latency_us as u64);
         state.publish(&frame, Modality::HeadEye, 0);
+        e2e_us.push(dequeue.elapsed().as_micros() as u64);
         seen += 1;
     }
 
@@ -229,14 +238,22 @@ fn run_capture(frames: usize) -> Result<(), String> {
         Modality::HeadEye,
         acquired.lease_id,
     ));
-    crop_us.sort_unstable();
-    let mean = crop_us.iter().sum::<u64>() as f64 / crop_us.len() as f64;
-    println!(
-        "captured {seen} frames: crop mean {:.1} us p50 {} us p99 {} us",
-        mean,
-        crop_us[crop_us.len() / 2],
-        crop_us[(crop_us.len() * 99) / 100]
-    );
+    if sla {
+        let report = SlaReport::new(&crop_us, &e2e_us, &interval_us);
+        print!("{}", report.format());
+        if !report.gates_ok() {
+            return Err("SLA gate failed".into());
+        }
+    } else {
+        crop_us.sort_unstable();
+        let mean = crop_us.iter().sum::<u64>() as f64 / crop_us.len() as f64;
+        println!(
+            "captured {seen} frames: crop mean {:.1} us p50 {} us p99 {} us",
+            mean,
+            crop_us[crop_us.len() / 2],
+            crop_us[(crop_us.len() * 99) / 100]
+        );
+    }
     Ok(())
 }
 
@@ -251,12 +268,17 @@ fn main() {
             }
         }
     }
-    if let Some(pos) = args.iter().position(|a| a == "--frames") {
+    let capture_mode = args
+        .iter()
+        .position(|a| a == "--frames")
+        .map(|pos| (pos, false))
+        .or_else(|| args.iter().position(|a| a == "--sla").map(|pos| (pos, true)));
+    if let Some((pos, sla)) = capture_mode {
         let n = args
             .get(pos + 1)
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(60);
-        match run_capture(n) {
+            .unwrap_or(if sla { 120 } else { 60 });
+        match run_capture(n, sla) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("capture failed: {e}");
@@ -280,7 +302,7 @@ fn main() {
     let policy = Arc::new(std::sync::Mutex::new(optic_host::power::PowerPolicy::new()));
     let notifier = optic_host::power_notify::PowerNotifier::start(Arc::clone(&policy)).ok();
 
-    let mut mf = MfGuard::start().ok();
+    let mut mf: Option<MfGuard> = None;
     let mut session: Option<CameraSession> = None;
     let mut tensor = TensorBuffer::new(TensorSpec::face_landmarker_256().len());
     let spec = TensorSpec::face_landmarker_256();
@@ -294,10 +316,14 @@ fn main() {
             .unwrap_or(true);
         if modality == Modality::Idle || !capture_allowed {
             session = None;
+            mf = None;
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
         if session.is_none() {
+            if mf.is_none() {
+                mf = MfGuard::start().ok();
+            }
             match CameraSession::open(0) {
                 Ok(s) => session = Some(s),
                 Err(_) => {
@@ -331,7 +357,6 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
-        let _ = mf.take();
     }
     if let Some(notifier) = notifier {
         notifier.stop();

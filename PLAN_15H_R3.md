@@ -73,7 +73,7 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 
 - [x] 9.1 `scripts/eval_gaze.py --selftest`（仅 numpy：`region_of` 9 目标 + 边界/越界/非有限、岭回归 `fit`/`predict` + 限幅、区域命中 6/9 与 9/9）；Linux CI 建 venv 装 numpy 运行（此前只 `ast.parse`）。
 - [x] 9.2 README 目录树与仓库实际结构对齐；`AGENT_KICKOFF.md` 增加第三轮状态（文档位置、实测数字、测试 159）。
-- [x] 9.3 文档与发布 v1.1.3：CHANGELOG v1.1.3、RELEASE_NOTES v1.1.3、VERIFICATION §8.10、重新出包 `dist/OpticBus-v1.1.3.zip`、标签 `v1.1.3`。
+- [x] 9.3 文档与发布 v1.1.3：CHANGELOG v1.1.3、RELEASE_NOTES v1.1.3、VERIFICATION §8.10、重新出包 `dist/OpticBus-v1.1.3.zip`（sha256 `c1af925594b3b4d7544a2590c1a00af48659ebb4e61a7ff411692cea68dd05f0`，`Get-FileHash` 复核）、标签 `v1.1.3`。
 
 ## 执行顺序与时间预算（累计 ~15 h）
 

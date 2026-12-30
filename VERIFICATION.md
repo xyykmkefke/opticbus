@@ -387,9 +387,17 @@ Fourth live round (run 10, k = 0.5 model, invalid session):
 | `--verify` | mean 49.6%, max 89.7% - expected for a map fitted to noise |
 | Follow-up | the bad calibration was deleted from `%LOCALAPPDATA%\OpticBus\calibration.bin`; `GazeCalibration::fit` now rejects such sessions (`Degenerate` / `PoorFit`, v0.1.22) and the calibration window shows the reason |
 
+Fifth live round (run 11, k = 0.5 model, valid session):
+
+| Stage | Result |
+| --- | --- |
+| Calibration run 11 (54 samples, `COMMIT ok`) | residual 0.096, right-left world-gaze separation +0.383 rad, bottom-top drop -0.054 rad (all well inside the v0.1.22 gate); offline LOTO CV 15.8% / target-mean 14.7% / worst 24.0% |
+| `--verify` | **mean 9.9%, max 23.1%** - best of the four valid rounds (13.7% / 19.9% / 16.6% / 9.9%) and in line with the offline k = 0.5 prediction (~9.5%) |
+| Per-target errors (u, v) | t0 +0.194/+0.005, t1 +0.018/-0.053, t2 -0.072/+0.054, t3 +0.073/-0.048, t4 +0.032/-0.031, t5 -0.022/-0.038, t6 +0.196/-0.122, t7 +0.130/+0.004, t8 +0.010/+0.014 |
+
 Verdict: usable as a coarse "which part of the screen" attention signal (horizontal ~1/8 screen,
-vertical ~1/5 screen); not pointer-grade. Mean error across the three valid live rounds is 13.7% / 19.9% /
-16.6% - the run-to-run spread is dominated by the vertical signal amplitude and the PnP head-pose
+vertical ~1/5 screen); not pointer-grade. Mean error across the four valid live rounds is 13.7% / 19.9% /
+16.6% / 9.9% - the run-to-run spread is dominated by the vertical signal amplitude and the PnP head-pose
 noise, not by the model. Accuracy work stops here; the remaining levers are sensor-grade (IR camera)
 or an appearance-based gaze network, neither of which fits the current asset budget.
 

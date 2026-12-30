@@ -10,12 +10,12 @@ Command: `cargo test --workspace`
 | Crate / target | Tests | Result |
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine, models, vision; +1 `ort_backend` with `--features ort-backend`; 43 without the feature) | 44 | pass |
-| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 44 | pass |
+| `optic-core` (pixel, filter, geometry, engine, models, vision; +1 `ort_backend` with `--features ort-backend`; 44 without the feature) | 45 | pass |
+| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 45 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers) | 5 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **105** | **pass** |
+| **Total** | **107** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -99,6 +99,18 @@ captured 120 frames: crop mean 213.4 us p50 153 us p99 775 us
 
   Eye distance ~0.9 m, slightly to the subject's left, near-zero head rotation and gaze, blendshape
   max 0.39 — all physically plausible for the captured scene (dark room, glasses, phone in hand).
+
+Telemetry semantics implemented in the pipeline (documented on the protocol fields):
+
+- `faces[0]` is the primary operator. HeadEye fills it from the Face Landmarker; Guard fills
+  `faces[0..4]` with every YuNet detection (best score first, `valid=1`, `confidence=score`,
+  geometric fields zero) and sets `intruder_alert = 1` when at least one face is present. Between
+  Guard detections (3 Hz) the last result is repeated.
+- In HeadEye, extra faces from the same YuNet detection go to `faces[1..4]` and are carried across
+  landmark frames; `face_count = 1 + extras`. If the operator's landmarks are lost the frame falls
+  back to the detector-only faces.
+- `--frames` / `--sla` accept `--modality head|guard|hand`; `--check-models` / ORT resolve `models/`
+  next to the exe first and fall back to the working directory.
 
 - Native NV12 1280x720 @ 60 fps was negotiated (no MJPG decode path needed on this device); the
   printed fps is now read back from `MF_MT_FRAME_RATE` on the current media type, so a device that
@@ -264,6 +276,11 @@ face: conf 1.000 eye_raw_mm [-114.9, -44.7, 872.6] eye_filtered_mm [-114.7, -44.
   the mesh covers eyebrows, eyes, nose, lips and jaw, and the iris landmarks 468-477 fall inside
   both eyes. Mesh bbox 668-798 x 426-564 px, matching the YuNet box (672-780 x 407-551 px).
 - `--nv12 ... --modality hand` on the same frame: palm detector runs (4.7 ms) and returns 0 hands.
+- Multi-face / intruder semantics (same frame, offline): Guard prints `faces 1 alert 1` and repeats
+  it on skip frames; HeadEye prints `faces 1` with the operator landmark telemetry; Hand prints
+  `faces 0 hands 0`. Live runs: `--frames 30 --modality guard` -> `2 detect / 0 landmark frames`
+  (3 Hz cadence at 60 fps), crop mean 35 us; `--sla 60 --modality hand` -> crop 253.1 us, e2e
+  4547.7 us (p99 5939 us), PASS.
 - The tracker behaves as designed: frame 0 detect, then landmark frames with the ROI refreshed from
   the landmark mesh; a lost face (presence < 0.5) forces a re-detect on the next frame.
 

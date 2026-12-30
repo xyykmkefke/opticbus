@@ -70,7 +70,10 @@ variants measured badly on this CPU:
 - Modality groups: Guard = YuNet; HeadEye = YuNet + Face Landmarker + blendshape MLP (the MLP input
   is a vector, `ModelInput::Vector`, no image spec); Hand = palm + hand landmarker. `Engine` drops
   the old group before creating the new one. The pipeline lives in `optic-host::pipeline`.
-- Still open: `SetThreadAffinityMask` pinning to a P-core; sharing one ORT thread pool across the
+- `models/` is resolved next to the exe first (`optic_core::models::default_model_dir`), then the
+  working directory, so a shortcut started elsewhere still finds the weights.
+- Still open: `SetThreadAffinityMask` pinning to a P-core (tested with `ProcessorAffinity = 0xFFFF`
+  on the i9-14900HX: no change); sharing one ORT thread pool across the
   three HeadEye sessions (`with_thread_manager`) to cut per-session arena memory; a lite landmarker.
 - Version pin: `ort = "=2.0.0-rc.9"` and `ort-sys = "=2.0.0-rc.9"` (caret resolves to rc.15 /
   ORT 1.31, and ort-sys rc.10 does not compile with ort rc.9). Runtime needs `onnxruntime.dll`

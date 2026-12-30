@@ -42,6 +42,20 @@ pub const HAND_PRESENCE_THRESHOLD: f32 = 0.5;
 pub const SCREEN_HEIGHT_MM: f32 = 194.0;
 pub const BEZEL_INSET_MM: f32 = 12.0;
 
+fn zero_face() -> FaceTelemetry {
+    FaceTelemetry {
+        valid: 0,
+        confidence: 0.0,
+        eye_center_raw_mm: [0.0; 3],
+        eye_center_filtered_mm: [0.0; 3],
+        head_euler_deg: [0.0; 3],
+        gaze_raw_rad: [0.0; 2],
+        gaze_screen_uv: [0.0; 2],
+        gaze_confidence: 0.0,
+        blendshapes: [0.0; BLENDSHAPE_COUNT],
+    }
+}
+
 /// Zeroed telemetry frame with only the timestamp set.
 pub fn empty_telemetry(timestamp_us: u64) -> VisionTelemetry {
     VisionTelemetry {
@@ -51,17 +65,7 @@ pub fn empty_telemetry(timestamp_us: u64) -> VisionTelemetry {
         hand_count: 0,
         intruder_alert: 0,
         _pad0: 0,
-        faces: [FaceTelemetry {
-            valid: 0,
-            confidence: 0.0,
-            eye_center_raw_mm: [0.0; 3],
-            eye_center_filtered_mm: [0.0; 3],
-            head_euler_deg: [0.0; 3],
-            gaze_raw_rad: [0.0; 2],
-            gaze_screen_uv: [0.0; 2],
-            gaze_confidence: 0.0,
-            blendshapes: [0.0; BLENDSHAPE_COUNT],
-        }; 4],
+        faces: [zero_face(); 4],
         hands: [HandTelemetry {
             valid: 0,
             is_right_hand: 0,
@@ -70,6 +74,21 @@ pub fn empty_telemetry(timestamp_us: u64) -> VisionTelemetry {
         }; 2],
         raw_face_landmarks: [[0.0; 3]; FACE_LANDMARK_COUNT],
     }
+}
+
+/// Fill up to four `FaceTelemetry` slots from detector output, highest score first.
+///
+/// Only `valid` and `confidence` are set: detector-only faces carry no landmarks, so the
+/// geometric fields stay zero. Returns the slots and the number of faces written.
+pub fn faces_from_detections(dets: &[FaceDetection]) -> ([FaceTelemetry; 4], u8) {
+    let mut faces = [zero_face(); 4];
+    let mut count = 0usize;
+    for (slot, det) in faces.iter_mut().zip(dets.iter()) {
+        slot.valid = 1;
+        slot.confidence = det.score;
+        count += 1;
+    }
+    (faces, count as u8)
 }
 
 pub fn camera_model(frame_w: usize, frame_h: usize) -> CameraModel {
@@ -106,8 +125,12 @@ pub struct VisionPipeline {
     hand_buf: TensorBuffer,
     eye_filter: OneEuroBank<3>,
     last_ts_us: Option<u64>,
-    guard_faces: u8,
-    guard_confidence: f32,
+    /// Last Guard detect result (all faces, up to four), repeated between 3 Hz detections.
+    guard_faces: [FaceTelemetry; 4],
+    guard_count: u8,
+    /// Extra faces (beyond the operator) from the last HeadEye detection.
+    extra_faces: [FaceTelemetry; 3],
+    extra_count: u8,
     /// Microseconds spent in crop kernels on the most recent `process` call.
     pub last_crop_us: u64,
     /// Label of the last tracker action: `skip`, `detect` or `landmark`.
@@ -135,8 +158,10 @@ impl VisionPipeline {
             hand_spec,
             eye_filter: OneEuroBank::new(OneEuroParams::EYE_CENTER),
             last_ts_us: None,
-            guard_faces: 0,
-            guard_confidence: 0.0,
+            guard_faces: [zero_face(); 4],
+            guard_count: 0,
+            extra_faces: [zero_face(); 3],
+            extra_count: 0,
             last_crop_us: 0,
             last_action: "skip",
             last_error: None,
@@ -154,8 +179,10 @@ impl VisionPipeline {
             Ok(()) => {
                 self.last_error = None;
                 self.eye_filter.reset();
-                self.guard_faces = 0;
-                self.guard_confidence = 0.0;
+                self.guard_faces = [zero_face(); 4];
+                self.guard_count = 0;
+                self.extra_faces = [zero_face(); 3];
+                self.extra_count = 0;
                 true
             }
             Err(err) => {
@@ -186,7 +213,8 @@ impl VisionPipeline {
         models.get(model_index)?.run(shape, input).ok()
     }
 
-    fn detect_face(&mut self, frame: &Nv12Frame) -> Option<FaceDetection> {
+    /// Run YuNet on the full frame and return every NMS'd face in image pixels, best first.
+    fn detect_faces(&mut self, frame: &Nv12Frame) -> Vec<FaceDetection> {
         let roi = Roi::new(
             frame.width as f32 * 0.5,
             frame.height as f32 * 0.5,
@@ -201,9 +229,11 @@ impl VisionPipeline {
             self.yunet_buf.as_mut_slice(),
             &mut self.last_crop_us,
         ) {
-            return None;
+            return Vec::new();
         }
-        let outputs = self.run_image(0, self.yunet_buf.as_slice())?;
+        let Some(outputs) = self.run_image(0, self.yunet_buf.as_slice()) else {
+            return Vec::new();
+        };
         let dets = decode_yunet(
             &outputs,
             spec.width,
@@ -211,23 +241,26 @@ impl VisionPipeline {
             YUNET_SCORE_THRESHOLD,
             YUNET_NMS_THRESHOLD,
         );
-        let best = dets.into_iter().max_by(|a, b| a.score.total_cmp(&b.score))?;
         let inv = roi.inverse_affine(spec.width, spec.height);
-        let (x1, y1) = inv.map(best.x1, best.y1);
-        let (x2, y2) = inv.map(best.x2, best.y2);
-        let mut keypoints = [[0.0f32; 2]; 5];
-        for (dst, src) in keypoints.iter_mut().zip(best.keypoints.iter()) {
-            let (x, y) = inv.map(src[0], src[1]);
-            *dst = [x, y];
-        }
-        Some(FaceDetection {
-            score: best.score,
-            x1,
-            y1,
-            x2,
-            y2,
-            keypoints,
-        })
+        dets.into_iter()
+            .map(|d| {
+                let (x1, y1) = inv.map(d.x1, d.y1);
+                let (x2, y2) = inv.map(d.x2, d.y2);
+                let mut keypoints = [[0.0f32; 2]; 5];
+                for (dst, src) in keypoints.iter_mut().zip(d.keypoints.iter()) {
+                    let (x, y) = inv.map(src[0], src[1]);
+                    *dst = [x, y];
+                }
+                FaceDetection {
+                    score: d.score,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    keypoints,
+                }
+            })
+            .collect()
     }
 
     fn detect_palm(&mut self, frame: &Nv12Frame) -> Option<PalmDetection> {
@@ -401,40 +434,61 @@ impl VisionPipeline {
         match action {
             TrackAction::Skip => {
                 if modality == Modality::Guard {
-                    tele.face_count = self.guard_faces;
-                    if self.guard_faces > 0 {
-                        tele.faces[0].valid = 1;
-                        tele.faces[0].confidence = self.guard_confidence;
+                    tele.faces = self.guard_faces;
+                    tele.face_count = self.guard_count;
+                    tele.intruder_alert = u8::from(self.guard_count > 0);
+                } else if modality == Modality::HeadEye {
+                    for i in 0..self.extra_count as usize {
+                        tele.faces[1 + i] = self.extra_faces[i];
                     }
+                    tele.face_count = self.extra_count;
                 }
             }
             TrackAction::Detect => match modality {
                 Modality::Guard | Modality::HeadEye => {
-                    let det = self.detect_face(frame);
-                    let roi = det.as_ref().map(face_roi_from_box);
-                    let score = det.as_ref().map(|d| d.score).unwrap_or(0.0);
+                    let dets = self.detect_faces(frame);
+                    let roi = dets.first().map(face_roi_from_box);
+                    let score = dets.first().map(|d| d.score).unwrap_or(0.0);
                     self.engine.tracker_mut().on_detect(roi, score);
                     if modality == Modality::Guard {
-                        self.guard_faces = u8::from(roi.is_some());
-                        self.guard_confidence = score;
-                        tele.face_count = self.guard_faces;
-                        if roi.is_some() {
-                            tele.faces[0].valid = 1;
-                            tele.faces[0].confidence = score;
-                        }
-                    } else if let Some(roi) = roi {
-                        let crop_roi = roi.expand(FACE_ROI_EXPAND);
-                        match self.landmark_face(frame, crop_roi, calibration, timestamp_us) {
-                            Some(outcome) => {
-                                let tracked = face_roi_from_mesh(&outcome.landmarks_img);
-                                self.engine
-                                    .tracker_mut()
-                                    .on_landmark(tracked, outcome.presence);
-                                tele.face_count = 1;
-                                tele.faces[0] = outcome.telemetry;
-                                tele.raw_face_landmarks = outcome.landmarks_img;
+                        let (faces, count) = faces_from_detections(&dets);
+                        self.guard_faces = faces;
+                        self.guard_count = count;
+                        tele.faces = faces;
+                        tele.face_count = count;
+                        tele.intruder_alert = u8::from(count > 0);
+                    } else {
+                        let (extras, extra_count) = faces_from_detections(
+                            dets.get(1..).unwrap_or(&[]),
+                        );
+                        self.extra_faces = [extras[0], extras[1], extras[2]];
+                        self.extra_count = extra_count.min(3);
+                        if let Some(roi) = roi {
+                            let crop_roi = roi.expand(FACE_ROI_EXPAND);
+                            match self.landmark_face(frame, crop_roi, calibration, timestamp_us) {
+                                Some(outcome) => {
+                                    let tracked = face_roi_from_mesh(&outcome.landmarks_img);
+                                    self.engine
+                                        .tracker_mut()
+                                        .on_landmark(tracked, outcome.presence);
+                                    tele.faces[0] = outcome.telemetry;
+                                    for i in 0..self.extra_count as usize {
+                                        tele.faces[1 + i] = self.extra_faces[i];
+                                    }
+                                    tele.face_count = 1 + self.extra_count;
+                                    tele.raw_face_landmarks = outcome.landmarks_img;
+                                }
+                                None => {
+                                    let (faces, count) = faces_from_detections(&dets);
+                                    self.extra_faces = [zero_face(); 3];
+                                    self.extra_count = 0;
+                                    tele.faces = faces;
+                                    tele.face_count = count;
+                                    self.engine.tracker_mut().on_landmark(roi, 0.0);
+                                }
                             }
-                            None => self.engine.tracker_mut().on_landmark(roi, 0.0),
+                        } else {
+                            tele.face_count = 0;
                         }
                     }
                 }
@@ -464,11 +518,17 @@ impl VisionPipeline {
                         self.engine
                             .tracker_mut()
                             .on_landmark(tracked, outcome.presence);
-                        tele.face_count = 1;
                         tele.faces[0] = outcome.telemetry;
+                        for i in 0..self.extra_count as usize {
+                            tele.faces[1 + i] = self.extra_faces[i];
+                        }
+                        tele.face_count = 1 + self.extra_count;
                         tele.raw_face_landmarks = outcome.landmarks_img;
                     }
-                    None => self.engine.tracker_mut().on_landmark(roi, 0.0),
+                    None => {
+                        tele.face_count = 0;
+                        self.engine.tracker_mut().on_landmark(roi, 0.0);
+                    }
                 },
                 Modality::Hand => match self.landmark_hand(frame, roi) {
                     Some(outcome) => {
@@ -654,6 +714,28 @@ mod tests {
         }
         let roi2 = hand_roi_from_palm(&rotated);
         assert!((roi2.angle_rad + std::f32::consts::FRAC_PI_2).abs() < 1e-3, "angle {}", roi2.angle_rad);
+    }
+
+    #[test]
+    fn faces_from_detections_fills_four_slots_best_first() {
+        let det = |score: f32| FaceDetection {
+            score,
+            x1: 0.0,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 10.0,
+            keypoints: [[0.0; 2]; 5],
+        };
+        let (faces, count) = faces_from_detections(&[det(0.9), det(0.7), det(0.6), det(0.55), det(0.5)]);
+        assert_eq!(count, 4);
+        assert_eq!(faces[0].valid, 1);
+        assert!((faces[0].confidence - 0.9).abs() < 1e-6);
+        assert!((faces[3].confidence - 0.55).abs() < 1e-6);
+        assert_eq!(faces[0].gaze_confidence, 0.0);
+
+        let (none, zero) = faces_from_detections(&[]);
+        assert_eq!(zero, 0);
+        assert!(none.iter().all(|f| f.valid == 0));
     }
 
     #[test]

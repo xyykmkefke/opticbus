@@ -3,8 +3,8 @@
 //! Modes:
 //!   optic-host                 run the tray host
 //!   optic-host --selftest      exercise shm + pipe + publish/read without a camera
-//!   optic-host --frames N      capture N frames from device 0, run the vision pipeline, publish telemetry
-//!   optic-host --sla N         same loop, then print the p50/p99 SLA report and gate verdict
+//!   optic-host --frames N [--modality head|guard|hand]  capture N frames from device 0, run the pipeline
+//!   optic-host --sla N [--modality head|guard|hand]     same loop, then print the p50/p99 SLA report
 //!   optic-host --check-models  list the ONNX files and onnxruntime.dll the ORT backend needs
 //!   optic-host --probe-models [N]  load every model through ORT and time N single-frame runs
 //!   optic-host --nv12 PATH W H [N] run the pipeline on a raw NV12 file (no camera)
@@ -246,7 +246,7 @@ fn run_probe_models(iterations: usize) -> Result<(), String> {
 }
 
 fn run_check_models() -> Result<(), String> {
-    let dir = std::path::PathBuf::from("models");
+    let dir = optic_core::models::default_model_dir();
     println!("model directory: {}", dir.display());
     for modality in [Modality::Guard, Modality::HeadEye, Modality::Hand] {
         println!("  {:?}:", modality);
@@ -411,7 +411,7 @@ fn run_selftest() -> Result<(), String> {
     Ok(())
 }
 
-fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
+fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), String> {
     let _mf = MfGuard::start().map_err(|e| format!("mf start: {e}"))?;
     let devices = enumerate_devices().map_err(|e| format!("enumerate: {e}"))?;
     println!("video devices: {}", devices.len());
@@ -422,7 +422,7 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
     let client = PipeClient::connect(PIPE_NAME.trim_end_matches('\0'))
         .map_err(|e| format!("pipe connect: {e}"))?;
     let acquired = client
-        .call(&request(ControlOp::AcquireLease, Modality::HeadEye, 0))
+        .call(&request(ControlOp::AcquireLease, modality, 0))
         .map_err(|e| format!("acquire: {e}"))?;
     if acquired.status != control_status::OK {
         return Err(format!("acquire rejected: {}", acquired.status));
@@ -440,7 +440,7 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
     );
 
     let mut pipeline = VisionPipeline::new(camera_model(fmt.width, fmt.height));
-    if !pipeline.set_modality(Modality::HeadEye) {
+    if !pipeline.set_modality(modality) {
         return Err(format!(
             "models unavailable: {}",
             pipeline.last_error.as_deref().unwrap_or("unknown")
@@ -474,22 +474,24 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
         {
             let nv12 = nv12_frame(&captured, &fmt);
             let calib = state.active_calibration();
-            frame = pipeline.process(&nv12, Modality::HeadEye, ts_us, calib.as_ref());
+            frame = pipeline.process(&nv12, modality, ts_us, calib.as_ref());
             crop_us.push(pipeline.last_crop_us);
             match pipeline.last_action {
                 "detect" => detects += 1,
                 "landmark" => landmarks += 1,
                 _ => {}
             }
-            if frame.faces[0].valid != 0 {
+            if frame.faces[0].valid != 0 || frame.hands[0].valid != 0 {
                 valid_frames += 1;
+            }
+            if frame.faces[0].valid != 0 {
                 last_face = Some(frame.faces[0]);
             }
         } else {
             crop_us.push(0);
         }
         frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
-        state.publish(&frame, Modality::HeadEye, 0);
+        state.publish(&frame, modality, 0);
         e2e_us.push(dequeue.elapsed().as_micros() as u64);
         if seen + 1 == frames {
             if let Ok(path) = std::env::var("OPTIC_DUMP_NV12") {
@@ -501,11 +503,11 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
 
     let _ = client.call(&request(
         ControlOp::ReleaseLease,
-        Modality::HeadEye,
+        modality,
         acquired.lease_id,
     ));
     println!(
-        "pipeline: {detects} detect / {landmarks} landmark frames, valid face on {valid_frames}/{seen}"
+        "pipeline ({modality:?}): {detects} detect / {landmarks} landmark frames, valid telemetry on {valid_frames}/{seen}"
     );
     if let Some(face) = last_face {
         let bs_max = face
@@ -554,6 +556,15 @@ fn run_capture(frames: usize, sla: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// `--modality hand|guard|head` (default `head`).
+fn parse_modality(args: &[String]) -> Modality {
+    match args.iter().position(|a| a == "--modality").and_then(|p| args.get(p + 1)) {
+        Some(m) if m == "hand" => Modality::Hand,
+        Some(m) if m == "guard" => Modality::Guard,
+        _ => Modality::HeadEye,
+    }
+}
+
 /// Run the pipeline on a raw NV12 frame file `N` times (offline, no camera or services).
 fn run_nv12(path: &str, width: usize, height: usize, iterations: usize, modality: Modality) -> Result<(), String> {
     let data = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
@@ -587,13 +598,14 @@ fn run_nv12(path: &str, width: usize, height: usize, iterations: usize, modality
         timings.push(t0.elapsed().as_micros() as u64);
         if i == 0 || i + 1 == iterations {
             println!(
-                "iter {i}: action {} crop {} us faces {} hands {} face_valid {} hand_valid {}",
+                "iter {i}: action {} crop {} us faces {} hands {} face_valid {} hand_valid {} alert {}",
                 pipeline.last_action,
                 pipeline.last_crop_us,
                 last.face_count,
                 last.hand_count,
                 last.faces[0].valid,
-                last.hands[0].valid
+                last.hands[0].valid,
+                last.intruder_alert
             );
         }
     }
@@ -660,11 +672,7 @@ fn main() {
         let width = args.get(pos + 2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(1280);
         let height = args.get(pos + 3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(720);
         let iterations = args.get(pos + 4).and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
-        let modality = match args.iter().position(|a| a == "--modality").and_then(|p| args.get(p + 1)) {
-            Some(m) if m == "hand" => Modality::Hand,
-            Some(m) if m == "guard" => Modality::Guard,
-            _ => Modality::HeadEye,
-        };
+        let modality = parse_modality(&args);
         match run_nv12(&path, width, height, iterations, modality) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
@@ -714,7 +722,8 @@ fn main() {
             .get(pos + 1)
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(if sla { 120 } else { 60 });
-        match run_capture(n, sla) {
+        let modality = parse_modality(&args);
+        match run_capture(n, sla, modality) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("capture failed: {e}");

@@ -23,7 +23,7 @@
 | 版本 | v0.1.1（发布标签 `v0.1.1`；基线 `v0.1.0`） |
 | 仓库位置 | 本目录即仓库根目录（Cargo workspace 根） |
 | 远端 | `origin` → `https://github.com/xyykmkefke/opticbus.git`（public） |
-| 状态 | M1 纯算力内核、M2 宿主 IPC 与采集、M4 客户端 SDK 与视差演示已完成并实测；ORT 推理后端待离线模型资产就位 |
+| 状态 | M1 纯算力内核、M2 宿主 IPC 与采集、M4 客户端 SDK 与视差演示、ORT 推理全链路已完成并实测（模型与 `onnxruntime.dll` 1.20.x 需自备，不入库） |
 | 交付形态 | Rust workspace（`optic-protocol` / `optic-core` / `optic-host` / `optic-client` / `optic-parallax-demo`）；纯本地运行，零网络符号 |
 | 平台 | Windows x86_64（`windows` 0.58）；`optic-protocol` / `optic-core` / 静态门禁可跨平台检查 |
 | 许可证 | MIT（见 `LICENSE`） |
@@ -36,8 +36,8 @@
 | 路径 | 说明 |
 | --- | --- |
 | `crates/optic-protocol` | `#![no_std]` 零依赖冻结 ABI：`TelemetryMailbox`（原子头 + 4 槽 Seqlock）、`VisionTelemetry`、`FaceTelemetry`、`HandTelemetry`、管道控制请求/响应、SDDL 常量；`const` 尺寸断言 + 布局测试锁定偏移 |
-| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 NCHW 路径含运行时分派的 AVX2 8 像素内核，与标量逐位一致）、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 输入布局探测，运行时待资产）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影/头部欧拉角/视线角/5-7 特征岭回归校准 + 72 B `OGCL` 记录、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
-| `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 崩溃回收监视线程、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（帧缓冲带 16 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`main.rs`（`--selftest` / `--frames N` / `--sla N` / 常驻托盘） |
+| `crates/optic-core` | 纯算力内核：`pixel.rs` NV12/YUY2 → NCHW/NHWC 单遍仿射裁剪（16.16 定点坐标 + 8 位定点双线性 + BT.601；NV12 的 NCHW 与 NHWC 路径都有运行时分派的 AVX2 8 像素内核，与标量逐位一致）、`models.rs` 模型资产表与布局探测、`vision.rs` 五个模型输出的纯函数解码器、`ort_backend.rs`（`ort-backend` feature：ORT 会话组 + 布局探测 + 4 intra 线程）、`filter.rs` 多通道一欧元滤波、`geometry.rs` IPD 反投影/头部欧拉角/视线角/5-7 特征岭回归校准 + 72 B `OGCL` 记录、`engine.rs` 互斥模态状态机与 30 帧 ROI 接力、`benches/pixel_pipeline.rs` 无 criterion 基准 |
+| `crates/optic-host` | 单实例宿主：`lease.rs` 优先级租约仲裁、`ipc_shm.rs` 命名共享内存 Seqlock、`ipc_pipe.rs` 消息模式命名管道 + `GetNamedPipeClientProcessId` 身份 + 句柄等待式崩溃回收、`camera_mf.rs` Media Foundation 枚举/协商/曝光封顶/取帧（帧缓冲带 16 B 行尾余量）、`power.rs` 合盖与 S0ix 状态机、`power_notify.rs` 电源广播隐藏窗口、`calibration_store.rs` 校准落盘、`gaze_calib.rs` 标定会话与 4 个管道 op、`sla.rs` 延迟报告与门禁、`tray.rs` 托盘图标与右键菜单、`pipeline.rs` 推理管线（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes；palm → hand landmarker；多脸与 `intruder_alert`）、`main.rs`（`--selftest` / `--frames N` / `--sla N` / `--check-models` / `--probe-models` / `--nv12` / 常驻托盘） |
 | `crates/optic-client` | RAII 租约守卫（Drop 自动释放、被抢占后心跳返回 false）、无锁遥测读取器 |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗 + 端到端延迟读数；`--selftest` 无头校验视差方向与抖动统计 |
 | `tests/audit_static.rs` | 静态门禁：`Cargo.lock` 黑名单、清单依赖、源码禁用 API、PE 导入表与延迟导入扫描（对真实 `optic-host.exe` 生效） |
@@ -78,7 +78,7 @@
 ## 快速开始
 
 ```bash
-# 1. 全量测试（105 项）
+# 1. 全量测试（107 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -92,11 +92,13 @@ target/release/optic-host.exe --selftest
 target/release/optic-host.exe --check-models
 target/release/optic-host.exe --probe-models 60
 
-# 5. 真实摄像头采集 N 帧（NV12 720p60 + 曝光封顶 + 裁剪 + ONNX 推理）
+# 5. 真实摄像头采集 N 帧（NV12 720p60 + 曝光封顶 + 裁剪 + ONNX 推理）；--modality head|guard|hand
 target/release/optic-host.exe --frames 120
+target/release/optic-host.exe --frames 30 --modality guard
 
 # 5b. SLA 报告：crop / e2e / interval 分位 + 门禁判定（失败退出码 1）
 target/release/optic-host.exe --sla 120
+target/release/optic-host.exe --sla 60 --modality hand
 
 # 5c. 离线回放一帧 NV12（无需相机）：--nv12 PATH W H [N] [--modality hand|guard]
 target/release/optic-host.exe --nv12 frame.nv12 1280 720 60
@@ -113,7 +115,7 @@ bash scripts/check.sh
 
 ## 验收记录
 
-- `cargo test --workspace`：**105 项通过**（protocol 3、core 44、host 44、client 5、demo 3、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 44 项，不带 feature 43 项）。
+- `cargo test --workspace`：**107 项通过**（protocol 3、core 45、host 45、client 5、demo 3、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 45 项，不带 feature 44 项）。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实模型推理（ORT 1.20.24 + 5 个 ONNX，`--probe-models 60`）：YuNet 512×288 1.91 ms、Face Landmarker 256×256 4.84 ms、blendshape 0.75 ms、palm 192×192 4.73 ms、hand landmarker 224×224 1.66 ms；HeadEye 单帧约 5.8 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。
 - 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms）；`--sla 120` 判定 PASS（crop 290.2 µs / e2e 2037.3 µs 均值，含 YuNet 推理）；人脸入镜的 120 帧里 110 帧产出有效遥测（`eye_filtered_mm [-114.8, -34.7, 897.2]`、`euler_deg [-0.6, -7.6, 5.4]`、`gaze_rad [-0.053, 0.031]`）。
@@ -150,6 +152,7 @@ bash scripts/check.sh
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.11 | 2026-12-30 | 多脸与 Guard 防窥语义（`faces[0..4]`、`intruder_alert`）；模型目录优先取 exe 同级 `models/`；`--frames`/`--sla` 支持 `--modality` |
 | v0.1.10 | 2026-12-30 | 崩溃回收改为按 PID 句柄阻塞等待（退出即唤醒，实测 8 µs–1.07 ms）；演示窗接入真实关键点后截图验证层偏移随头部移动（-16.7,-17.5 → 7.7,21.1 px） |
 | v0.1.9 | 2026-12-30 | ORT 运行时接入：`optic-core::vision` 解码器、NHWC AVX2 裁剪、`optic-host::pipeline` 全链路（YuNet → Face Landmarker → 几何/滤波/标定 → blendshapes，palm → hand landmarker）、`--probe-models` / `--nv12` 模式；实测 HeadEye 5.8 ms（超 4 ms）、Hand 6.4 ms、e2e 2.0 ms（仅检测帧） |
 | v0.1.8 | 2026-12-30 | 模型资产表拆到 `optic-core::models`；`optic-host --check-models` 探测 5 个模型文件与 `onnxruntime.dll` 版本 |

@@ -31,7 +31,7 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 
 | Block | State | Evidence |
 | --- | --- | --- |
-| A. Baseline + M1 core | done | 105 tests green; AVX2 crop 117 us mean for 256x256 NHWC (533 us scalar), bit-for-bit equal to scalar; HeadEye ~5.8 ms with real models (misses the 4 ms target, see E) |
+| A. Baseline + M1 core | done | 107 tests green; AVX2 crop 117 us mean for 256x256 NHWC (533 us scalar), bit-for-bit equal to scalar; HeadEye ~5.8 ms with real models (misses the 4 ms target, see E) |
 | B. Host IPC core | done | real shm + named pipe tests, 20k-frame torn-read test, preemption over the pipe, `read_by_timestamp` slot lookup |
 | C. Host camera + power | done | real UVC capture 1280x720@60 NV12, exposure manual -6, 16 B frame slack for the AVX2 windows; `PowerNotifier` registers S0ix + lid notifications in `main.rs` |
 | D. Host orchestration | done | `--selftest` (lease + calibration round-trip over the real pipe), `--frames N`, `--sla N` report with gate verdicts, crash-watch thread, tray icon + menu (`tray.rs`), lazy `MfGuard` |

@@ -29,7 +29,7 @@ pub struct OrtConfig {
 impl Default for OrtConfig {
     fn default() -> Self {
         Self {
-            model_dir: PathBuf::from("models"),
+            model_dir: crate::models::default_model_dir(),
             intra_threads: std::env::var("OPTIC_ORT_INTRA")
                 .ok()
                 .and_then(|v| v.parse().ok())

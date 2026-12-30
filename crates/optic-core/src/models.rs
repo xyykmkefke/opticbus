@@ -84,6 +84,20 @@ pub fn model_table(modality: Modality) -> &'static [ModelEntry] {
     }
 }
 
+/// Directory the runtime looks for `*.onnx` in: `<exe dir>/models` when it exists, otherwise
+/// `models` relative to the current working directory.
+pub fn default_model_dir() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("models");
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from("models")
+}
+
 /// Build the tensor spec for a model input from its ONNX dimensions.
 ///
 /// Accepts `[1, 3, H, W]` (NCHW) and `[1, H, W, 3]` (NHWC). A dynamic batch dim (`<= 0`) counts
@@ -162,6 +176,12 @@ mod tests {
 
         assert!(tensor_spec_from_dims(&[1, 146, 2], ColorOrder::Rgb, true, None).is_none());
         assert!(tensor_spec_from_dims(&[1, 1, 256, 256], ColorOrder::Rgb, true, None).is_none());
+    }
+
+    #[test]
+    fn default_model_dir_is_a_models_folder() {
+        let dir = default_model_dir();
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("models"));
     }
 
     #[test]

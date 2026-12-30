@@ -103,9 +103,10 @@ pub struct VisionTelemetry {
     /// `QueryPerformanceCounter` converted to microseconds via `QueryPerformanceFrequency`.
     pub timestamp_us: u64,
     pub e2e_latency_us: u32,
+    /// Number of valid faces published (primary operator in `faces[0]`, extra faces after it).
     pub face_count: u8,
     pub hand_count: u8,
-    /// 0 = none, 1 = intruder alert.
+    /// Guard only: 1 when at least one face is detected while Guard is armed (0 otherwise).
     pub intruder_alert: u8,
     pub _pad0: u8,
     /// `faces[0]` is always the primary operator.

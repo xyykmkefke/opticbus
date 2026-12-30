@@ -2,6 +2,26 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.11 — 2026-12-30
+
+### Added
+
+- `optic-host::pipeline`：多脸与防窥语义。Guard 模态每次检测（3 Hz）把 YuNet 检出的全部人脸按置信度写入 `faces[0..4]`（`valid=1` + `confidence`，最多 4 张），`face_count` 为数量，`intruder_alert = 1` 当且仅当至少检出一张脸；检测间隔帧重复上次结果。HeadEye 模态 `faces[0]` 仍为主操作者（关键点遥测），检测帧上其余人脸进入 `faces[1..4]` 并在后续关键点帧保持，`face_count = 1 + 额外人数`；主操作者关键点丢失时退化为检测结果（`faces[0]` 带置信度、`face_count` 为检出数）。`faces_from_detections` 纯函数 + 单测。
+- `optic-core::models::default_model_dir()`：模型目录优先取 `optic-host.exe` 同级的 `models/`，不存在时回退到当前工作目录的 `models/`；`OrtConfig::default()` 与 `--check-models` 都改用它，从任意工作目录启动宿主都能找到模型。
+- `optic-host`：`--frames` / `--sla` 新增 `--modality head|guard|hand`（默认 `head`），三种模态都能单独测 SLA。
+- `optic-protocol`：`face_count` / `intruder_alert` 文档注释写明多脸与 Guard 语义（布局不变，ABI 仍冻结）。
+
+### Verification
+
+- 离线回放同一帧：Guard `faces 1 alert 1`（skip 帧保持），HeadEye `faces 1`（主操作者，conf 1.000），Hand `faces 0 hands 0`。
+- 真实相机 `--frames 30 --modality guard`：`pipeline (Guard): 2 detect / 0 landmark frames`（60 fps 下 3 Hz 节奏），crop 均值 35 µs。
+- 真实相机 `--sla 60 --modality hand`：palm 每帧检测，crop 253 µs / e2e 4547.7 µs（p99 5939 µs），verdict PASS。
+- `--sla 120`（HeadEye）：crop 309.7 µs / e2e 2078.4 µs，verdict PASS。
+
+### Tests
+
+- 107 项通过：protocol 3、core 45（含 vision 8、models 3；不带 `ort-backend` 时 44）、host 45、client 5、demo 3、audit 6。
+
 ## v0.1.10 — 2026-12-30
 
 ### Changed

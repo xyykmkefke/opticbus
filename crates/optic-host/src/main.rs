@@ -274,6 +274,9 @@ fn main() {
         }
     };
 
+    let policy = Arc::new(std::sync::Mutex::new(optic_host::power::PowerPolicy::new()));
+    let notifier = optic_host::power_notify::PowerNotifier::start(Arc::clone(&policy)).ok();
+
     let mut mf = MfGuard::start().ok();
     let mut session: Option<CameraSession> = None;
     let mut tensor = TensorBuffer::new(TensorSpec::face_landmarker_256().len());
@@ -282,7 +285,11 @@ fn main() {
 
     while !stop.load(Ordering::Relaxed) {
         let modality = state.active_modality();
-        if modality == Modality::Idle {
+        let capture_allowed = policy
+            .lock()
+            .map(|p| p.should_capture())
+            .unwrap_or(true);
+        if modality == Modality::Idle || !capture_allowed {
             session = None;
             std::thread::sleep(Duration::from_millis(20));
             continue;
@@ -329,5 +336,8 @@ fn main() {
             }
         }
         let _ = mf.take();
+    }
+    if let Some(notifier) = notifier {
+        notifier.stop();
     }
 }

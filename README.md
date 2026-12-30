@@ -20,7 +20,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 项目名 | OpticBus |
-| 版本 | v0.1.0（发布标签 `v0.1.0`） |
+| 版本 | v0.1.1（发布标签 `v0.1.1`；基线 `v0.1.0`） |
 | 仓库位置 | 本目录即仓库根目录（Cargo workspace 根） |
 | 远端 | `origin` → `https://github.com/xyykmkefke/opticbus.git`（private） |
 | 状态 | M1 纯算力内核、M2 宿主 IPC 与采集、M4 客户端 SDK 与视差演示已完成并实测；ORT 推理后端待离线模型资产就位 |
@@ -78,7 +78,7 @@
 ## 快速开始
 
 ```bash
-# 1. 全量测试（73 项）
+# 1. 全量测试（76 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -103,7 +103,7 @@ bash scripts/check.sh
 
 ## 验收记录
 
-- `cargo test --workspace`：**73 项通过**（protocol 3、core 31、host 26、client 4、demo 3、audit 6）。
+- `cargo test --workspace`：**76 项通过**（protocol 3、core 32、host 28、client 4、demo 3、audit 6）。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
 - 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`，`IAMCameraControl` 手动曝光 `-6`（15.625 ms），60 帧裁剪均值 395.9 µs。
 - PE 门禁：`target/release/optic-host.exe` 导入表无 `WS2_32.DLL` / `WINHTTP.DLL` / `WININET.DLL` / `WSOCK32.DLL`。
@@ -124,7 +124,7 @@ bash scripts/check.sh
 ## 已知限制
 
 - `models/` 为空且未提供 `onnxruntime.dll`，ORT 推理后端尚未接入；HeadEye < 4 ms / Hand < 8 ms 的推理半程未实测。
-- 宿主常驻模式的托盘图标、S0ix/合盖通知注册尚未接入 `main.rs`；`power.rs` 状态机与 `camera_mf.rs` 已测试。
+- 宿主常驻模式的托盘图标尚未接入 `main.rs`；S0ix/合盖通知已在隐藏窗口上注册，`power.rs` 状态机与消息分类已测试。
 - 校准的 4 个管道 op（`StartGazeCalibration` 等）仍返回 `INVALID_REQUEST`，待真实关键点流接入。
 - 演示窗仅完成编译与无头自检，未做交互式目视验证。
 - 崩溃回收监视线程轮询间隔 20 ms，尚未达到 < 2 ms 的检测延迟。
@@ -133,6 +133,7 @@ bash scripts/check.sh
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v0.1.1 | 2026-12-30 | 接入 S0ix/合盖电源通知（隐藏窗口 + `PowerNotifier`）；修复旋转 ROI 负步长越界隐患并补测试 |
 | v0.1.0 | 2026-12-30 | 初始仓库：修正后的冻结协议、纯算力内核与基准、宿主 IPC/采集/租约/崩溃回收/校准存储、客户端 SDK、视差演示、静态门禁与 CI |
 
 ## 目录

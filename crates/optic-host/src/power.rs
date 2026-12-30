@@ -157,6 +157,48 @@ impl PowerPolicy {
     }
 }
 
+/// Classify a `WM_POWERBROADCAST` message into a [`PowerEvent`].
+///
+/// For `PBT_POWERSETTINGCHANGE`, `lparam` points at a `POWERBROADCAST_SETTING` whose `Data`
+/// holds a DWORD (0 = lid closed, 1 = lid opened).
+///
+/// # Safety
+/// `lparam` must be the value delivered with `WM_POWERBROADCAST`.
+pub unsafe fn classify_power_broadcast(wparam: usize, lparam: isize) -> Option<PowerEvent> {
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+    use windows::Win32::System::SystemServices::GUID_LIDSWITCH_STATE_CHANGE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
+    };
+
+    let w = wparam as u32;
+    if w == PBT_APMSUSPEND {
+        return Some(PowerEvent::Suspend);
+    }
+    if w == PBT_APMRESUMEAUTOMATIC {
+        return Some(PowerEvent::Resume);
+    }
+    if w == PBT_POWERSETTINGCHANGE && lparam != 0 {
+        let setting = *(lparam as *const POWERBROADCAST_SETTING);
+        if setting.PowerSetting == GUID_LIDSWITCH_STATE_CHANGE {
+            let offset = core::mem::offset_of!(POWERBROADCAST_SETTING, Data);
+            let mut dword = [0u8; 4];
+            core::ptr::copy_nonoverlapping(
+                (lparam as *const u8).add(offset),
+                dword.as_mut_ptr(),
+                4,
+            );
+            let value = u32::from_le_bytes(dword);
+            return Some(if value == 0 {
+                PowerEvent::LidClosed
+            } else {
+                PowerEvent::LidOpened
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

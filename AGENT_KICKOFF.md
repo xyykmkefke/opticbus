@@ -33,8 +33,8 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 | --- | --- | --- |
 | A. Baseline + M1 core | done (inference half blocked on assets) | 69 tests green; crop 533 us mean / 496 us p50 for 256x256 |
 | B. Host IPC core | done | real shm + named pipe tests, 20k-frame torn-read test, preemption over the pipe |
-| C. Host camera + power | mostly done | real UVC capture 1280x720@60 NV12, exposure manual -6, `power.rs` state machine tested; S0ix/lid notifications not registered in `main.rs` yet |
-| D. Host orchestration | partial | `--selftest` and `--frames N` work; tray icon and crash-wait thread not wired yet |
+| C. Host camera + power | done | real UVC capture 1280x720@60 NV12, exposure manual -6; `PowerNotifier` registers S0ix + lid notifications in `main.rs` |
+| D. Host orchestration | mostly done | `--selftest`, `--frames N` and crash-watch thread wired; tray icon still missing |
 | E. ORT integration | not started | `models/` and `onnxruntime.dll` absent; `ort` not yet a dependency of `optic-core` |
 | F. Calibration store | partial | binary `OGCL` record + 5/7-feature ridge fit tested; `%LOCALAPPDATA%` store and pipe calibration ops not wired yet |
 | G. Client SDK + demo | done (demo window compile-only) | RAII lease + telemetry reader tested; parallax math tested; window not launched interactively |

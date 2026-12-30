@@ -342,7 +342,7 @@ pub fn crop_affine_nv12(
         let mut uf = fixed16(m[1] * yf + m[2], max_u);
 
         for x in 0..spec.width {
-            let uc = uf.min((w as i64 - 1) << 16) as i32;
+            let uc = uf.max(0).min((w as i64 - 1) << 16) as i32;
             let x0 = (uc >> 16) as usize;
             let x1 = (x0 + 1).min(w - 1);
             let fx_i = (uc >> 8) & 0xFF;
@@ -434,7 +434,7 @@ pub fn crop_affine_yuy2(
 
         let mut uf = fixed16(m[1] * yf + m[2], max_u);
         for x in 0..spec.width {
-            let uc = uf.min((w as i64 - 1) << 16) as i32;
+            let uc = uf.max(0).min((w as i64 - 1) << 16) as i32;
             let x0 = (uc >> 16) as usize;
             let x1 = (x0 + 1).min(w - 1);
             let fx_i = (uc >> 8) & 0xFF;
@@ -679,6 +679,41 @@ mod tests {
                 let expect = yuv_to_rgb(y[src] as f32, 128.0, 128.0);
                 let idx = dy * 2 + dx;
                 assert!((out[idx] - expect[0]).abs() < 0.01, "pixel ({dx},{dy})");
+            }
+        }
+    }
+
+    #[test]
+    fn negative_step_clamps_to_frame_edges() {
+        // 6x4 luma ramp; affine x -> 3 - x, so x=4,5 map to negative u and must clamp to 0.
+        let y: Vec<u8> = (0..24u8).map(|i| 16 + (i % 20) * 10).collect();
+        let uv = [128u8; 12];
+        let frame = Nv12Frame {
+            y: &y,
+            uv: &uv,
+            width: 6,
+            height: 4,
+            y_stride: 6,
+            uv_stride: 6,
+        };
+        let inv = Affine2x3 {
+            m: [-1.0, 0.0, 3.0, 0.0, 1.0, 0.0],
+        };
+        let spec = TensorSpec {
+            width: 6,
+            height: 4,
+            layout: TensorLayout::Nchw,
+            order: ColorOrder::Rgb,
+            unit_range: false,
+        };
+        let mut out = vec![0.0f32; spec.len()];
+        crop_affine_nv12(&frame, &inv, &spec, &mut out).unwrap();
+        for py in 0..4 {
+            for px in 0..6 {
+                let src_x = (3i32 - px as i32).max(0) as usize;
+                let expect = yuv_to_rgb(y[py * 6 + src_x] as f32, 128.0, 128.0);
+                let idx = py * 6 + px;
+                assert!((out[idx] - expect[0]).abs() < 0.01, "px={px} py={py}");
             }
         }
     }

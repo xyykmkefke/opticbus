@@ -2,6 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.1 — 2026-12-30
+
+### Added
+
+- `power_notify`：隐藏消息窗口注册 S0ix 挂起/恢复（`RegisterSuspendResumeNotification`）与合盖开关（`RegisterPowerSettingNotification` + `GUID_LIDSWITCH_STATE_CHANGE`）通知，接入 `main.rs` 的 `PowerPolicy`；纯函数 `classify_power_broadcast` 将 `WM_POWERBROADCAST` 映射为 `PowerEvent`。
+- 测试：电源广播分类（挂起/恢复/合盖/开盖）、通知线程启停、旋转 ROI 负步长边界。
+
+### Fixed
+
+- `pixel.rs`：旋转/翻转仿射（`m0 < 0`）时 16.16 定点坐标可能下溢为负并被转成巨大下标，导致越界读取；`crop_affine_nv12` / `crop_affine_yuy2` 现在对两端同时钳制，并新增 `negative_step_clamps_to_frame_edges` 回归测试。
+
+### Tests
+
+- 76 项通过：protocol 3、core 32、host 28、client 4、demo 3、audit 6。
+
 ## v0.1.0 — 2026-12-30
 
 ### Added

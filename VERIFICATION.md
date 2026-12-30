@@ -10,12 +10,12 @@ Command: `cargo test --workspace`
 | Crate / target | Tests | Result |
 | --- | --- | --- |
 | `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine) | 31 | pass |
-| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store) | 26 | pass |
+| `optic-core` (pixel, filter, geometry, engine) | 32 | pass |
+| `optic-host` (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify) | 28 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader) | 4 | pass |
 | `optic-parallax-demo` (parallax math) | 3 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **73** | **pass** |
+| **Total** | **76** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -88,7 +88,7 @@ Foreground layer shifts left when the head moves right and down when the head mo
 | Total RSS `< 45 MB` | not measured | requires ORT sessions |
 | Tray icon and layered demo window rendering | compile-verified only | not launched interactively in this session |
 | Crash-reclaim `< 2 ms` end-to-end | watcher wired into `main.rs`, tested with a real child process | poll interval is 20 ms, so detection is bounded by the poll, not yet sub-2 ms |
-| S0ix / lid-switch notifications | state machine tested | `PowerRegisterSuspendResumeNotification` / `RegisterPowerSettingNotification` not registered in `main.rs` yet |
+| S0ix / lid-switch notifications | registered on a hidden window in `main.rs`; message classification tested | actual lid switch / sleep not toggled in this session |
 
 ## 6. Deviations from the handoff report (all verified)
 

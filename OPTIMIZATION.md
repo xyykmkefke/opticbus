@@ -57,7 +57,7 @@ Expected: 533 us -> 150-200 us (2.5-3.5x), leaving ~3.5 ms of the HeadEye gate t
 | --- | --- | --- |
 | Crash-reclaim watcher (`OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForSingleObject(0)`) | implemented this round | poll 20 ms; tested with a real child process |
 | Calibration store (`%LOCALAPPDATA%\OpticBus\calibration.bin`, `OGST` container + CRC32) | implemented this round | keyed by FNV-1a(camera id) ^ EDID hash; tested round-trip |
-| Power notifications (`PowerRegisterSuspendResumeNotification`, `GUID_LIDSWITCH_STATE_CHANGE`) | plan | wire into `main.rs` with `PowerPolicy` already tested |
+| Power notifications (`RegisterSuspendResumeNotification`, `GUID_LIDSWITCH_STATE_CHANGE`) | implemented this round | hidden message window in `main.rs`, `classify_power_broadcast` tested |
 | Tray icon + single-instance exit path | plan | `Shell_NotifyIconW` in a message-loop thread |
 | Calibration pipe ops (`StartGazeCalibration`..`ClearGazeCalibration`) | plan | needs landmark stream from ORT |
 | `--sla` report mode in `optic-host` | plan | prints p50/p99 e2e and crop stats over N frames |

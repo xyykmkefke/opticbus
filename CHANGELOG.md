@@ -2,6 +2,13 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v0.1.14 — 2026-12-30
+
+### Verification
+
+- 自动曝光 + 左手入镜，真实相机 `--frames 180 --modality hand`：`6 detect / 174 landmark frames, valid telemetry on 180/180`，`last hand: right 0 conf 0.992 handedness_score 0.016`——左手判为左手。离线回放同一帧 `right 0 conf 0.993 handedness_score 0.026`，21 点骨架叠加在画面上与手指吻合（手腕在画面下缘之外，仍检出）。
+- 左右手实景双向确认：右手 `right 1 score 0.949`，左手 `right 0 score 0.016/0.026`。
+
 ## v0.1.13 — 2026-12-30
 
 ### Changed

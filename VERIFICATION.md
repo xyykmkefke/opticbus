@@ -131,6 +131,11 @@ Telemetry semantics implemented in the pipeline (documented on the protocol fiel
 - Live Hand with auto exposure and the operator's right hand in view: `--frames 180 --modality hand`
   -> `178 detect / 2 landmark frames, valid telemetry on 2/180` (another run 97/180),
   `last hand: right 1 conf 0.537 handedness_score 0.949`.
+- Live Hand with the operator's left hand in view (palm to camera, fingers spread, wrist just
+  below the frame edge): `6 detect / 174 landmark frames, valid telemetry on 180/180`,
+  `last hand: right 0 conf 0.992 handedness_score 0.016`; the offline replay of the same frame
+  gives `right 0 conf 0.993 handedness_score 0.026` and the 21-point overlay sits on the fingers.
+  Both hands are therefore confirmed in both directions (right 0.949 -> 1, left 0.016 -> 0).
 - Crop of a 360x360 ROI into the 256x256 Face Landmarker tensor while streaming: 127.5-133.3 us
   mean over three 120-frame runs (was 395.9 us before the AVX2 kernel).
 - `--sla 120` report on the same stream:
@@ -196,7 +201,7 @@ Interactive run (host started hidden, demo launched, screen captured after 4 s):
 | Item | Status | Reason |
 | --- | --- | --- |
 | ONNX inference latency (`< 4 ms` HeadEye, `< 8 ms` Hand) | measured; HeadEye **over** target | `--probe-models 60`: YuNet 1.91 ms, Face Landmarker 4.84 ms, blendshapes 0.75 ms, palm 4.73 ms, hand landmarker 1.66 ms. HeadEye ~5.6 ms > 4 ms; Hand 4.7 ms (detect frame) / 1.7 ms (landmark frame) < 8 ms. See section 5c |
-| Hand detection / landmarks on a real hand | verified live (right hand) and offline (left hand) | live with auto exposure: `--frames 180 --modality hand` -> 2/180 and 97/180 valid frames, `right 1 conf 0.537 handedness_score 0.949`; offline left hand holding a bottle: `conf 0.877`, `handedness_score 0.021`, `is_right_hand 0` with the 21-point overlay matching the picture (section 5c). Detection is intermittent when the hand moves or leaves the frame, which is expected from a 0.5 score gate |
+| Hand detection / landmarks on a real hand | verified live for both hands | right hand live: `right 1 conf 0.537 handedness_score 0.949` (2/180 and 97/180 valid frames); left hand live: `right 0 conf 0.992 handedness_score 0.016`, 180/180 valid frames with the 21-point overlay on the fingers; offline bottle frame (left hand): `conf 0.877 handedness_score 0.021`. Detection is intermittent when the hand moves quickly or leaves the frame |
 | 5-point gaze calibration on real landmarks | pipe ops verified with synthetic telemetry; real landmarks now produced | `StartGazeCalibration` / `SubmitGazeSample` / `CommitGazeCalibration` / `ClearGazeCalibration` round-trip over the real named pipe in `--selftest`; the host now publishes real `gaze_raw_rad` / `head_euler_deg` that the calibration session can fit, but a full 5-point on-screen calibration was not performed by a person |
 | Monitor identity in the calibration key | implemented, unverified on real hardware | `display::primary_monitor_hash()` hashes the primary display's interface path (`EnumDisplayDevicesW` + `EDD_GET_DEVICE_INTERFACE_NAME`); the probe returned `None` in this agent session, so the key stays `device_key(camera_name, 0)` here |
 | Total RSS `< 45 MB` | measured, **over** budget | HeadEye sessions + camera: 70.3 MB working set / 58.8 MB private; sessions only 55.3 MB / 56.4 MB (ORT runtime + per-session arenas). See `OPTIMIZATION.md` P2 |

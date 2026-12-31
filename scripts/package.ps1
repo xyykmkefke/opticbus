@@ -64,7 +64,8 @@ try {
     $models = Join-Path $root "models"
     $required = @(
         "face_detection_yunet_2026may.onnx",
-        "face_landmarker_v2.onnx",
+        "face_mesh_192.onnx",
+    "face_landmarker_v2.onnx",
         "face_blendshapes.onnx",
         "palm_detection.onnx",
         "hand_landmarker.onnx"

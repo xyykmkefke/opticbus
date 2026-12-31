@@ -93,6 +93,24 @@ impl<'a> FrameRef<'a> {
         }
     }
 
+    /// Luma of image pixel `(u, v)` in `[0, 255]` (NV12 Y plane / YUY2 even byte); out-of-range
+    /// indices return 0. Used by the classical iris detector on the full-resolution frame.
+    #[inline]
+    pub fn luma_at(&self, u: usize, v: usize) -> f32 {
+        match self {
+            FrameRef::Nv12(f) => f
+                .y
+                .get(v * f.y_stride + u)
+                .copied()
+                .unwrap_or(0) as f32,
+            FrameRef::Yuy2(f) => f
+                .data
+                .get(v * f.stride + 2 * u)
+                .copied()
+                .unwrap_or(0) as f32,
+        }
+    }
+
     /// Crop + scale + colour-convert into `dst` with the kernel for this pixel format.
     pub fn crop_affine(
         &self,
@@ -175,6 +193,17 @@ impl TensorSpec {
             width: 256,
             height: 256,
             layout: TensorLayout::Nhwc,
+            order: ColorOrder::Rgb,
+            unit_range: true,
+        }
+    }
+
+    /// FaceMesh 192 (`OPTIC_FACE_MODEL=mesh192`): RGB, `[0, 1]`, `[1, 3, 192, 192]` (NCHW).
+    pub const fn face_mesh_192() -> Self {
+        Self {
+            width: 192,
+            height: 192,
+            layout: TensorLayout::Nchw,
             order: ColorOrder::Rgb,
             unit_range: true,
         }

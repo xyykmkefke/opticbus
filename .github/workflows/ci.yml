@@ -73,7 +73,7 @@ jobs:
       - name: Installer smoke test (stub assets, temp destination)
         run: |
           New-Item -ItemType Directory -Force -Path models | Out-Null
-          $models = @("face_detection_yunet_2026may.onnx", "face_landmarker_v2.onnx", "face_blendshapes.onnx", "palm_detection.onnx", "hand_landmarker.onnx")
+          $models = @("face_detection_yunet_2026may.onnx", "face_mesh_192.onnx", "face_landmarker_v2.onnx", "face_blendshapes.onnx", "palm_detection.onnx", "hand_landmarker.onnx")
           foreach ($n in $models) {
             if (-not (Test-Path (Join-Path "models" $n))) { Set-Content -Path (Join-Path "models" $n) -Value "stub" -NoNewline }
           }

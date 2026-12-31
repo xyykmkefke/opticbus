@@ -1108,3 +1108,77 @@ VERIFY summary points=9 region_hits=7/9 mean_err=0.132 max_err=0.271
 
 - YUY2-only camera (device negotiates NV12), lid / S0ix and monitor identity hash (session
   constraints unchanged).
+
+## 12. Round-5: FaceMesh 192 + classical iris — HeadEye under 4 ms (v1.1.7, 2026-12-31, user present)
+
+Default HeadEye landmarker is now `face_mesh_192.onnx` (468 points, 192x192 NCHW RGB) plus a
+classical iris detector (`optic-core::vision::iris_centre_from_luma`: 96x96 bilinear luma crop
+around the 16 eye-contour landmarks, 12th-percentile dark-region centroid, contrast gate); the ten
+iris slots are synthesised as centre + four-point ring for geometry and the blendshape MLP.
+`OPTIC_FACE_MODEL=v2` keeps the old 478-point `face_landmarker_v2.onnx` as fallback.
+
+### 12.1 Offline validation (no camera)
+
+- Iris accuracy on 24 eye-open frames (12 + 12, glasses on) and 57 frames of a 5-direction gaze
+  sweep: dark-centroid vs 478-model iris centre residual after constant bias mean **1.1-1.3 px**
+  (p95 2.9-3.0, max 4.8-6.5), motion range x 12.2 vs 12.4 / 27.8 vs 29.3 px and y 14.7 vs 14.5 /
+  14.6 vs 14.7 px, phase-mean correlation 0.99-1.00. On the dark half-closed recording
+  (`exp_auto.png`) the error was 6.8 / 4.8 px (still detected, contrast 24-28).
+- 9-target capture simulation (108 frames x 2 runs, frames from the last 0.5 s of each hold,
+  blink frames dropped): 478 baseline LOTO 10.7% / 8/9, cross-run 18.4% / 5/9; 192+CV LOTO 13.8% /
+  7/9, cross-run 16.2% / 8/9 - same accuracy class, noisier raw angles (eye-corner jitter).
+- 468-point agreement between the two models on the converged crop: mean 2.65 px, p95 5.9 px.
+- Replay `--nv12 exp_auto.nv12 1280 720 200` (`OPTIC_SCHED=off`): v2 mean 6.21 ms / p50 6.07 /
+  p99 9.54 ms; mesh192 mean **2.98 ms** / p50 2.82 / p99 5.43 ms (same moment; under a later
+  loaded moment 4.92 vs 10.82 ms - ratio ~2.2x). Telemetry: `conf 1.000`, `eye_raw_mm`
+  [35.2, 25.8, 397.9], `euler_deg` [5.6, -5.1, -5.8], `blendshape_max` 0.696 (v2: 0.722).
+- `--probe-models 60`: `face_mesh_192.onnx` **1.54 ms** mean (p99 1.84) vs `face_landmarker_v2.onnx`
+  4.88 ms (p99 5.67); blendshapes 0.73 ms.
+- `cargo test --workspace`: **164 passed** (161 -> 164: mesh192 decoder, classical iris synthetic
+  disc, head/eye table switch); clippy 0; `scripts/check.sh` all green.
+
+### 12.2 Live verification (user present, 1280x720@60 NV12, default mesh192)
+
+- `--frames 180`: 6 detect / 174 landmark frames, **180/180 valid**, `conf 1.000`, crop 119.4 us.
+- `--sla 120`: 120/120 valid; crop 124.3 us; **e2e mean 3117.8 us, p50 2973 us, p99 7400 us, max
+  8332 us**; 60.4 fps; PASS (v2 same session earlier: 7.89 ms mean / 12.06 ms p99).
+- 9-point calibration: 54 samples, `COMMIT ok`; in-session `--verify`:
+
+```
+VERIFY target=0 want=(0.10,0.10) got=(0.084,0.186) err=(-0.016,+0.086) region=0->0 hit=1 n=6
+VERIFY target=1 want=(0.50,0.10) got=(0.473,0.064) err=(-0.027,-0.036) region=1->1 hit=1 n=6
+VERIFY target=2 want=(0.90,0.10) got=(0.934,0.142) err=(+0.034,+0.042) region=2->2 hit=1 n=6
+VERIFY target=3 want=(0.10,0.50) got=(0.135,0.463) err=(+0.035,-0.037) region=3->3 hit=1 n=6
+VERIFY target=4 want=(0.50,0.50) got=(0.554,0.465) err=(+0.054,-0.035) region=4->4 hit=1 n=6
+VERIFY target=5 want=(0.90,0.50) got=(0.931,0.576) err=(+0.031,+0.076) region=5->5 hit=1 n=6
+VERIFY target=6 want=(0.10,0.90) got=(0.166,0.916) err=(+0.066,+0.016) region=6->6 hit=1 n=6
+VERIFY target=7 want=(0.50,0.90) got=(0.492,0.985) err=(-0.008,+0.085) region=7->7 hit=1 n=6
+VERIFY target=8 want=(0.90,0.90) got=(0.792,0.969) err=(-0.108,+0.069) region=8->8 hit=1 n=6
+VERIFY summary points=9 region_hits=9/9 mean_err=0.074 max_err=0.128
+```
+
+  **9/9 regions, 7.4% mean / 12.8% max** - best of all rounds (previous best 8/9, 10.8% / 18.4%).
+  The active stored calibration is this mesh192 one (`%LOCALAPPDATA%\OpticBus\calibration.bin`);
+  the v2 calibration is kept at `~/.capy/work/calibration_v116_r1.bin` (recalibrate when switching
+  back to `OPTIC_FACE_MODEL=v2`).
+- Three-minute soak (`soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass`):
+
+```
+soak finished in 185.6s exit=0 samples=37
+memory: maxWS=68.3MB maxPrivate=54.6MB maxThreads=30
+drift:  ws 68.3 -> 54.2 MB, private 53.9 -> 53.3 MB
+pipeline (HeadEye): 363 detect / 10437 landmark frames, valid telemetry on 10798/10800
+  crop      mean   114.4 us  p50     97 us  p99    467 us  max    871 us   [PASS <= 400 us mean]
+  e2e       mean  3070.6 us  p50   2965 us  p99   5296 us  max   9243 us   [PASS mean < 10000 us, p99 < 14000 us]
+  interval  mean 16664.7 us  p50   4458 us  p99  66102 us  max  75036 us   [60.0 fps effective]
+  verdict: PASS (capture -> crop -> inference -> publish)
+```
+
+  **10798/10800 valid (99.98%)**, 60.0 fps, crop 114.4 us, **e2e mean 3.07 ms / p50 2.97 ms / p99
+  5.30 ms** (v1.1.6 soak with v2: 6.18 / 5.92 / 10.17 ms), max 9.24 ms; memory peak **68.3 MB
+  working set / 54.6 MB private** (v1.1.6: 75.2 / 64.7 MB) settling at 54.2 / 53.3 MB - ~7-10 MB
+  lower thanks to the smaller landmarker session, still above the 45 MB sketch budget.
+- Degradation path: if the iris detector fails (blink / low contrast) the frame keeps the PnP head
+  pose and blendshapes but reports no gaze; not yet exercised live with a deliberate blink test
+  (the 180-frame and soak runs lost only 2 of 10800 frames).
+- Not re-run: YUY2-only camera (device negotiates NV12), lid / S0ix, monitor identity hash.

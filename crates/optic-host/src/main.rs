@@ -283,6 +283,27 @@ fn run_check_models() -> Result<(), String> {
             }
         }
     }
+    let mesh_default = optic_core::models::face_model_is_mesh192();
+    let mesh_mode = if mesh_default {
+        "active"
+    } else {
+        "optional fallback, OPTIC_FACE_MODEL=mesh192"
+    };
+    let legacy_mode = if mesh_default {
+        "optional fallback, OPTIC_FACE_MODEL=v2"
+    } else {
+        "active"
+    };
+    for (file, mode) in [
+        (optic_core::models::FACE_MESH_192, mesh_mode),
+        (optic_core::models::FACE_LANDMARKER, legacy_mode),
+    ] {
+        let path = dir.join(file);
+        match std::fs::metadata(&path) {
+            Ok(meta) => println!("  {:40} {:>10} bytes ({mode})", file, meta.len()),
+            Err(_) => println!("  {} missing ({mode})", file),
+        }
+    }
     let dll = "onnxruntime.dll";
     let next_to_exe = std::env::current_exe()
         .ok()

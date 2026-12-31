@@ -210,6 +210,33 @@ interleaved A/B against the v1.1.5 binary (`ort 2.0.0-rc.9` + ORT 1.20.24).
 - Not changed: FaceMesh 192 landmarker swap (blocked on iris accuracy, see the workspace research
   report), blendshape Rust kernel (32 M MACs), gaze model (stays base8 / OGCL v6 / k=0.5).
 
+### P0-6. FaceMesh 192 + classical iris — HeadEye 4 ms target met (v1.1.7)
+
+Goal: close the HeadEye 4 ms gap (v1.1.6: ~6.2 ms landmark frame) without a GPU EP.
+The 192x192 FaceMesh (468 points, 35 MMac vs 113 MMac for the 478-point Face Landmarker) runs in
+1.54 ms on this CPU but has no iris output; the iris is recovered with classical CV.
+
+- Iris detector (`optic-core::vision::iris_centre_from_luma`): crop the 16-point eye contour
+  (scale 2.3x) from the full-resolution luma plane (NV12 Y / YUY2 even byte) into a 96x96
+  bilinear grid, threshold the central 50% x 40% region at its 12th percentile, take the centroid
+  of the dark pixels; reject when the dark/mean contrast is < 8 luma (blink / flat). Synthetic
+  iris slots (centre + right/top/left/bottom ring, same order as the 478 model) feed geometry and
+  the blendshape MLP. On iris failure the frame keeps the PnP head pose and blendshapes and reports
+  no gaze.
+- Offline iris agreement (24 eye-open frames + 57-frame gaze sweep): dark centroid vs 478-model
+  iris centre residual after constant bias 1.1-1.3 px mean, p95 2.9-3.0, max 4.8-6.5; motion range
+  x 12.2 vs 12.4 / 27.8 vs 29.3 px, y 14.7 vs 14.5 / 14.6 vs 14.7 px; phase-mean corr 0.99-1.00.
+- 9-target capture simulation (2 x 108 frames, stable half of each hold, blink frames dropped):
+  v2 LOTO 10.7% / 8/9, cross 18.4% / 5/9; 192+CV LOTO 13.8% / 7/9, cross 16.2% / 8/9.
+- Probe: `face_mesh_192.onnx` 1.54 ms vs `face_landmarker_v2.onnx` 4.88 ms; blendshapes 0.73 ms.
+  Replay 200 frames (`OPTIC_SCHED=off`): 2.98 ms mean / 2.82 p50 / 5.43 p99 vs 6.21 / 6.07 / 9.54 ms.
+- Live (`--sla 120`): e2e mean 3.12 ms / p50 2.97 / p99 7.40 ms (v2: 7.89 / 7.77 / 12.06 ms).
+  Live 9-point `--verify`: **9/9 regions, 7.4% mean / 12.8% max** (v2: 8/9, 13.4% / 25.6%).
+  Three-minute soak: 10798/10800 valid, 60.0 fps, e2e 3.07 ms mean / 2.97 p50 / 5.30 p99 (v1.1.6
+  6.18 / 5.92 / 10.17 ms), peak memory 68.3 MB WS / 54.6 MB private (v1.1.6 75.2 / 64.7 MB).
+- Shipped as the default; `OPTIC_FACE_MODEL=v2` keeps the 478 model. 45 MB memory is still not met
+  (54.6 MB private peak) - the next lever there remains an ORT minimal build.
+
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 
 | Item | State | Notes |

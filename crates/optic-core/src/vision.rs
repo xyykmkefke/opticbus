@@ -206,6 +206,177 @@ pub fn decode_face_landmarker(outputs: &[ModelOutput]) -> Option<FaceMesh> {
     })
 }
 
+/// Number of landmarks the 192x192 FaceMesh model outputs (no iris slots).
+pub const FACE_MESH_192_COUNT: usize = 468;
+
+/// Eye contour landmark indices of the subject's right eye (image-left on an unmirrored frame).
+pub const EYE_CONTOUR_RIGHT: [usize; 16] = [
+    33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246,
+];
+/// Eye contour landmark indices of the subject's left eye (image-right).
+pub const EYE_CONTOUR_LEFT: [usize; 16] = [
+    263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466,
+];
+
+/// `landmarks` = 468 x (x,y,z) in crop pixels, `score` = presence logit. The ten iris slots
+/// (468..478) stay zero until the classical iris detector fills them.
+pub fn decode_face_mesh_192(outputs: &[ModelOutput]) -> Option<FaceMesh> {
+    let pts = output_at(outputs, 0, FACE_MESH_192_COUNT * 3)?;
+    if !pts.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut landmarks = [[0.0f32; 3]; FACE_LANDMARK_COUNT];
+    for (i, lm) in landmarks.iter_mut().take(FACE_MESH_192_COUNT).enumerate() {
+        *lm = [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]];
+    }
+    let presence = sigmoid(*outputs.get(1)?.data.first()?);
+    if !presence.is_finite() {
+        return None;
+    }
+    Some(FaceMesh {
+        landmarks,
+        presence,
+        aux: 0.0,
+    })
+}
+
+/// Classical iris/pupil estimate for one eye in image pixels.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct IrisCentre {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+}
+
+/// Darkest-region centroid inside the central part of an eye crop defined by the 16 eye-contour
+/// landmarks (mirrors the offline prototype: 96x96 bilinear crop, 12th-percentile threshold on
+/// the central 50% x 40% region, contrast gate for closed eyes).
+pub fn iris_centre_from_luma<F: Fn(usize, usize) -> f32>(
+    luma_at: &F,
+    width: usize,
+    height: usize,
+    contour: &[[f32; 2]; 16],
+) -> Option<IrisCentre> {
+    const GRID: usize = 96;
+    const DARK_FRACTION: f32 = 0.12;
+    const MIN_CONTRAST: f32 = 8.0;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for p in contour {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return None;
+        }
+        x0 = x0.min(p[0]);
+        x1 = x1.max(p[0]);
+        y0 = y0.min(p[1]);
+        y1 = y1.max(p[1]);
+    }
+    let ex = (x0 + x1) * 0.5;
+    let ey = (y0 + y1) * 0.5;
+    let side = 2.3 * (x1 - x0).max(y1 - y0);
+    if !side.is_finite() || side <= 4.0 {
+        return None;
+    }
+    let bx0 = ex - side * 0.5;
+    let by0 = ey - side * 0.5;
+    let step = side / GRID as f32;
+    let mut grid = [0.0f32; GRID * GRID];
+    for gy in 0..GRID {
+        let fy = by0 + (gy as f32 + 0.5) * step;
+        for gx in 0..GRID {
+            let fx = bx0 + (gx as f32 + 0.5) * step;
+            grid[gy * GRID + gx] = sample_luma_bilinear(luma_at, width, height, fx, fy);
+        }
+    }
+    let r0 = (GRID as f32 * 0.3) as usize;
+    let r1 = (GRID as f32 * 0.7) as usize;
+    let c0 = (GRID as f32 * 0.25) as usize;
+    let c1 = (GRID as f32 * 0.75) as usize;
+    let n = (r1 - r0) * (c1 - c0);
+    if n == 0 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(n);
+    for r in r0..r1 {
+        for c in c0..c1 {
+            vals.push(grid[r * GRID + c]);
+        }
+    }
+    vals.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let k = ((n as f32 * DARK_FRACTION) as usize).min(n - 1);
+    let thr = vals[k];
+    let (mut sum_x, mut sum_y, mut cnt, mut dark_sum, mut all_sum) = (0.0f32, 0.0f32, 0usize, 0.0f32, 0.0f32);
+    for r in r0..r1 {
+        for c in c0..c1 {
+            let val = grid[r * GRID + c];
+            all_sum += val;
+            if val <= thr {
+                sum_x += c as f32;
+                sum_y += r as f32;
+                cnt += 1;
+                dark_sum += val;
+            }
+        }
+    }
+    if cnt < 12 {
+        return None;
+    }
+    let contrast = all_sum / n as f32 - dark_sum / cnt as f32;
+    if !contrast.is_finite() || contrast < MIN_CONTRAST {
+        return None;
+    }
+    let cx = sum_x / cnt as f32;
+    let cy = sum_y / cnt as f32;
+    let x = bx0 + (cx + 0.5) * step;
+    let y = by0 + (cy + 0.5) * step;
+    let radius = ((cnt as f32) * step * step / core::f32::consts::PI).sqrt().clamp(1.5, 30.0);
+    if !x.is_finite() || !y.is_finite() || !radius.is_finite() {
+        return None;
+    }
+    Some(IrisCentre { x, y, radius })
+}
+
+fn sample_luma_bilinear<F: Fn(usize, usize) -> f32>(
+    luma_at: &F,
+    width: usize,
+    height: usize,
+    x: f32,
+    y: f32,
+) -> f32 {
+    let max_x = (width - 1) as f32;
+    let max_y = (height - 1) as f32;
+    let x = x.clamp(0.0, max_x);
+    let y = y.clamp(0.0, max_y);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let top = luma_at(x0, y0) * (1.0 - fx) + luma_at(x1, y0) * fx;
+    let bottom = luma_at(x0, y1) * (1.0 - fx) + luma_at(x1, y1) * fx;
+    top * (1.0 - fy) + bottom * fy
+}
+
+/// Fill the ten iris slots (468..478) of an image-pixel landmark array from the classical iris
+/// estimates: centre plus a four-point ring at the estimated radius (feeds the blendshape MLP).
+pub fn fill_synthetic_iris(
+    landmarks: &mut [[f32; 3]; FACE_LANDMARK_COUNT],
+    right: IrisCentre,
+    left: IrisCentre,
+) {
+    // Same order as the 478-point model: centre, right, top, left, bottom.
+    for (base, c) in [(468usize, right), (473usize, left)] {
+        landmarks[base] = [c.x, c.y, 0.0];
+        landmarks[base + 1] = [c.x + c.radius, c.y, 0.0];
+        landmarks[base + 2] = [c.x, c.y - c.radius, 0.0];
+        landmarks[base + 3] = [c.x - c.radius, c.y, 0.0];
+        landmarks[base + 4] = [c.x, c.y + c.radius, 0.0];
+    }
+}
+
 /// Build the `[1, 146, 2]` blendshape MLP input from image-pixel landmarks.
 pub fn blendshape_input(landmarks_img: &[[f32; 3]; FACE_LANDMARK_COUNT]) -> [f32; 146 * 2] {
     let mut input = [0.0f32; 146 * 2];
@@ -464,6 +635,60 @@ mod tests {
             dims: vec![1, data.len() as i64],
             data,
         }
+    }
+
+    #[test]
+    fn mesh192_decodes_468_points_and_presence() {
+        let mut pts = vec![0.0f32; FACE_MESH_192_COUNT * 3];
+        pts[0] = 12.0;
+        pts[1] = 34.0;
+        pts[2] = 5.0;
+        pts[FACE_MESH_192_COUNT * 3 - 3] = 99.0;
+        let outputs = vec![output("landmarks", pts), output("score", vec![0.0])];
+        let mesh = decode_face_mesh_192(&outputs).expect("decodes");
+        assert_eq!(mesh.landmarks[0], [12.0, 34.0, 5.0]);
+        assert_eq!(mesh.landmarks[FACE_MESH_192_COUNT - 1][0], 99.0);
+        assert_eq!(mesh.landmarks[468], [0.0; 3]);
+        assert!((mesh.presence - 0.5).abs() < 1e-6);
+        let bad = vec![output("landmarks", vec![f32::NAN; FACE_MESH_192_COUNT * 3]), output("score", vec![0.0])];
+        assert!(decode_face_mesh_192(&bad).is_none());
+    }
+
+    #[test]
+    fn classical_iris_finds_a_dark_disc_inside_the_eye_contour() {
+        let (w, h) = (160usize, 120usize);
+        let mut img = vec![180.0f32; w * h];
+        let (cx, cy, r) = (80.0f32, 60.0f32, 9.0f32);
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                if d <= r {
+                    img[y * w + x] = 40.0;
+                }
+            }
+        }
+        let luma_at = |u: usize, v: usize| img[v.min(h - 1) * w + u.min(w - 1)];
+        let mut contour = [[0.0f32; 2]; 16];
+        for (i, p) in contour.iter_mut().enumerate() {
+            let a = i as f32 / 16.0 * core::f32::consts::TAU;
+            *p = [cx + 20.0 * a.cos(), cy + 9.0 * a.sin()];
+        }
+        let iris = iris_centre_from_luma(&luma_at, w, h, &contour).expect("finds iris");
+        assert!((iris.x - cx).abs() < 1.5, "x {} vs {}", iris.x, cx);
+        assert!((iris.y - cy).abs() < 1.5, "y {} vs {}", iris.y, cy);
+        assert!(iris.radius > 3.0 && iris.radius < 10.0, "radius {}", iris.radius);
+        // flat image (closed eye / no contrast) is rejected
+        let flat = |_: usize, _: usize| 120.0f32;
+        assert!(iris_centre_from_luma(&flat, w, h, &contour).is_none());
+        let mut filled = [[0.0f32; 3]; FACE_LANDMARK_COUNT];
+        fill_synthetic_iris(&mut filled, iris, iris);
+        assert_eq!(filled[468][0], iris.x);
+        assert_eq!(filled[473][0], iris.x);
+        assert_eq!(filled[469][0], iris.x + iris.radius);
+        assert_eq!(filled[470][1], iris.y - iris.radius);
+        assert_eq!(filled[471][0], iris.x - iris.radius);
+        assert_eq!(filled[472][1], iris.y + iris.radius);
+        assert_eq!(filled[477][1], iris.y + iris.radius);
     }
 
     #[test]

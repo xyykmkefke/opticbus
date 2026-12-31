@@ -2,6 +2,39 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.7 — 2026-12-31
+
+### Changed
+
+- **HeadEye 默认地标模型换成 `face_mesh_192.onnx`（468 点，192×192 NCHW RGB）+ 经典 CV 虹膜**：
+  `optic-core::vision::decode_face_mesh_192`、`iris_centre_from_luma`（16 点眼轮廓裁剪 96×96
+  双线性亮度网格，12 分位暗区质心 + 对比度门限）、`fill_synthetic_iris`（按 478 模型顺序写
+  中心 + 右/上/左/下四点环，供几何与 blendshape MLP 使用）。`OPTIC_FACE_MODEL=v2` 可回退到
+  `face_landmarker_v2.onnx`（478 点）。`models.rs` 新增 `FACE_MESH_192` 常量、`head_eye_table(mesh192)`
+  与默认选择；`pixel.rs` 新增 `TensorSpec::face_mesh_192()` 与 `FrameRef::luma_at`。
+- 眨眼 / 低对比时（虹膜检测失败）不再整帧丢弃：保留 468 轮廓的 PnP 头姿与 blendshape（虹膜槽用
+  眼角中点回退），只是不输出视线（`gaze_confidence = 0`）。
+- `--check-models` 同时列出 `face_mesh_192.onnx`（默认 active）与 `face_landmarker_v2.onnx`
+  （optional fallback, `OPTIC_FACE_MODEL=v2`）；`scripts/package.ps1` / `scripts/install.ps1` /
+  CI 安装冒烟测试的模型清单加入 `face_mesh_192.onnx`。
+- 测试 161 → **164**（`mesh192` 解码、合成暗盘虹膜检测、head/eye 表切换）。
+
+### Verification (live, user present, 2026-12-31)
+
+- `--frames 180`：180/180 有效，`conf 1.000`，crop 119.4 µs。
+- `--sla 120`：120/120 有效，crop 124.3 µs，**e2e 均值 3117.8 µs / p50 2973 µs / p99 7400 µs**，
+  60.4 fps，PASS（同轮 v2 为 7891 / 7772 / 12055 µs）。
+- 9 点标定（54 样本 `COMMIT ok`）+ 同轮 `--verify`：**region hits 9/9、平均 7.4% / 最大 12.8%**
+  （此前最好 8/9、10.8% / 18.4%；v1.1.6 v2 标定 8/9、13.4% / 25.6%）。活动标定已切换为 mesh192 这份；
+  v2 标定备份在 `~/.capy/work/calibration_v116_r1.bin`（切回 v2 需重新标定或恢复备份）。
+- **3 分钟浸泡**（10800 帧）：185.6 s、**10798/10800 有效（99.98%）**、60.0 fps；crop 114.4 µs（PASS）；
+  **e2e 均值 3070.6 µs / p50 2965 µs / p99 5296 µs**（v1.1.6 为 6178.9 / 5915 / 10172 µs）、max 9243 µs，
+  PASS；内存峰值 **68.3 MB 工作集 / 54.6 MB 私有**（v1.1.6 为 75.2 / 64.7 MB），稳定在 54.2 / 53.3 MB。
+- 离线：`--probe-models 60` 下 `face_mesh_192.onnx` **1.54 ms**（v2 4.88 ms）；回放 200 帧 HeadEye
+  **2.98 ms** 均值（v2 6.21 ms）；24 帧睁眼图 + 57 帧视线扫视中经典虹膜与 478 模型虹膜残差 1.1–1.3 px、
+  运动范围与相位相关 0.99–1.00；108×2 帧 9 点仿真 LOTO 13.8% / 7/9、跨轮 16.2% / 8/9（v2 10.7% / 8/9、18.4% / 5/9）。
+- 未测：故意眨眼/极暗环境下的降级路径、YUY2-only 相机、合盖 / 显示器身份哈希。
+
 ## v1.1.6 — 2026-12-31
 
 ### Added

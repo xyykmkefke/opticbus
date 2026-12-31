@@ -17,10 +17,11 @@ use optic_core::ort_backend::{OrtBackend, OrtConfig};
 use optic_core::pixel::{FrameRef, TensorBuffer, TensorSpec};
 use optic_core::vision::{
     blendshape_calib_features, blendshape_input, decode_blendshapes, decode_face_landmarker,
-    decode_hand_landmarker, decode_palm, decode_yunet, is_right_hand, wrist_relative,
-    FaceDetection, FaceMesh, PalmDetection, BLENDSHAPE_COUNT, FACE_LANDMARK_COUNT,
-    HAND_LANDMARK_COUNT, PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD, YUNET_NMS_THRESHOLD,
-    YUNET_SCORE_THRESHOLD,
+    decode_face_mesh_192, decode_hand_landmarker, decode_palm, decode_yunet,
+    fill_synthetic_iris, iris_centre_from_luma, is_right_hand, wrist_relative, FaceDetection,
+    FaceMesh, IrisCentre, PalmDetection, BLENDSHAPE_COUNT, EYE_CONTOUR_LEFT, EYE_CONTOUR_RIGHT,
+    FACE_LANDMARK_COUNT, HAND_LANDMARK_COUNT, PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD,
+    YUNET_NMS_THRESHOLD, YUNET_SCORE_THRESHOLD,
 };
 use optic_protocol::{FaceTelemetry, HandTelemetry, Modality, VisionTelemetry};
 
@@ -121,6 +122,8 @@ pub struct VisionPipeline {
     camera: CameraModel,
     yunet_spec: TensorSpec,
     face_spec: TensorSpec,
+    /// `OPTIC_FACE_MODEL=mesh192`: 192 FaceMesh + classical iris instead of the 478 model.
+    face_mesh192: bool,
     palm_spec: TensorSpec,
     hand_spec: TensorSpec,
     yunet_buf: TensorBuffer,
@@ -173,7 +176,12 @@ fn run_tensor_on(
 impl VisionPipeline {
     pub fn new(camera: CameraModel) -> Self {
         let yunet_spec = TensorSpec::yunet_512x288();
-        let face_spec = TensorSpec::face_landmarker_256();
+        let face_mesh192 = optic_core::models::face_model_is_mesh192();
+        let face_spec = if face_mesh192 {
+            TensorSpec::face_mesh_192()
+        } else {
+            TensorSpec::face_landmarker_256()
+        };
         let palm_spec = TensorSpec::palm_192();
         let hand_spec = TensorSpec::hand_224();
         Self {
@@ -185,6 +193,7 @@ impl VisionPipeline {
             hand_buf: TensorBuffer::new(hand_spec.len()),
             yunet_spec,
             face_spec,
+            face_mesh192,
             palm_spec,
             hand_spec,
             eye_filter: OneEuroBank::new(OneEuroParams::EYE_CENTER),
@@ -338,7 +347,11 @@ impl VisionPipeline {
             return None;
         }
         let outputs = run_image_on(&mut self.engine, 1, self.face_buf.as_slice())?;
-        let mesh: FaceMesh = decode_face_landmarker(&outputs)?;
+        let mesh: FaceMesh = if self.face_mesh192 {
+            decode_face_mesh_192(&outputs)?
+        } else {
+            decode_face_landmarker(&outputs)?
+        };
         if mesh.presence < FACE_PRESENCE_THRESHOLD {
             return None;
         }
@@ -349,12 +362,45 @@ impl VisionPipeline {
             let (u, v) = inv.map(src[0], src[1]);
             *dst = [u, v, src[2] * scale];
         }
+        let mut iris_failed = false;
+        if self.face_mesh192 {
+            let contour = |idx: &[usize; 16]| {
+                let mut pts = [[0.0f32; 2]; 16];
+                for (dst, &i) in pts.iter_mut().zip(idx.iter()) {
+                    *dst = [img[i][0], img[i][1]];
+                }
+                pts
+            };
+            let luma_at = |u: usize, v: usize| frame.luma_at(u, v);
+            let w = frame.width();
+            let h = frame.height();
+            let right = iris_centre_from_luma(&luma_at, w, h, &contour(&EYE_CONTOUR_RIGHT));
+            let left = iris_centre_from_luma(&luma_at, w, h, &contour(&EYE_CONTOUR_LEFT));
+            match (right, left) {
+                (Some(r), Some(l)) => fill_synthetic_iris(&mut img, r, l),
+                _ => iris_failed = true,
+            }
+        }
 
         let right_iris = [img[LM_RIGHT_IRIS][0], img[LM_RIGHT_IRIS][1]];
         let left_iris = [img[LM_LEFT_IRIS][0], img[LM_LEFT_IRIS][1]];
         let eye_raw = backproject_eyes(right_iris, left_iris, &self.camera);
         let head = head_euler_deg(&img, &self.camera);
         let gaze = eye_raw.and_then(|eye| gaze_angles(&img, &self.camera, eye[2]));
+
+        if iris_failed {
+            // Blink / low contrast: the iris slots are still zero here, so the gaze and eye centre
+            // above are invalid, while the PnP head pose still uses the 468 contour landmarks.
+            // Give the blendshape MLP eye-centre fallback points instead of (0, 0).
+            let centre = |a: usize, b: usize| IrisCentre {
+                x: (img[a][0] + img[b][0]) * 0.5,
+                y: (img[a][1] + img[b][1]) * 0.5,
+                radius: 4.0,
+            };
+            let right_fallback = centre(33, 133);
+            let left_fallback = centre(362, 263);
+            fill_synthetic_iris(&mut img, right_fallback, left_fallback);
+        }
 
         let bs_input = blendshape_input(&img);
         let blendshapes = self

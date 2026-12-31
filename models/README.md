@@ -3,13 +3,14 @@
 Runtime loads these by relative path from `models/` (the working directory of `optic-host.exe`)
 and `onnxruntime.dll` from the exe directory or `PATH`. None of these files are committed
 (`models/*.onnx` and `models/*.dll` are gitignored). Verified facts about each asset, confirmed
-against the real files with `optic-host --probe-models` (ONNX models 2026-12-30; `onnxruntime.dll`
+against the real files with `optic-host --probe-models` (ONNX models 2026-12-30/31; `onnxruntime.dll`
 switched to 1.22.25 with `ort 2.0.0-rc.10` on 2026-12-31):
 
 | File expected by the host | Upstream source | Verified I/O | Licence |
 | --- | --- | --- | --- |
 | `face_detection_yunet_2026may.onnx` | `opencv/opencv_zoo` `models/face_detection_yunet/` (fetch via `media.githubusercontent.com/media/...`, the file is LFS) | `[1,3,H,W]` dynamic, **BGR `[0,255]`**, 12 outputs `cls_s/obj_s/bbox_s/kps_s` for strides 8/16/32 (sigmoid already in the graph). **H and W must both be divisible by 32** — the host feeds 512x288 (16:9); 320x240 fails inside the graph. 229,738 B | MIT |
-| `face_landmarker_v2.onnx` | `t9749/mediapipe-face-landmarker-onnx` (`face_landmarks_detector.onnx`, via `hf-mirror.com`) | input `input_12` `[-1,256,256,3]` **NHWC** RGB `[0,1]`; outputs `Identity` `[1,1,1,1434]` = 478 x (x,y,z) in crop pixels, `Identity_1` `[1]` presence logit, `Identity_2` `[1]` aux scalar. 4,921,016 B | Apache-2.0 |
+| `face_mesh_192.onnx` (**default** HeadEye landmarker) | `yakhyo/mediapipe-face-mesh-onnx` (`face_mesh_Nx3x192x192.onnx` release weight) | input `input` `[-1,3,192,192]` **NCHW** RGB `[0,1]`; outputs `landmarks` `[1,468,3]` = 468 x (x,y,z) in 192-crop pixels (no iris), `score` `[1,1]` presence **logit**. 2,466,068 B. The ten iris slots are filled at runtime by the classical iris detector (see below) | Apache-2.0 |
+| `face_landmarker_v2.onnx` (optional fallback, `OPTIC_FACE_MODEL=v2`) | `t9749/mediapipe-face-landmarker-onnx` (`face_landmarks_detector.onnx`, via `hf-mirror.com`) | input `input_12` `[-1,256,256,3]` **NHWC** RGB `[0,1]`; outputs `Identity` `[1,1,1,1434]` = 478 x (x,y,z) in crop pixels, `Identity_1` `[1]` presence logit, `Identity_2` `[1]` aux scalar. 4,921,016 B | Apache-2.0 |
 | `face_blendshapes.onnx` | `t9749/mediapipe-face-landmarker-onnx` (`face_blendshapes.onnx`) | input `serving_default_input_points:0` `[1,146,2]` (image-pixel x,y of the 146 indices in `blendshape_subset.json`, embedded as `BLENDSHAPE_SUBSET`) -> `StatefulPartitionedCall:0` `[52]`. 1,883,829 B | Apache-2.0 |
 | `palm_detection.onnx` | `opencv/palm_detection_mediapipe` (`palm_detection_mediapipe_2023feb.onnx`, via `hf-mirror.com`) | input `input_1` `[1,192,192,3]` NHWC RGB `[0,1]`; outputs `Identity` `[1,2016,18]` (4 box + 14 keypoint deltas), `Identity_1` `[1,2016,1]` logits; 2016 anchors = 24x24x2 + 12x12x6. 3,905,734 B | Apache-2.0 |
 | `hand_landmarker.onnx` | `opencv/handpose_estimation_mediapipe` (`handpose_estimation_mediapipe_2023feb.onnx`, via `hf-mirror.com`) | input `input_1` `[1,224,224,3]` NHWC RGB `[0,1]`; outputs `Identity` `[1,63]` landmarks in 224 px, `Identity_1` `[1]` presence, `Identity_2` `[1]` handedness, `Identity_3` `[1,63]` world landmarks (metres). 4,099,621 B | Apache-2.0 |
@@ -17,21 +18,31 @@ switched to 1.22.25 with `ort 2.0.0-rc.10` on 2026-12-31):
 
 Notes:
 
-- HeadEye is **three** models (YuNet detector + Face Landmarker + blendshape MLP): detect frames run
+- HeadEye is **three** models (YuNet detector + landmarker + blendshape MLP): detect frames run
   YuNet, landmark frames run the landmarker and the MLP. Guard runs YuNet only; Hand runs palm and
   hand landmarker.
-- The four non-YuNet models are NHWC RGB `[0,1]` (the report's table says NCHW; the ONNX files are
-  NHWC). `optic-core::models` probes each model's input and `TensorSpec::face_landmarker_256` /
-  `palm_192` / `hand_224` are NHWC; `yunet_512x288` is NCHW BGR.
+- **Default HeadEye landmarker (v1.1.7): `face_mesh_192.onnx` + classical iris.** The 468-point
+  mesh has no iris output, so `optic-core::vision::iris_centre_from_luma` estimates each iris as
+  the dark-region centroid (12th-percentile threshold) inside the central part of the eye crop
+  defined by the 16 eye-contour landmarks, and `fill_synthetic_iris` writes the ten iris slots
+  (centre + four-point ring, same order as the 478 model) for the blendshape MLP and geometry.
+  On the recorded 1280x720 frame the 200-frame replay runs at ~3.0 ms mean (v2: ~6.2 ms) and the
+  live `--sla 120` measured e2e 3.12 ms mean / 7.40 ms p99 (v2: 7.89 / 12.06 ms); the live 9-point
+  `--verify` scored 9/9 regions, 7.4% mean / 12.8% max error (v2: 8/9, 13.4% / 25.6%). If the iris
+  detector finds no dark disc (blink / very low contrast), the frame keeps its PnP head pose and
+  blendshapes but reports no gaze. `OPTIC_FACE_MODEL=v2` switches back to `face_landmarker_v2.onnx`.
+- Input layouts: YuNet `yunet_512x288` is NCHW BGR `[0,255]`; `face_mesh_192` is NCHW RGB `[0,1]`;
+  `face_landmarker_v2`, `palm_192` and `hand_224` are NHWC RGB `[0,1]`. `optic-core::models` probes
+  each model's first input for NCHW/NHWC.
 - Handedness: the opencv_zoo 2023feb conversion (like MediaPipe >= v0.10.5) reports the subject's
   own hand on unmirrored frames — a real unmirrored frame of the operator's left hand scored 0.021
   ("Left"), so `vision::is_right_hand` is simply `score > 0.5` with no mirror swap. Mirroring the
   input would swap the label.
 - `onnxruntime.dll` version must match the `ort` crate's target (rc.10 -> ORT 1.22). Do not pair it
-  with 1.20 or 1.3x. Measured on this machine with ORT 1.22.25 (2026-12-31, interleaved medians of
-  three `--probe-models 60` runs, i9-14900HX, 4 intra-op threads): YuNet 1.65 ms, Face Landmarker
-  5.14 ms, blendshapes 0.86 ms, palm 5.06 ms, hand landmarker 1.55 ms. With ORT 1.20.24 the same
-  harness gave 1.97 / 5.32 / 0.81 / 5.13 / 1.64 ms.
+  with 1.20 or 1.3x. Measured on this machine with ORT 1.22.25 (2026-12-31, `--probe-models 60`,
+  i9-14900HX, 4 intra-op threads): YuNet 1.65 ms, Face Landmarker v2 5.14 ms, FaceMesh 192
+  1.54 ms, blendshapes 0.86 ms, palm 5.06 ms, hand landmarker 1.55 ms. With ORT 1.20.24 the same
+  harness gave YuNet 1.97 / Face Landmarker 5.32 / blendshapes 0.81 / palm 5.13 / hand 1.64 ms.
 - The workspace pins **both** `ort = "=2.0.0-rc.10"` and `ort-sys = "=2.0.0-rc.10"`: with a caret
   range `ort` resolves to rc.15 (which wants ORT 1.31), and the two crates must stay on the same
   version or the `ortsys!` macro does not compile. rc.10 changed three APIs used by the backend:

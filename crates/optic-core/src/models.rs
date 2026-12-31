@@ -8,6 +8,8 @@ use optic_protocol::Modality;
 
 pub const FACE_DETECTOR: &str = "face_detection_yunet_2026may.onnx";
 pub const FACE_LANDMARKER: &str = "face_landmarker_v2.onnx";
+/// Optional 192x192 FaceMesh (468 points, no iris; paired with the classical iris detector).
+pub const FACE_MESH_192: &str = "face_mesh_192.onnx";
 pub const FACE_BLENDSHAPES: &str = "face_blendshapes.onnx";
 pub const PALM_DETECTOR: &str = "palm_detection.onnx";
 pub const HAND_LANDMARKER: &str = "hand_landmarker.onnx";
@@ -37,48 +39,82 @@ pub struct ModelEntry {
     pub fallback: Option<TensorSpec>,
 }
 
+const FACE_DETECT: ModelEntry = ModelEntry {
+    file: FACE_DETECTOR,
+    input: ModelInput::Image {
+        order: ColorOrder::Bgr,
+        unit_range: false,
+    },
+    fallback: Some(TensorSpec::yunet_512x288()),
+};
+const FACE_LM: ModelEntry = ModelEntry {
+    file: FACE_LANDMARKER,
+    input: ModelInput::Image {
+        order: ColorOrder::Rgb,
+        unit_range: true,
+    },
+    fallback: Some(TensorSpec::face_landmarker_256()),
+};
+const FACE_LM_MESH192: ModelEntry = ModelEntry {
+    file: FACE_MESH_192,
+    input: ModelInput::Image {
+        order: ColorOrder::Rgb,
+        unit_range: true,
+    },
+    fallback: Some(TensorSpec::face_mesh_192()),
+};
+const BLENDSHAPES: ModelEntry = ModelEntry {
+    file: FACE_BLENDSHAPES,
+    input: ModelInput::Vector,
+    fallback: None,
+};
+const PALM: ModelEntry = ModelEntry {
+    file: PALM_DETECTOR,
+    input: ModelInput::Image {
+        order: ColorOrder::Rgb,
+        unit_range: true,
+    },
+    fallback: None,
+};
+const HAND: ModelEntry = ModelEntry {
+    file: HAND_LANDMARKER,
+    input: ModelInput::Image {
+        order: ColorOrder::Rgb,
+        unit_range: true,
+    },
+    fallback: None,
+};
+
+/// HeadEye defaults to the 192x192 FaceMesh landmarker (+ classical iris detection, ~3 ms per
+/// landmark frame). `OPTIC_FACE_MODEL=v2` (or `478`) falls back to the 478-point
+/// `face_landmarker_v2.onnx`; `mesh192` / `192` keeps the default explicitly.
+pub fn face_model_is_mesh192() -> bool {
+    !matches!(
+        std::env::var("OPTIC_FACE_MODEL")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("v2") | Some("478") | Some("legacy")
+    )
+}
+
+/// HeadEye model group for the 478-point landmarker (`false`) or the 192 FaceMesh (`true`).
+pub fn head_eye_table(mesh192: bool) -> &'static [ModelEntry] {
+    const V2: [ModelEntry; 3] = [FACE_DETECT, FACE_LM, BLENDSHAPES];
+    const M192: [ModelEntry; 3] = [FACE_DETECT, FACE_LM_MESH192, BLENDSHAPES];
+    if mesh192 {
+        &M192
+    } else {
+        &V2
+    }
+}
+
 /// Models loaded for a modality, in load order.
 pub fn model_table(modality: Modality) -> &'static [ModelEntry] {
-    const FACE_DETECT: ModelEntry = ModelEntry {
-        file: FACE_DETECTOR,
-        input: ModelInput::Image {
-            order: ColorOrder::Bgr,
-            unit_range: false,
-        },
-        fallback: Some(TensorSpec::yunet_512x288()),
-    };
-    const FACE_LM: ModelEntry = ModelEntry {
-        file: FACE_LANDMARKER,
-        input: ModelInput::Image {
-            order: ColorOrder::Rgb,
-            unit_range: true,
-        },
-        fallback: Some(TensorSpec::face_landmarker_256()),
-    };
-    const BLENDSHAPES: ModelEntry = ModelEntry {
-        file: FACE_BLENDSHAPES,
-        input: ModelInput::Vector,
-        fallback: None,
-    };
-    const PALM: ModelEntry = ModelEntry {
-        file: PALM_DETECTOR,
-        input: ModelInput::Image {
-            order: ColorOrder::Rgb,
-            unit_range: true,
-        },
-        fallback: None,
-    };
-    const HAND: ModelEntry = ModelEntry {
-        file: HAND_LANDMARKER,
-        input: ModelInput::Image {
-            order: ColorOrder::Rgb,
-            unit_range: true,
-        },
-        fallback: None,
-    };
     match modality {
         Modality::Guard => &[FACE_DETECT],
-        Modality::HeadEye => &[FACE_DETECT, FACE_LM, BLENDSHAPES],
+        Modality::HeadEye => head_eye_table(face_model_is_mesh192()),
         Modality::Hand => &[PALM, HAND],
         Modality::Idle => &[],
     }
@@ -190,11 +226,23 @@ mod tests {
         assert_eq!(model_table(Modality::Guard)[0].file, FACE_DETECTOR);
         let head = model_table(Modality::HeadEye);
         assert_eq!(head[0].file, FACE_DETECTOR);
-        assert_eq!(head[1].file, FACE_LANDMARKER);
+        assert_eq!(head[1].file, FACE_MESH_192);
         assert_eq!(head[2].file, FACE_BLENDSHAPES);
         assert!(matches!(head[2].input, ModelInput::Vector));
         let hand = model_table(Modality::Hand);
         assert_eq!(hand[0].file, PALM_DETECTOR);
         assert_eq!(hand[1].file, HAND_LANDMARKER);
+    }
+
+    #[test]
+    fn head_eye_table_switches_the_landmarker() {
+        let v2 = head_eye_table(false);
+        assert_eq!(v2[1].file, FACE_LANDMARKER);
+        assert_eq!(v2[1].fallback, Some(TensorSpec::face_landmarker_256()));
+        let m192 = head_eye_table(true);
+        assert_eq!(m192[0].file, FACE_DETECTOR);
+        assert_eq!(m192[1].file, FACE_MESH_192);
+        assert_eq!(m192[1].fallback, Some(TensorSpec::face_mesh_192()));
+        assert_eq!(m192[2].file, FACE_BLENDSHAPES);
     }
 }

@@ -24,6 +24,7 @@ if (-not (Test-Path $dll)) {
 $models = Join-Path $SourceDir "models"
 $required = @(
     "face_detection_yunet_2026may.onnx",
+    "face_mesh_192.onnx",
     "face_landmarker_v2.onnx",
     "face_blendshapes.onnx",
     "palm_detection.onnx",

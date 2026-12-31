@@ -1625,4 +1625,106 @@ gain out of range.
   unchanged).
 - FrameServer registry toggle (not recommended; left unchanged).
 
+## 17. Round-10: trust visibility, adaptive blink, anchor quality, hardening (v1.1.12, 2026-12-31)
+
+### 17.1 What shipped
+
+- **Blink gate is visible**: host combines `status_flags::LID_CLOSED` when the pipeline gates a
+  frame (`combine_frame_flags`, unit tested), so clients distinguish a blink-gated frame
+  (`valid=1`, `gaze_confidence=0`, `lid_closed`) from an iris failure.
+- **Adaptive blink baseline**: `BlinkBaseline` (90-frame rolling window, 80th percentile, enabled
+  after 15 non-blink samples); closed threshold `clamp(0.625*base, 0.17, 0.25)`, partial
+  threshold `clamp(0.84375*base, 0.24, 0.34)`, baseline updated only from frames with
+  `blink < 0.22`; fixed 0.20 / 0.27 fallback until enough samples; `OPTIC_BLINK_FIXED=1` forces
+  the old fixed thresholds.
+- **Online anchor quality**: host rejects anchors paired with a frame older than 100 ms
+  relative to the newest published frame; `drift.bin` is written at 8 anchors and then every 4
+  new anchors (in-memory drift still refreshes on every anchor); fit RMS residual is recorded and
+  exposed through `QueryGazeStats = 12` (response `lease_id` = anchors, `frame_timestamp_us` =
+  residual in micro-UV, 0 = none). `--status [--json]` prints `gaze.anchors` / `gaze.residual_uv`.
+  Client adds `query_gaze_stats` and `ClickAnchorGate` (250 ms dwell, 0.04 UV fixation radius,
+  click-to-gaze <= 0.15 UV, frame age <= 150 ms); demo `--anchors` polls the global left button
+  and submits anchors using the primary-monitor rectangle.
+- **SLA observability**: `SlaReport` carries `SlaCounts` (valid, gated, invalid, detect,
+  landmark, iris_fail, gaps > 50 ms) and `--sla` prints a `capture` line. Startup prints a
+  read-only note when USB selective suspend is enabled in the active power scheme.
+- **Hardening / resources**: named pipe adds `PIPE_REJECT_REMOTE_CLIENTS` and
+  `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance; `sched.rs` replaces process-wide
+  `timeBeginPeriod(1)` with a per-thread high-resolution waitable timer
+  (`CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)`) and `sleep_precise`;
+  `OPTIC_ORT_SHRINK=1` enables `memory.enable_memory_arena_shrinkage=cpu`; idle HeadEye/Hand
+  detection backs off to 1/3 cadence after 10 consecutive misses.
+- **C ABI / multi-monitor**: `crates/optic-ffi` exports `opticbus.dll` with `include/opticbus.h`
+  (telemetry raw/summary, lease acquire/heartbeat/release, anchor submit, gaze stats);
+  `display.rs` uses `MonitorFromPoint` + `GetMonitorInfoW` and adds
+  `primary_monitor_rect` / `virtual_screen_rect`; host tries the legacy camera-name key
+  (`device_key(cam, 0)`) when the monitor-aware key has no calibration, so existing
+  calibrations survive the monitor hash becoming available.
+
+### 17.2 Tests
+
+- `cargo test --workspace`: **192 passed** (client 11, core 76 + PnP 1, ffi 2, gaze-calibrate 8,
+  host lib 75 + bin 4, demo 5, protocol layout 4, audit 6).
+- `cargo clippy --workspace --all-targets -- -D warnings`: 0.
+- `bash scripts/check.sh`: all green, including host selftest with 8-anchor round trip and
+  calibration selftest.
+
+### 17.3 Live checks (camera opened, 2026-12-31 late)
+
+**Environment limitation**: the test room was dark when the live runs happened. The camera's
+auto exposure dropped to 7.5 fps and the frame mean luma was 28.9-29.8, with no face in frame.
+The installed v1.1.11 binary was run under the same conditions and also reported 7.5 fps and
+0/120 valid (120 detect), confirming this is not a v1.1.12 regression. Face-dependent checks
+(adaptive blink live, click anchors, face latency) could not be exercised in this round and are
+covered by offline replay / unit / selftest evidence instead.
+
+- `--sla 120` (v1.1.12, dark): 120 frames, valid 0, 46 detect / 0 landmark (idle backoff active:
+  old v1.1.11 did 120 detect), interval mean 133 ms (7.5 fps, dark auto exposure), crop mean
+  109.2-112.4 / p99 366-407 us, e2e mean 737.5-765.3 / p99 3160-3278 us, PASS; memory
+  41.6 MB WS / 26.4 MB private / 19-20 threads. The `capture` line printed
+  `valid 0 gated 0 invalid 120 detect 46 landmark 0 iris_fail 0 gaps>50ms 119`; the USB note
+  printed `USB selective suspend is enabled (AC=1, DC=1)`.
+- `--status --json` live: `{"running":true,...,"gaze":{"anchors":0,"residual_uv":null},...}`;
+  text status prints `gaze: 0 online anchors, last fit residual n/a`.
+- ORT A/B (dark frames, detect-only): default 41.6 / 26.4 MB / 20 threads; `OPTIC_ORT_INTRA=2`
+  **41.3 / 26.1 MB / 18 threads**; `=3` 41.6 / 26.3 / 19; `OPTIC_ORT_SHRINK=1` 41.8 / 26.5 /
+  20 (no gain); `OPTIC_ORT_ARENA=off` **37.0 / 22.6 MB**, detect-only e2e p99 7.4 ms. Shared
+  arena + 4 intra remains default.
+
+### 17.4 Offline evidence for the blocked live items
+
+- **Adaptive blink replay** (`~/.capy/work/research/blink_adaptive_sim.py`):
+  - `check_blinkv5.log` (276 samples): fixed 131/131 gated, 0 false positives; adaptive
+    131/131 gated, 1 false positive.
+  - Scaling the openness by 1.15x to simulate a higher-openness user: fixed misses 32/131,
+    adaptive misses 5/131 (1 false positive).
+  - `check_blinkv3.log` (pre-gate trace, 278 samples): fixed finds 103 gated frames, adaptive
+    105 (matches the earlier offline closed-segment count ~101).
+- **Anchor freshness / stats**: `ipc_pipe::tests::gaze_calibration_ops_pair_frames_and_guard_the_lease`
+  now rejects a 200 ms-old frame, accepts the newest frame, and verifies `QueryGazeStats`
+  reports anchors = 0 before and 1 after without leaking the active lease id.
+- **Legacy calibration key**: `gaze_calib::tests::monitor_aware_key_falls_back_to_legacy_camera_key`
+  saves a calibration under `device_key(cam, 0)`, configures the monitor-aware key, verifies the
+  fallback loads it and that clearing resets to the preferred key.
+- **C ABI**: `optic-ffi` tests cover the summary layout/version and null-handle rejection;
+  `opticbus.dll` is built in release and packaged.
+- **Offline gaze features** (`scripts/eval_gaze.py` on `calib_lm11`):
+  - `verify_lm6`: base8 LOTO sample 14.9% / target-mean 14.2% / cross 11.5% (target 9.8%,
+    worst 24.8%, 9/9) vs `base8 + wx2,wy2,wxwy` LOTO 13.8% / 13.2% / cross 9.2% (target 7.7%,
+    worst 12.8%, 9/9).
+  - `verify_lm4`: base8 cross 23.9% (3/9) vs quadratic 16.9% (9/9), worst 31.8% -> 22.0%.
+  - `verify_lm5`: both suffer the session drift (base8 63.5% 1/9, quadratic 62.3% 2/9).
+  - Decision: promising but requires an 11-feature OGCL v7 format and fresh live calibration;
+    not adopted in v1.1.12 (the stored 8-feature calibration stays compatible). Recorded as the
+    next accuracy candidate.
+
+### 17.5 Not exercised
+
+- Live adaptive blink gate, live click-anchor stream, and face-present latency/memory (dark
+  frame, 7.5 fps; see 17.3).
+- C ABI from a real C/C++ consumer (Rust tests + release DLL build only).
+- Multi-monitor with two physical monitors (primary rect / virtual screen functions and
+  fallback key are unit-tested; this laptop has one monitor).
+- `OPTIC_ORT_SHRINK=1` with a face present (no gain on detect-only frames).
+
 

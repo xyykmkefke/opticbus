@@ -94,6 +94,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "optic-ffi"
+version = "0.1.0"
+dependencies = [
+ "optic-client",
+ "optic-protocol",
+]
+
+[[package]]
 name = "optic-gaze-calibrate"
 version = "0.1.0"
 dependencies = [
@@ -117,6 +125,7 @@ name = "optic-parallax-demo"
 version = "0.1.0"
 dependencies = [
  "optic-client",
+ "optic-host",
  "optic-protocol",
  "windows",
 ]

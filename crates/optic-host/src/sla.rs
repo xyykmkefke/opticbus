@@ -40,19 +40,46 @@ impl Stats {
     }
 }
 
+/// Capture-side frame outcome counters (diagnostic breakdown of the same run).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlaCounts {
+    pub valid: usize,
+    pub gated: usize,
+    pub invalid: usize,
+    pub detect: usize,
+    pub landmark: usize,
+    pub iris_fail: usize,
+    /// Inter-frame intervals above LONG_GAP_US.
+    pub long_gaps: usize,
+}
+
+/// An inter-frame gap above this is reported as a capture stall candidate.
+pub const LONG_GAP_US: u64 = 50_000;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SlaReport {
     pub crop: Stats,
     pub e2e: Stats,
     pub interval: Stats,
+    pub counts: SlaCounts,
 }
 
 impl SlaReport {
     pub fn new(crop_us: &[u64], e2e_us: &[u64], interval_us: &[u64]) -> Self {
+        Self::new_with_counts(crop_us, e2e_us, interval_us, SlaCounts::default())
+    }
+
+    pub fn new_with_counts(
+        crop_us: &[u64],
+        e2e_us: &[u64],
+        interval_us: &[u64],
+        counts: SlaCounts,
+    ) -> Self {
         Self {
             crop: Stats::from_samples(crop_us),
             e2e: Stats::from_samples(e2e_us),
             interval: Stats::from_samples(interval_us),
+            counts,
         }
     }
 
@@ -116,6 +143,17 @@ impl SlaReport {
             self.interval.p99,
             self.interval.max,
             self.effective_fps()
+        ));
+        out.push_str(&format!(
+            "  capture   valid {}  gated {}  invalid {}  detect {}  landmark {}  iris_fail {}  gaps>{}ms {}\n",
+            self.counts.valid,
+            self.counts.gated,
+            self.counts.invalid,
+            self.counts.detect,
+            self.counts.landmark,
+            self.counts.iris_fail,
+            LONG_GAP_US / 1000,
+            self.counts.long_gaps
         ));
         out.push_str(&format!(
             "  verdict: {} (capture -> crop -> inference -> publish)\n",
@@ -183,5 +221,23 @@ mod tests {
         assert!(text.contains("fps effective"));
         assert!(text.contains("verdict: PASS"));
         assert!(text.contains("capture -> crop -> inference -> publish"));
+        assert!(text.contains("capture   valid 0"));
+    }
+
+    #[test]
+    fn counts_are_formatted_with_gap_breakdown() {
+        let counts = SlaCounts {
+            valid: 9,
+            gated: 2,
+            invalid: 1,
+            detect: 3,
+            landmark: 7,
+            iris_fail: 1,
+            long_gaps: 4,
+        };
+        let report = SlaReport::new_with_counts(&[100, 110], &[900, 1000], &[33_000, 80_000], counts);
+        let text = report.format();
+        assert!(text.contains("valid 9  gated 2  invalid 1  detect 3  landmark 7  iris_fail 1  gaps>50ms 4"), "{text}");
+        assert!(text.contains("max  80000 us"), "{text}");
     }
 }

@@ -204,4 +204,38 @@ Origin at the bound display centre, millimetres:
   classical detector unless a candidate beats it on both LOTO runs and cross-session directions
   and fits the 4 ms / 45 MB budgets.
 
+## 11. Round-6 rules (verified 2026-12-31)
+
+- **LID_CLOSED is now published (v1.1.12).** `combine_frame_flags` adds the bit only for
+  blink-gated frames and clears it otherwise; `--status --json` flags include `lid_closed`.
+  Keep the gate decision in the pipeline and the flag combine in the publish path.
+- **Adaptive blink thresholds (v1.1.12).** `BlinkBaseline` uses 90 frames, 80th percentile,
+  >=15 non-blink samples (`blink < 0.22`); closed = `clamp(0.625*base, 0.17, 0.25)`, partial =
+  `clamp(0.84375*base, 0.24, 0.34)`; fixed 0.20/0.27 fallback; `OPTIC_BLINK_FIXED=1` forces
+  fixed. Offline replay keeps 131/131 on `check_blinkv5` (+1 FP); do not tune from a single
+  live trace without replaying the recorded traces.
+- **Anchor quality gates (v1.1.12).** `SubmitGazeAnchor` rejects frames older than 100 ms
+  relative to the newest frame; `drift.bin` writes at 8 anchors and every 4 new anchors;
+  `QueryGazeStats=12` returns anchor count in `lease_id` and residual micro-UV in
+  `frame_timestamp_us` (0 = none); `--status --json` exposes `gaze.anchors/residual_uv`.
+  Client `ClickAnchorGate` requires 250 ms dwell, 0.04 UV radius, <=0.15 UV click distance and
+  <=150 ms frame age. Never weaken these to make a click test pass.
+- **Protocol ops 1..=12 (v1.1.12).** `QueryGazeStats=12` is read-only and does not require a
+  lease; unknown ops 13/255 are rejected. Frozen struct sizes stay 40 B request / 24 B response.
+- **Pipe and timer hardening (v1.1.12).** Named pipe uses `PIPE_REJECT_REMOTE_CLIENTS` and
+  `FILE_FLAG_FIRST_PIPE_INSTANCE` only on the first instance (later concurrent instances omit
+  it); do not set FIRST_PIPE_INSTANCE on every instance. Do not reintroduce process-wide
+  `timeBeginPeriod(1)`: use per-thread `sleep_precise` (a shared waitable timer deadlocks
+  concurrent sleepers).
+- **Monitor-aware calibration key (v1.1.12).** New key includes the primary monitor interface
+  hash; the host tries the legacy `device_key(cam, 0)` when the new key has no record so old
+  calibrations still load. Clearing resets to the preferred key. Do not drop the fallback.
+- **Idle backoff and ORT knobs (v1.1.12).** HeadEye/Hand detection backs off to 1/3 after 10
+  consecutive misses (first miss still detects); `OPTIC_ORT_SHRINK=1` gave no gain on dark
+  frames, `OPTIC_ORT_INTRA=2` saves ~0.3 MB / 2 threads, `OPTIC_ORT_ARENA=off` drops to ~37 MB
+  but raises e2e p99 (~7.4 ms detect-only). Keep shared arena + 4 intra as default.
+- **Offline gaze features are not adopted yet (v1.1.12).** `base8 + wx2,wy2,wxwy` improved
+  verify_lm6/lm4 cross-session but needs OGCL v7 and fresh calibration; do not change
+  `CALIB_FEATURES`/`CALIB_BYTES` without a live recalibration and matrix check.
+
 

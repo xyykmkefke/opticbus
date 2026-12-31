@@ -1,0 +1,13 @@
+[package]
+name = "optic-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "opticbus"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+optic-protocol.workspace = true
+optic-client.workspace = true

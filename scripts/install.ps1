@@ -54,6 +54,17 @@ if (Test-Path $demo) {
     Copy-Item -Force $demo (Join-Path $Dest "optic-parallax-demo.exe")
 }
 Copy-Item -Force $dll (Join-Path $Dest "onnxruntime.dll")
+$ffi = Join-Path $SourceDir "target\release\opticbus.dll"
+if (-not (Test-Path $ffi)) { $ffi = Join-Path $SourceDir "opticbus.dll" }
+if (Test-Path $ffi) {
+    Copy-Item -Force $ffi (Join-Path $Dest "opticbus.dll")
+}
+$header = Join-Path $SourceDir "include\opticbus.h"
+if (-not (Test-Path $header)) { $header = Join-Path $SourceDir "opticbus.h" }
+if (Test-Path $header) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $Dest "include") | Out-Null
+    Copy-Item -Force $header (Join-Path $Dest "include\opticbus.h")
+}
 foreach ($name in $required) {
     Copy-Item -Force (Join-Path $models $name) (Join-Path $Dest "models\$name")
 }

@@ -34,6 +34,11 @@ pub const MAX_SAMPLES: usize = 128;
 /// not lose a fresh correction, but only while it is young enough to describe the same sitting.
 pub const ANCHOR_MIN_SAMPLES: usize = 8;
 pub const ANCHOR_MAX_SAMPLES: usize = 64;
+/// Refit every anchor once the minimum is reached, but persist `drift.bin` only at the minimum
+/// and then every N new anchors (avoids a disk write on every click while keeping drift fresh).
+pub const ANCHOR_SAVE_EVERY: usize = 4;
+/// Reject anchors paired with a frame older than this relative to the newest published frame.
+pub const ANCHOR_MAX_FRAME_AGE_US: u64 = 100_000;
 
 pub const DRIFT_FILE_NAME: &str = "drift.bin";
 pub const DRIFT_TTL_SECS: u64 = 1800;
@@ -146,7 +151,13 @@ pub struct GazeCalibrationSession {
     /// Per-slot reference posture `[yaw, pitch, roll, eye_distance_mm]` captured at submit time.
     refs: Vec<Option<[f32; 4]>>,
     anchors: Vec<([f32; 2], [f32; 2])>,
+    anchors_since_save: usize,
+    last_anchor_rms: Option<f32>,
     key: u64,
+    /// Key used for new saves; `key` may temporarily be a legacy key when an older record loaded.
+    preferred_key: u64,
+    /// Optional legacy key (camera name only, monitor hash 0) tried when `key` has no record.
+    fallback_key: Option<u64>,
     path: Option<PathBuf>,
 }
 
@@ -166,7 +177,11 @@ impl GazeCalibrationSession {
             meta: None,
             refs: Vec::new(),
             anchors: Vec::new(),
+            anchors_since_save: 0,
+            last_anchor_rms: None,
             key: device_key("", 0),
+            preferred_key: device_key("", 0),
+            fallback_key: None,
             path: CalibrationStore::default_path(),
         }
     }
@@ -175,17 +190,40 @@ impl GazeCalibrationSession {
     pub fn configure(&mut self, path: Option<PathBuf>, key: u64) {
         self.path = path;
         self.key = key;
+        self.preferred_key = key;
+        self.fallback_key = None;
         self.reload();
     }
 
     /// Switch device key (e.g. after the camera is opened) and reload the saved calibration.
     pub fn set_key(&mut self, key: u64) {
         self.key = key;
+        self.preferred_key = key;
+        self.fallback_key = None;
+        self.reload();
+    }
+
+    /// Switch to the monitor-aware key but fall back to the legacy camera-name-only key when it
+    /// has no record, so calibrations saved before the monitor path became available still load.
+    pub fn set_key_with_fallback(&mut self, key: u64, legacy_key: u64) {
+        self.key = key;
+        self.preferred_key = key;
+        self.fallback_key = Some(legacy_key);
         self.reload();
     }
 
     fn reload(&mut self) {
-        let saved = self.load_saved();
+        let mut saved = self.load_saved();
+        if saved.is_none() {
+            if let Some(legacy) = self.fallback_key {
+                if legacy != self.key {
+                    if let Some(found) = self.load_saved_for(legacy) {
+                        self.key = legacy;
+                        saved = Some(found);
+                    }
+                }
+            }
+        }
         match saved {
             Some((calib, meta)) => {
                 self.active = Some(calib);
@@ -197,7 +235,7 @@ impl GazeCalibrationSession {
             }
         }
         self.drift = DriftCorrection::identity();
-        self.anchors.clear();
+        self.reset_anchors();
         self.load_drift_at(unix_now());
     }
 
@@ -248,6 +286,12 @@ impl GazeCalibrationSession {
         self.drift = drift;
     }
 
+    fn reset_anchors(&mut self) {
+        self.anchors.clear();
+        self.anchors_since_save = 0;
+        self.last_anchor_rms = None;
+    }
+
     fn delete_drift_file(&self) {
         if let Some(path) = self.drift_path() {
             let _ = fs::remove_file(path);
@@ -255,10 +299,14 @@ impl GazeCalibrationSession {
     }
 
     fn load_saved(&self) -> Option<(GazeCalibration, Option<CalibrationMeta>)> {
+        self.load_saved_for(self.key)
+    }
+
+    fn load_saved_for(&self, key: u64) -> Option<(GazeCalibration, Option<CalibrationMeta>)> {
         let path = self.path.as_ref()?;
         let store = CalibrationStore::load(path).ok()?;
-        let calib = store.get(self.key).cloned()?;
-        Some((calib, store.get_meta(self.key).copied()))
+        let calib = store.get(key).cloned()?;
+        Some((calib, store.get_meta(key).copied()))
     }
 
     pub fn key(&self) -> u64 {
@@ -281,6 +329,12 @@ impl GazeCalibrationSession {
         self.drift
     }
 
+    /// Number of online anchors currently accumulated and the RMS residual (UV units) of the
+    /// last robust drift fit, if any.
+    pub fn anchor_stats(&self) -> (usize, Option<f32>) {
+        (self.anchors.len(), self.last_anchor_rms)
+    }
+
     pub fn active_meta(&self) -> Option<CalibrationMeta> {
         self.meta
     }
@@ -296,7 +350,8 @@ impl GazeCalibrationSession {
     pub fn start(&mut self) {
         self.slots.clear();
         self.refs.clear();
-        self.anchors.clear();
+        self.reset_anchors();
+        self.key = self.preferred_key;
         self.started = true;
     }
 
@@ -343,8 +398,20 @@ impl GazeCalibrationSession {
         let Ok(drift) = DriftCorrection::fit_robust(&predicted, &targets) else {
             return Ok(None);
         };
+        let mut sq = 0.0f32;
+        for (p, t) in predicted.iter().zip(targets.iter()) {
+            let mapped = drift.apply(*p);
+            let dx = mapped[0] - t[0];
+            let dy = mapped[1] - t[1];
+            sq += dx * dx + dy * dy;
+        }
+        self.last_anchor_rms = Some((sq / predicted.len() as f32).sqrt());
         self.drift = drift;
-        self.save_drift_at(unix_now());
+        self.anchors_since_save += 1;
+        if self.anchors.len() == ANCHOR_MIN_SAMPLES || self.anchors_since_save >= ANCHOR_SAVE_EVERY {
+            self.save_drift_at(unix_now());
+            self.anchors_since_save = 0;
+        }
         Ok(Some(drift))
     }
 
@@ -456,7 +523,7 @@ impl GazeCalibrationSession {
         self.active = Some(calib.clone());
         self.meta = meta;
         self.drift = DriftCorrection::identity();
-        self.anchors.clear();
+        self.reset_anchors();
         self.delete_drift_file();
         Ok(calib)
     }
@@ -495,7 +562,7 @@ impl GazeCalibrationSession {
     /// Drop the session drift correction (the base calibration stays active).
     pub fn clear_drift(&mut self) {
         self.drift = DriftCorrection::identity();
-        self.anchors.clear();
+        self.reset_anchors();
         self.delete_drift_file();
     }
 
@@ -507,15 +574,20 @@ impl GazeCalibrationSession {
         self.active = None;
         self.meta = None;
         self.drift = DriftCorrection::identity();
-        self.anchors.clear();
+        self.reset_anchors();
         self.delete_drift_file();
         if let Some(path) = self.path.as_ref() {
             if let Ok(mut store) = CalibrationStore::load(path) {
-                if store.remove(self.key) {
+                let mut changed = store.remove(self.key);
+                if self.preferred_key != self.key {
+                    changed |= store.remove(self.preferred_key);
+                }
+                if changed {
                     let _ = store.save(path);
                 }
             }
         }
+        self.key = self.preferred_key;
     }
 }
 
@@ -888,8 +960,34 @@ mod tests {
             no_calib.submit_anchor(&frame(403, [0.1, 0.0], [0.0; 3], 1.0, 1), [0.5, 0.5]),
             Err(SubmitError::NoCalibration)
         );
+        let (anchors, rms) = s.anchor_stats();
+        assert!(anchors >= ANCHOR_MIN_SAMPLES, "anchors {anchors}");
+        assert!(rms.is_some_and(|r| r.is_finite() && r >= 0.0), "rms {rms:?}");
         s.clear_drift();
+        assert_eq!(s.anchor_stats(), (0, None));
         assert!(s.active_drift().is_identity());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn monitor_aware_key_falls_back_to_legacy_camera_key() {
+        let path = temp_path("legacy_key");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let legacy = device_key("cam-legacy", 0);
+        let mut old = GazeCalibrationSession::new();
+        fit_linear_calib(&mut old, &path, legacy);
+        assert!(old.active().is_some());
+        let new_key = device_key("cam-legacy", 0x1234);
+        let mut s = GazeCalibrationSession::new();
+        s.configure(Some(path.clone()), new_key);
+        assert!(s.active().is_none(), "new monitor key has no record yet");
+        s.set_key_with_fallback(new_key, legacy);
+        assert!(s.active().is_some(), "legacy camera-key record must still load");
+        assert_eq!(s.key(), legacy);
+        // Clearing resets to the monitor-aware preferred key for the next calibration.
+        s.clear();
+        assert!(s.active().is_none());
+        assert_eq!(s.key(), new_key);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -22,7 +22,7 @@ use optic_host::camera_mf::{
 use optic_host::ipc_pipe::{serve_pipe, HostState, PipeClient};
 use optic_host::ipc_shm::SharedMailbox;
 use optic_host::pipeline::{camera_model, empty_telemetry as zero_telemetry, VisionPipeline};
-use optic_host::sla::SlaReport;
+use optic_host::sla::{SlaCounts, SlaReport, LONG_GAP_US};
 use optic_protocol::{
     control_status, ControlOp, ControlRequest, ControlResponse, FaceTelemetry, Modality,
     VisionTelemetry, HOST_MUTEX_NAME, OPTIC_MAGIC, PIPE_NAME, SHM_NAME,
@@ -33,6 +33,20 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
+
+/// Combine the calibration/drift status flags with the per-frame blink-gate bit. `LID_CLOSED`
+/// lets clients tell a blink-gated frame (valid face, no gaze) from an iris failure.
+fn combine_frame_flags(base: u8, lid_closed: bool) -> u8 {
+    if lid_closed {
+        base | optic_protocol::status_flags::LID_CLOSED
+    } else {
+        base & !optic_protocol::status_flags::LID_CLOSED
+    }
+}
+
+fn frame_flags(state: &HostState, frame: &VisionTelemetry, lid_closed: bool) -> u8 {
+    combine_frame_flags(state.gaze_flags(Some(frame)), lid_closed)
+}
 
 fn captured_frame<'a>(
     captured: &'a CapturedFrame<'a>,
@@ -625,6 +639,13 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
     for d in &devices {
         println!("  [{}] {}", d.index, d.name);
     }
+    if let Some((ac, dc)) = optic_host::power::usb_selective_suspend() {
+        if ac != 0 || dc != 0 {
+            println!(
+                "note: USB selective suspend is enabled (AC={ac}, DC={dc}); if capture stalls appear, disable it in Power Options"
+            );
+        }
+    }
     let (state, _stop) = start_services()?;
     let client = PipeClient::connect(PIPE_NAME.trim_end_matches('\0'))
         .map_err(|e| format!("pipe connect: {e}"))?;
@@ -661,6 +682,10 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
     let mut detects = 0usize;
     let mut landmarks = 0usize;
     let mut valid_frames = 0usize;
+    let mut gated_frames = 0usize;
+    let mut invalid_frames = 0usize;
+    let mut iris_fail_frames = 0usize;
+    let mut long_gaps = 0usize;
     let mut last_face: Option<FaceTelemetry> = None;
     let mut last_hand: Option<optic_protocol::HandTelemetry> = None;
 
@@ -671,7 +696,11 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
         };
         let dequeue = Instant::now();
         if let Some(prev) = last_dequeue {
-            interval_us.push(dequeue.duration_since(prev).as_micros() as u64);
+            let gap = dequeue.duration_since(prev).as_micros() as u64;
+            if gap > LONG_GAP_US {
+                long_gaps += 1;
+            }
+            interval_us.push(gap);
         }
         last_dequeue = Some(dequeue);
 
@@ -688,6 +717,14 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
             }
             if frame.faces[0].valid != 0 || frame.hands[0].valid != 0 {
                 valid_frames += 1;
+            } else {
+                invalid_frames += 1;
+            }
+            if pipeline.last_lid_closed {
+                gated_frames += 1;
+            }
+            if pipeline.last_iris_failed {
+                iris_fail_frames += 1;
             }
             if frame.faces[0].valid != 0 {
                 last_face = Some(frame.faces[0]);
@@ -699,7 +736,7 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
             crop_us.push(0);
         }
         frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
-        let flags = state.gaze_flags(Some(&frame));
+        let flags = frame_flags(&state, &frame, pipeline.last_lid_closed);
         state.publish(&frame, modality, flags);
         e2e_us.push(dequeue.elapsed().as_micros() as u64);
         if seen + 1 == frames {
@@ -758,7 +795,16 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
         );
     }
     if sla {
-        let report = SlaReport::new(&crop_us, &e2e_us, &interval_us);
+        let counts = SlaCounts {
+            valid: valid_frames,
+            gated: gated_frames,
+            invalid: invalid_frames,
+            detect: detects,
+            landmark: landmarks,
+            iris_fail: iris_fail_frames,
+            long_gaps,
+        };
+        let report = SlaReport::new_with_counts(&crop_us, &e2e_us, &interval_us, counts);
         print!("{}", report.format());
         if !report.gates_ok() {
             return Err("SLA gate failed".into());
@@ -827,6 +873,31 @@ fn run_status(json: bool) -> i32 {
             return 1;
         }
     };
+    let stats_req = ControlRequest {
+        magic: OPTIC_MAGIC,
+        op: ControlOp::QueryGazeStats,
+        modality: Modality::Idle,
+        sample_index: 0,
+        _pad: 0,
+        client_pid: 0,
+        lease_id: 0,
+        target_uv: [0.0; 2],
+        frame_timestamp_us: 0,
+    };
+    let gaze_stats = client
+        .call(&stats_req)
+        .ok()
+        .filter(|r| r.status == control_status::OK)
+        .map(|r| {
+            (
+                r.lease_id as usize,
+                if r.frame_timestamp_us == 0 {
+                    None
+                } else {
+                    Some(r.frame_timestamp_us as f32 / 1_000_000.0)
+                },
+            )
+        });
     let shm_name = SHM_NAME.trim_end_matches('\0');
     let mailbox = SharedMailbox::open(shm_name).ok().filter(|m| m.is_initialized());
     let (version, mb_modality, flags) = mailbox
@@ -867,7 +938,7 @@ fn run_status(json: bool) -> i32 {
                 }
                 latest = Some(t);
             }
-            std::thread::sleep(Duration::from_millis(2));
+            optic_host::sched::sleep_precise(Duration::from_millis(2));
         }
         let span = last_ts.saturating_sub(first_ts) as f64 / 1e6;
         if frames > 0 && span > 0.0 {
@@ -886,6 +957,7 @@ fn run_status(json: bool) -> i32 {
                 version,
                 &flag_names,
                 fps,
+                gaze_stats,
                 latest.as_ref(),
             )
         );
@@ -903,6 +975,15 @@ fn run_status(json: bool) -> i32 {
         modality_name(mb_modality),
         flag_names.join(","),
     );
+    match gaze_stats {
+        Some((anchors, residual)) => println!(
+            "  gaze: {anchors} online anchors, last fit residual {}",
+            residual
+                .map(|r| format!("{:.4} uv", r))
+                .unwrap_or_else(|| "n/a".to_string())
+        ),
+        None => println!("  gaze: stats unavailable"),
+    }
     match latest {
         Some(t) => {
             let face = t.faces[0];
@@ -967,6 +1048,7 @@ fn status_json(
     protocol: u16,
     flags: &[&str],
     fps: f64,
+    gaze_stats: Option<(usize, Option<f32>)>,
     telemetry: Option<&VisionTelemetry>,
 ) -> String {
     let mut out = String::from("{\"running\":true");
@@ -989,6 +1071,18 @@ fn status_json(
     }
     out.push(']');
     out.push_str(&format!(",\"fps\":{}", json_f64(fps, 2)));
+    out.push_str(",\"gaze\":");
+    match gaze_stats {
+        Some((anchors, residual)) => {
+            out.push_str(&format!("{{\"anchors\":{anchors},\"residual_uv\":"));
+            match residual {
+                Some(r) if r.is_finite() => out.push_str(&json_f64(r as f64, 4)),
+                _ => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        None => out.push_str("null"),
+    }
     match telemetry {
         Some(t) => {
             let face = t.faces[0];
@@ -1302,7 +1396,7 @@ fn main() {
             session = None;
             pipeline = None;
             mf = None;
-            std::thread::sleep(Duration::from_millis(20));
+            optic_host::sched::sleep_precise(Duration::from_millis(20));
             continue;
         }
         if session.is_none() {
@@ -1312,17 +1406,20 @@ fn main() {
             match CameraSession::open(0) {
                 Ok(s) => {
                     if let Some(dev) = enumerate_devices().ok().and_then(|d| d.into_iter().next()) {
-                        state.set_calibration_key(optic_host::calibration_store::device_key(
-                            &dev.name,
-                            optic_host::display::primary_monitor_hash(),
-                        ));
+                        state.set_calibration_key_with_fallback(
+                            optic_host::calibration_store::device_key(
+                                &dev.name,
+                                optic_host::display::primary_monitor_hash(),
+                            ),
+                            optic_host::calibration_store::device_key(&dev.name, 0),
+                        );
                     }
                     let fmt = s.format();
                     pipeline = Some(VisionPipeline::new(camera_model(fmt.width, fmt.height)));
                     session = Some(s);
                 }
                 Err(_) => {
-                    std::thread::sleep(Duration::from_millis(200));
+                    optic_host::sched::sleep_precise(Duration::from_millis(200));
                     continue;
                 }
             }
@@ -1352,14 +1449,15 @@ fn main() {
                     }
                 }
                 frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
-                let flags = state.gaze_flags(Some(&frame));
+                let lid_closed = pipeline.as_ref().is_some_and(|p| p.last_lid_closed);
+                let flags = frame_flags(&state, &frame, lid_closed);
                 state.publish(&frame, modality, flags);
             }
             Ok(None) => {}
             Err(_) => {
                 session = None;
                 pipeline = None;
-                std::thread::sleep(Duration::from_millis(200));
+                optic_host::sched::sleep_precise(Duration::from_millis(200));
             }
         }
     }
@@ -1388,6 +1486,15 @@ mod tests {
     }
 
     #[test]
+    fn frame_flags_add_and_clear_lid_closed_without_touching_other_bits() {
+        use optic_protocol::status_flags::{GAZE_CALIBRATED, LID_CLOSED};
+        let base = GAZE_CALIBRATED;
+        assert_eq!(combine_frame_flags(base, false), GAZE_CALIBRATED);
+        assert_eq!(combine_frame_flags(base, true), GAZE_CALIBRATED | LID_CLOSED);
+        assert_eq!(combine_frame_flags(base | LID_CLOSED, false), GAZE_CALIBRATED);
+    }
+
+    #[test]
     fn status_json_is_single_line_and_escapes_strings() {
         let t = sample_telemetry();
         let line = status_json(
@@ -1398,17 +1505,19 @@ mod tests {
             1,
             &["gaze_calibrated"],
             59.83,
+            Some((12, Some(0.0123))),
             Some(&t),
         );
         assert!(!line.contains('\n') && !line.contains('\r'));
         assert_eq!(
             line,
-            "{\"running\":true,\"modality\":\"HeadEye\",\"lease_id\":7,\"pipe_status\":0,\"mailbox_modality\":\"HeadEye\",\"protocol\":1,\"flags\":[\"gaze_calibrated\"],\"fps\":59.83,\"telemetry\":{\"faces\":1,\"face_valid\":1,\"face_conf\":0.980,\"gaze_uv\":[0.478,0.526],\"e2e_ms\":5.630,\"hands\":2,\"intruder\":0,\"frame_ts_us\":123456}}"
+            "{\"running\":true,\"modality\":\"HeadEye\",\"lease_id\":7,\"pipe_status\":0,\"mailbox_modality\":\"HeadEye\",\"protocol\":1,\"flags\":[\"gaze_calibrated\"],\"fps\":59.83,\"gaze\":{\"anchors\":12,\"residual_uv\":0.0123},\"telemetry\":{\"faces\":1,\"face_valid\":1,\"face_conf\":0.980,\"gaze_uv\":[0.478,0.526],\"e2e_ms\":5.630,\"hands\":2,\"intruder\":0,\"frame_ts_us\":123456}}"
         );
-        let idle = status_json("Idle", 0, 0, "Idle", 1, &[], 0.0, None);
+        let idle = status_json("Idle", 0, 0, "Idle", 1, &[], 0.0, None, None);
         assert!(idle.ends_with(",\"telemetry\":null}"), "{idle}");
         assert!(idle.contains("\"flags\":[]"));
-        let nan = status_json("Idle", 0, 0, "Idle", 1, &[], f64::NAN, None);
+        assert!(idle.contains("\"gaze\":null"));
+        let nan = status_json("Idle", 0, 0, "Idle", 1, &[], f64::NAN, Some((0, None)), None);
         assert!(nan.contains("\"fps\":0.0"), "{nan}");
         assert!(!nan.contains("NaN"));
     }

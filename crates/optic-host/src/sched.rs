@@ -12,26 +12,29 @@
 //!   on the i9-14900HX the P-cores carry class 1 and the E-cores class 0);
 //! * boost the calling thread to `THREAD_PRIORITY_HIGHEST` and register it with MMCSS
 //!   (`Games` task, `AVRT_PRIORITY_HIGH`);
-//! * request 1 ms timer resolution for the lifetime of the process.
+//! * use a high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for short
+//!   sleeps instead of raising the system-wide timer resolution with `timeBeginPeriod(1)`.
 //!
 //! `OPTIC_SCHED=off` makes this module a no-op (for A/B runs); `OPTIC_SCHED=normal` keeps the
 //! EcoQoS and timer changes but leaves priorities and CPU sets alone. `OPTIC_SCHED_STEPS` is a
 //! comma list (`prio,threadprio,mmcss,cpus`) that limits which `high` steps run, for bisecting.
 //! `OPTIC_SCHED_LOG=1` prints the applied report to stderr.
 
-use windows::core::w;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use std::cell::RefCell;
+use std::time::Duration;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::SystemInformation::{
     GetSystemCpuSetInformation, CPU_SET_INFORMATION_TYPE, SYSTEM_CPU_SET_INFORMATION,
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
-    GetCurrentProcess, GetCurrentThread, SetPriorityClass, SetProcessDefaultCpuSets,
-    SetProcessInformation, SetThreadPriority, SetThreadSelectedCpuSets,
-    ABOVE_NORMAL_PRIORITY_CLASS, AVRT_PRIORITY_HIGH, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+    SetProcessDefaultCpuSets, SetProcessInformation, SetThreadPriority, SetThreadSelectedCpuSets,
+    SetWaitableTimer, WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS, AVRT_PRIORITY_HIGH,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    ProcessPowerThrottling, THREAD_PRIORITY_HIGHEST,
+    ProcessPowerThrottling, THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -67,7 +70,7 @@ pub struct SchedReport {
     pub process_priority: bool,
     pub thread_priority: bool,
     pub mmcss: bool,
-    pub timer_1ms: bool,
+    pub high_res_timer: bool,
     /// `(selected, total)` CPU sets on a hybrid CPU; `None` when the CPU is homogeneous.
     pub cpu_sets: Option<(usize, usize)>,
 }
@@ -79,13 +82,13 @@ impl SchedReport {
             None => "all cores".to_string(),
         };
         format!(
-            "sched mode={} ecoqos_off={} process_prio={} thread_prio={} mmcss={} timer_1ms={} cpu={}",
+            "sched mode={} ecoqos_off={} process_prio={} thread_prio={} mmcss={} timer_highres={} cpu={}",
             self.mode,
             self.ecoqos_off,
             self.process_priority,
             self.thread_priority,
             self.mmcss,
-            self.timer_1ms,
+            self.high_res_timer,
             cpus
         )
     }
@@ -94,7 +97,6 @@ impl SchedReport {
 /// Reverts the per-thread and process-wide settings on drop.
 pub struct SchedGuard {
     avrt: Option<HANDLE>,
-    timer: bool,
 }
 
 impl Drop for SchedGuard {
@@ -102,12 +104,71 @@ impl Drop for SchedGuard {
         if let Some(handle) = self.avrt.take() {
             let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
         }
-        if self.timer {
+    }
+}
+
+/// High-resolution waitable timer used for short sleeps without raising the system-wide timer
+/// resolution (Windows 10 1803+). Falls back to `std::thread::sleep` when unavailable.
+struct HighResTimer(HANDLE);
+
+// SAFETY: the handle is owned exclusively by the timer and only passed to thread-safe Win32
+// wait/timer calls.
+unsafe impl Send for HighResTimer {}
+unsafe impl Sync for HighResTimer {}
+
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok()
+        .map(Self)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        let nanos = duration.as_nanos().min(i64::MAX as u128) as i64;
+        let due = -(nanos / 100).max(1);
+        if unsafe { SetWaitableTimer(self.0, &due, 0, None, None, false) }.is_ok() {
             unsafe {
-                timeEndPeriod(1);
+                WaitForSingleObject(self.0, INFINITE);
             }
+        } else {
+            std::thread::sleep(duration);
         }
     }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    // One timer per thread: a waitable timer cannot be shared by concurrent sleepers (a second
+    // SetWaitableTimer resets the timer while another thread is waiting on it).
+    static HIGH_RES_TIMER: RefCell<Option<HighResTimer>> = RefCell::new(HighResTimer::new());
+}
+
+/// True when the calling thread can create a high-resolution waitable timer.
+pub fn high_res_timer_available() -> bool {
+    HIGH_RES_TIMER.with(|timer| timer.borrow().is_some())
+}
+
+/// Sleep for `duration` using a high-resolution waitable timer when available. Keeps short
+/// polling loops precise without holding a system-wide 1 ms timer resolution.
+pub fn sleep_precise(duration: Duration) {
+    HIGH_RES_TIMER.with(|timer| match timer.borrow().as_ref() {
+        Some(timer) => timer.sleep(duration),
+        None => std::thread::sleep(duration),
+    });
 }
 
 fn disable_ecoqos() -> bool {
@@ -194,10 +255,7 @@ fn pin_to_performance_cores() -> Option<(usize, usize)> {
 pub fn apply_current_thread() -> (SchedGuard, SchedReport) {
     let env = std::env::var("OPTIC_SCHED").ok();
     let mode = SchedMode::parse(env.as_deref());
-    let mut guard = SchedGuard {
-        avrt: None,
-        timer: false,
-    };
+    let mut guard = SchedGuard { avrt: None };
     let mut report = SchedReport {
         mode: mode.as_str(),
         ..SchedReport::default()
@@ -209,10 +267,7 @@ pub fn apply_current_thread() -> (SchedGuard, SchedReport) {
         return (guard, report);
     }
     report.ecoqos_off = disable_ecoqos();
-    if unsafe { timeBeginPeriod(1) } == 0 {
-        guard.timer = true;
-        report.timer_1ms = true;
-    }
+    report.high_res_timer = high_res_timer_available();
     if mode == SchedMode::High {
         let steps = std::env::var("OPTIC_SCHED_STEPS").unwrap_or_default();
         let want = |name: &str| steps.is_empty() || steps.split(',').any(|s| s.trim() == name);
@@ -267,7 +322,7 @@ mod tests {
             process_priority: true,
             thread_priority: true,
             mmcss: true,
-            timer_1ms: true,
+            high_res_timer: true,
             cpu_sets: Some((16, 32)),
         };
         let text = report.summary();

@@ -3,7 +3,7 @@
 //! The server trusts the client identity from `GetNamedPipeClientProcessId`, never from
 //! `ControlRequest::client_pid`.
 
-use crate::gaze_calib::GazeCalibrationSession;
+use crate::gaze_calib::{GazeCalibrationSession, ANCHOR_MAX_FRAME_AGE_US};
 use crate::ipc_shm::{build_sd, wide, SharedMailbox, ShmError};
 use crate::lease::{AcquireOutcome, LeaseTable};
 use core::mem::size_of;
@@ -21,12 +21,13 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
 #[derive(Copy, Clone)]
@@ -84,6 +85,14 @@ impl HostState {
     /// Switch the device key (after the camera is opened) and reload any saved calibration.
     pub fn set_calibration_key(&self, key: u64) {
         self.calibration.lock().unwrap().set_key(key);
+    }
+
+    /// Switch to the monitor-aware key with a legacy camera-name-only fallback.
+    pub fn set_calibration_key_with_fallback(&self, key: u64, legacy_key: u64) {
+        self.calibration
+            .lock()
+            .unwrap()
+            .set_key_with_fallback(key, legacy_key);
     }
 
     pub fn active_calibration(&self) -> Option<optic_core::geometry::GazeCalibration> {
@@ -291,22 +300,35 @@ impl HostState {
                 if !table.owns_active(pid, req.lease_id) {
                     (control_status::INVALID_REQUEST, 0, 0)
                 } else {
+                    let latest = self.mailbox.read_latest();
                     let frame = if req.frame_timestamp_us == 0 {
-                        self.mailbox.read_latest()
+                        latest
                     } else {
                         self.mailbox.read_by_timestamp(req.frame_timestamp_us)
                     };
                     match frame {
                         Some(f) => {
-                            let mut calib = self.calibration.lock().unwrap();
-                            match calib.submit_anchor(&f, req.target_uv) {
-                                Ok(_) => (control_status::OK, req.lease_id, f.timestamp_us),
-                                Err(_) => (control_status::INVALID_REQUEST, 0, 0),
+                            let newest_ts = latest.map(|l| l.timestamp_us).unwrap_or(f.timestamp_us);
+                            if newest_ts.saturating_sub(f.timestamp_us) > ANCHOR_MAX_FRAME_AGE_US {
+                                (control_status::INVALID_REQUEST, 0, 0)
+                            } else {
+                                let mut calib = self.calibration.lock().unwrap();
+                                match calib.submit_anchor(&f, req.target_uv) {
+                                    Ok(_) => (control_status::OK, req.lease_id, f.timestamp_us),
+                                    Err(_) => (control_status::INVALID_REQUEST, 0, 0),
+                                }
                             }
                         }
                         None => (control_status::INVALID_REQUEST, 0, 0),
                     }
                 }
+            }
+            ControlOp::QueryGazeStats => {
+                let (anchors, rms) = self.calibration.lock().unwrap().anchor_stats();
+                let residual = rms
+                    .map(|r| (r.max(0.0) as f64 * 1_000_000.0).round() as u64)
+                    .unwrap_or(0);
+                (control_status::OK, anchors as u64, residual)
             }
         };
 
@@ -322,7 +344,16 @@ impl HostState {
             status,
             active_modality: active,
             _pad: [0; 2],
-            lease_id: if lease_id != 0 { lease_id } else { active_lease },
+            lease_id: match req.op {
+                ControlOp::QueryGazeStats => lease_id,
+                _ => {
+                    if lease_id != 0 {
+                        lease_id
+                    } else {
+                        active_lease
+                    }
+                }
+            },
             frame_timestamp_us: frame_ts,
         }
     }
@@ -362,7 +393,7 @@ impl HostState {
     }
 }
 
-fn create_pipe_instance(pipe_name: &str) -> Result<HANDLE, PipeError> {
+fn create_pipe_instance(pipe_name: &str, first_instance: bool) -> Result<HANDLE, PipeError> {
     let w = wide(pipe_name);
     let sd = build_sd(IPC_SDDL_FULL).map_err(PipeError::Security)?;
     let sa = SECURITY_ATTRIBUTES {
@@ -370,11 +401,18 @@ fn create_pipe_instance(pipe_name: &str) -> Result<HANDLE, PipeError> {
         lpSecurityDescriptor: sd.0,
         bInheritHandle: BOOL(0),
     };
+    // FILE_FLAG_FIRST_PIPE_INSTANCE is only valid on the first instance and makes a pre-created
+    // squatter pipe fail fast; later instances (one per concurrent client) omit it.
+    let open_mode = if first_instance {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(w.as_ptr()),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            open_mode,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             PIPE_BUFFER,
             PIPE_BUFFER,
@@ -475,8 +513,10 @@ pub fn serve_pipe(
     state: Arc<HostState>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), PipeError> {
+    let mut first_instance = true;
     while !stop.load(Ordering::Relaxed) {
-        let handle = create_pipe_instance(pipe_name)?;
+        let handle = create_pipe_instance(pipe_name, first_instance)?;
+        first_instance = false;
         let connected = unsafe { ConnectNamedPipe(handle, None) };
         if let Err(err) = connected {
             if err.code() != ERROR_PIPE_CONNECTED.into() {
@@ -553,7 +593,7 @@ pub fn spawn_crash_watcher(
                 }
             }
             if watched.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                crate::sched::sleep_precise(std::time::Duration::from_millis(5));
                 continue;
             }
             let handles: Vec<HANDLE> = watched.iter().map(|(_, h)| *h).collect();
@@ -607,7 +647,7 @@ impl PipeClient {
                 Err(err) => {
                     last_err = Some(err);
                     if attempt < 49 {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        crate::sched::sleep_precise(std::time::Duration::from_millis(10));
                     }
                 }
             }
@@ -847,6 +887,28 @@ mod tests {
             .get(key)
             .is_some());
 
+        // Read-only anchor stats do not leak the active lease id when no anchors exist.
+        let stats = st.handle(100, &request(ControlOp::QueryGazeStats, Modality::Idle, 0));
+        assert_eq!(stats.status, control_status::OK);
+        assert_eq!(stats.lease_id, 0);
+        assert_eq!(stats.frame_timestamp_us, 0);
+
+        // Anchor freshness: a retained frame older than 100 ms relative to the newest frame is
+        // rejected, while the newest frame is accepted and counted.
+        st.publish(&gaze_frame(2_000_000, 0.05, 0.02), Modality::HeadEye, 0);
+        st.publish(&gaze_frame(2_200_000, 0.08, 0.02), Modality::HeadEye, 0);
+        let mut stale_anchor = request(ControlOp::SubmitGazeAnchor, Modality::HeadEye, lease.lease_id);
+        stale_anchor.target_uv = [0.5, 0.5];
+        stale_anchor.frame_timestamp_us = 2_000_000;
+        assert_eq!(st.handle(100, &stale_anchor).status, control_status::INVALID_REQUEST);
+        let mut fresh_anchor = request(ControlOp::SubmitGazeAnchor, Modality::HeadEye, lease.lease_id);
+        fresh_anchor.target_uv = [0.5, 0.5];
+        let resp = st.handle(100, &fresh_anchor);
+        assert_eq!(resp.status, control_status::OK);
+        assert_eq!(resp.frame_timestamp_us, 2_200_000);
+        let stats = st.handle(100, &request(ControlOp::QueryGazeStats, Modality::Idle, 0));
+        assert_eq!(stats.lease_id, 1);
+
         let cleared = st.handle(
             100,
             &request(
@@ -928,7 +990,7 @@ mod tests {
         let exited = std::time::Instant::now();
         let deadline = exited + std::time::Duration::from_secs(8);
         while std::time::Instant::now() < deadline && st.active_modality() != Modality::Idle {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            crate::sched::sleep_precise(std::time::Duration::from_millis(1));
         }
         let reclaim_us = exited.elapsed().as_micros();
         println!("lease reclaimed {reclaim_us} us after child exit");
@@ -1018,7 +1080,7 @@ mod tests {
                 } {
                     return Self(h);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                crate::sched::sleep_precise(std::time::Duration::from_millis(10));
             }
             panic!("raw pipe connect failed");
         }
@@ -1050,7 +1112,7 @@ mod tests {
         for bytes in [
             raw_bytes(0, ControlOp::AcquireLease as u8, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, 0, Modality::Hand as u8),
-            raw_bytes(OPTIC_MAGIC, 12, Modality::Hand as u8),
+            raw_bytes(OPTIC_MAGIC, 13, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, 0xFF, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 4),
             raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 0xFF),

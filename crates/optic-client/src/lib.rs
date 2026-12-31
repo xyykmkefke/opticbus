@@ -49,6 +49,92 @@ impl From<ShmError> for ClientError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GazeStats {
+    pub anchors: usize,
+    pub residual_uv: Option<f32>,
+}
+
+/// Client-side click-anchor quality gate: only accept a click as a gaze anchor when the
+/// calibrated gaze stayed within a small radius for a dwell interval, the latest telemetry frame
+/// is fresh, and the click landed near where the user was looking. Mirrors the PACE-style
+/// validation idea without changing the host protocol.
+#[derive(Clone, Debug)]
+pub struct ClickAnchorGate {
+    dwell_us: u64,
+    radius_uv: f32,
+    max_click_distance_uv: f32,
+    max_frame_age_us: u64,
+    stable_uv: Option<[f32; 2]>,
+    stable_since_us: u64,
+    last_frame_us: u64,
+}
+
+impl ClickAnchorGate {
+    /// `dwell_ms` is the required fixation duration, `radius_uv` the fixation tolerance and
+    /// `max_click_distance_uv` the maximum gaze-to-click distance.
+    pub fn new(dwell_ms: u64, radius_uv: f32, max_click_distance_uv: f32) -> Self {
+        Self {
+            dwell_us: dwell_ms.saturating_mul(1_000),
+            radius_uv,
+            max_click_distance_uv,
+            max_frame_age_us: 150_000,
+            stable_uv: None,
+            stable_since_us: 0,
+            last_frame_us: 0,
+        }
+    }
+
+    /// Feed one telemetry frame. `uv` is `None` for invalid or blink-gated frames.
+    pub fn observe(&mut self, uv: Option<[f32; 2]>, ts_us: u64) {
+        let Some(uv) = uv.filter(|u| u.iter().all(|v| v.is_finite())) else {
+            self.stable_uv = None;
+            self.stable_since_us = 0;
+            self.last_frame_us = ts_us;
+            return;
+        };
+        self.last_frame_us = ts_us;
+        match self.stable_uv {
+            Some(prev) if dist2(prev, uv) <= self.radius_uv * self.radius_uv => {}
+            _ => {
+                self.stable_uv = Some(uv);
+                self.stable_since_us = ts_us;
+            }
+        }
+    }
+
+    /// Current stable fixation when the dwell has elapsed and the frame is fresh.
+    pub fn ready(&self, ts_us: u64) -> Option<[f32; 2]> {
+        let uv = self.stable_uv?;
+        if ts_us.saturating_sub(self.stable_since_us) < self.dwell_us {
+            return None;
+        }
+        if self.last_frame_us == 0 || ts_us.saturating_sub(self.last_frame_us) > self.max_frame_age_us {
+            return None;
+        }
+        Some(uv)
+    }
+
+    /// Validate a click at screen UV `click_uv` and time `ts_us`. Returns the anchor target
+    /// (the click UV) and the telemetry frame timestamp to pair it with.
+    pub fn accept_click(&mut self, click_uv: [f32; 2], ts_us: u64) -> Option<([f32; 2], u64)> {
+        if !click_uv.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+            return None;
+        }
+        let uv = self.ready(ts_us)?;
+        if dist2(uv, click_uv) > self.max_click_distance_uv * self.max_click_distance_uv {
+            return None;
+        }
+        Some((click_uv, self.last_frame_us))
+    }
+}
+
+fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    dx * dx + dy * dy
+}
+
 pub struct OpticClient {
     pipe: PipeClient,
 }
@@ -74,14 +160,21 @@ impl OpticClient {
 
     /// Acquire a lease. The returned guard releases the lease on drop.
     pub fn acquire(&self, modality: Modality) -> Result<LeaseGuard<'_>, ClientError> {
+        let lease_id = self.acquire_lease_id(modality)?;
+        Ok(LeaseGuard {
+            client: self,
+            lease_id,
+            modality,
+            released: false,
+        })
+    }
+
+    /// Acquire a lease and return its id without an RAII guard (for C ABI callers that manage
+    /// heartbeats and release explicitly).
+    pub fn acquire_lease_id(&self, modality: Modality) -> Result<u64, ClientError> {
         let resp = self.pipe.call(&request(ControlOp::AcquireLease, modality, 0))?;
         match resp.status {
-            control_status::OK => Ok(LeaseGuard {
-                client: self,
-                lease_id: resp.lease_id,
-                modality,
-                released: false,
-            }),
+            control_status::OK => Ok(resp.lease_id),
             control_status::YIELDED_TO_HIGHER_PRIORITY => Err(ClientError::Yielded {
                 active_modality: resp.active_modality,
                 active_lease_id: resp.lease_id,
@@ -91,6 +184,21 @@ impl OpticClient {
                 active_lease_id: resp.lease_id,
             }),
             _ => Err(ClientError::InvalidRequest),
+        }
+    }
+
+    /// Send a heartbeat for an explicitly managed lease.
+    pub fn heartbeat_lease(&self, lease_id: u64, modality: Modality) -> Result<bool, ClientError> {
+        self.heartbeat(lease_id, modality)
+    }
+
+    /// Release an explicitly managed lease.
+    pub fn release_lease(&self, lease_id: u64, modality: Modality) -> Result<(), ClientError> {
+        let resp = self.pipe.call(&request(ControlOp::ReleaseLease, modality, lease_id))?;
+        if resp.status == control_status::OK {
+            Ok(())
+        } else {
+            Err(ClientError::InvalidRequest)
         }
     }
 
@@ -162,6 +270,26 @@ impl OpticClient {
             return Err(ClientError::InvalidRequest);
         }
         Ok(resp.frame_timestamp_us)
+    }
+
+    /// Read-only gaze calibration stats: accumulated anchor count and the last robust fit RMS
+    /// residual in screen-UV units (None before the first fit).
+    pub fn query_gaze_stats(&self) -> Result<GazeStats, ClientError> {
+        let resp = self
+            .pipe
+            .call(&request(ControlOp::QueryGazeStats, Modality::Idle, 0))?;
+        if resp.status != control_status::OK {
+            return Err(ClientError::InvalidRequest);
+        }
+        let residual_uv = if resp.frame_timestamp_us == 0 {
+            None
+        } else {
+            Some(resp.frame_timestamp_us as f32 / 1_000_000.0)
+        };
+        Ok(GazeStats {
+            anchors: resp.lease_id as usize,
+            residual_uv,
+        })
     }
 
     fn calibration_op(&self, op: ControlOp, lease_id: u64) -> Result<ControlResponse, ClientError> {
@@ -324,7 +452,7 @@ impl TelemetryReader {
             if std::time::Instant::now() >= deadline {
                 return None;
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            optic_host::sched::sleep_precise(std::time::Duration::from_millis(2));
         }
     }
 
@@ -606,6 +734,42 @@ mod tests {
         assert!(client.acquire(Modality::HeadEye).is_err(), "same priority is busy");
         lease2.release();
         assert_eq!(state.active_modality(), Modality::Idle);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = OpticClient::connect_to(&pipe);
+    }
+
+    #[test]
+    fn click_anchor_gate_requires_dwell_fresh_frame_and_nearby_click() {
+        let mut g = ClickAnchorGate::new(250, 0.04, 0.15);
+        assert_eq!(g.accept_click([0.5, 0.5], 100_000), None);
+        g.observe(Some([0.50, 0.50]), 0);
+        g.observe(Some([0.51, 0.50]), 100_000);
+        assert_eq!(g.ready(100_000), None);
+        assert_eq!(g.accept_click([0.50, 0.50], 100_000), None);
+        g.observe(Some([0.50, 0.50]), 300_000);
+        assert_eq!(g.ready(300_000), Some([0.50, 0.50]));
+        assert_eq!(g.accept_click([0.50, 0.50], 320_000), Some(([0.50, 0.50], 300_000)));
+        // A click far from where the user was looking is rejected.
+        assert_eq!(g.accept_click([0.90, 0.90], 320_000), None);
+        // A large gaze jump resets the dwell timer.
+        g.observe(Some([0.80, 0.80]), 400_000);
+        assert_eq!(g.ready(450_000), None);
+        // Invalid or blink-gated frames clear the stable fixation.
+        g.observe(None, 500_000);
+        assert_eq!(g.ready(900_000), None);
+        // A stale frame cannot anchor a click even after the dwell elapsed.
+        g.observe(Some([0.50, 0.50]), 1_000_000);
+        assert_eq!(g.ready(1_500_000), None);
+    }
+
+    #[test]
+    fn gaze_stats_query_returns_zero_anchors_without_calibration() {
+        let (pipe, shm) = names("stats");
+        let (_state, stop) = spawn_test_host(&pipe, &shm);
+        let client = OpticClient::connect_to(&pipe).expect("connect");
+        let stats = client.query_gaze_stats().expect("stats");
+        assert_eq!(stats.anchors, 0);
+        assert_eq!(stats.residual_uv, None);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = OpticClient::connect_to(&pipe);
     }

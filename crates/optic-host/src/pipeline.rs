@@ -16,13 +16,14 @@ use optic_core::models::ModelOutput;
 use optic_core::ort_backend::{OrtBackend, OrtConfig};
 use optic_core::pixel::{FrameRef, TensorBuffer, TensorSpec};
 use optic_core::vision::{
-    blink_gated, blendshape_calib_features, blendshape_input, decode_blendshapes,
-    decode_face_landmarker, decode_face_mesh_192, decode_hand_landmarker, decode_palm,
-    decode_yunet, eye_openness, fill_synthetic_iris, iris_centre_from_luma, is_right_hand,
-    wrist_relative, FaceDetection, FaceMesh, IrisCentre, PalmDetection, BLINK_EAR_CLOSED,
-    BLENDSHAPE_COUNT, BS_EYE_BLINK_LEFT, BS_EYE_BLINK_RIGHT, EYE_CONTOUR_LEFT, EYE_CONTOUR_RIGHT,
-    FACE_LANDMARK_COUNT, HAND_LANDMARK_COUNT, PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD,
-    YUNET_NMS_THRESHOLD, YUNET_SCORE_THRESHOLD,
+    blink_closed_threshold, blink_gated_adaptive, blendshape_calib_features, blendshape_input,
+    decode_blendshapes, decode_face_landmarker, decode_face_mesh_192, decode_hand_landmarker,
+    decode_palm, decode_yunet, eye_openness, fill_synthetic_iris, iris_centre_from_luma,
+    is_right_hand, wrist_relative, BlinkBaseline, FaceDetection, FaceMesh, IrisCentre,
+    PalmDetection, BLINK_SCORE_PARTIAL, BLENDSHAPE_COUNT, BS_EYE_BLINK_LEFT,
+    BS_EYE_BLINK_RIGHT, EYE_CONTOUR_LEFT, EYE_CONTOUR_RIGHT, FACE_LANDMARK_COUNT,
+    HAND_LANDMARK_COUNT, PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD, YUNET_NMS_THRESHOLD,
+    YUNET_SCORE_THRESHOLD,
 };
 use optic_protocol::{FaceTelemetry, HandTelemetry, Modality, VisionTelemetry};
 
@@ -146,8 +147,25 @@ pub struct VisionPipeline {
     pub last_crop_us: u64,
     /// Label of the last tracker action: `skip`, `detect` or `landmark`.
     pub last_action: &'static str,
+    /// True when the most recent processed frame was suppressed by the blink/eye-closure gate.
+    pub last_lid_closed: bool,
+    /// True when the most recent landmarked frame had no usable classical iris result.
+    pub last_iris_failed: bool,
+    blink_baseline: BlinkBaseline,
+    blink_adaptive: bool,
     /// Last backend error seen by `set_modality`, cleared on success.
     pub last_error: Option<String>,
+}
+
+/// `OPTIC_BLINK_FIXED=1|on|true` disables the per-user adaptive baseline (fixed thresholds).
+fn blink_adaptive_enabled() -> bool {
+    match std::env::var("OPTIC_BLINK_FIXED") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        ),
+        Err(_) => true,
+    }
 }
 
 fn run_image_on(
@@ -208,6 +226,10 @@ impl VisionPipeline {
             last_hand_handedness: 0.0,
             last_crop_us: 0,
             last_action: "skip",
+            last_lid_closed: false,
+            last_iris_failed: false,
+            blink_baseline: BlinkBaseline::new(),
+            blink_adaptive: blink_adaptive_enabled(),
             last_error: None,
         }
     }
@@ -228,6 +250,7 @@ impl VisionPipeline {
                 self.guard_count = 0;
                 self.extra_faces = [zero_face(); 3];
                 self.extra_count = 0;
+                self.blink_baseline.clear();
                 true
             }
             Err(err) => {
@@ -370,7 +393,13 @@ impl VisionPipeline {
             (Some(a), Some(b)) => Some(a.min(b)),
             _ => None,
         };
-        let closed_by_ear = eye_open.is_some_and(|e| e < BLINK_EAR_CLOSED);
+        let baseline = if self.blink_adaptive {
+            self.blink_baseline.baseline()
+        } else {
+            None
+        };
+        let closed_threshold = blink_closed_threshold(baseline);
+        let closed_by_ear = eye_open.is_some_and(|e| e < closed_threshold);
         let mut iris_failed = false;
         if self.face_mesh192 {
             if closed_by_ear {
@@ -423,7 +452,19 @@ impl VisionPipeline {
         let blend = blendshape_calib_features(&blendshapes);
         let blink_score =
             0.5 * (blendshapes[BS_EYE_BLINK_LEFT] + blendshapes[BS_EYE_BLINK_RIGHT]);
-        let (eye_raw, gaze) = if blink_gated(eye_open, blink_score) {
+        if self.blink_adaptive {
+            if let Some(e) = eye_open {
+                if blink_score.is_finite() && blink_score < BLINK_SCORE_PARTIAL {
+                    self.blink_baseline.push(e);
+                }
+            }
+        }
+        let gated = blink_gated_adaptive(eye_open, blink_score, baseline);
+        if gated {
+            self.last_lid_closed = true;
+        }
+        self.last_iris_failed = iris_failed;
+        let (eye_raw, gaze) = if gated {
             (None, None)
         } else {
             (eye_raw, gaze)
@@ -542,6 +583,8 @@ impl VisionPipeline {
         calibration: Option<&GazeMapping>,
     ) -> VisionTelemetry {
         self.last_crop_us = 0;
+        self.last_lid_closed = false;
+        self.last_iris_failed = false;
         let mut tele = empty_telemetry(timestamp_us);
         let action = self.engine.frame_action();
         self.last_action = match action {

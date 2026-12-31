@@ -199,6 +199,52 @@ pub unsafe fn classify_power_broadcast(wparam: usize, lparam: isize) -> Option<P
     None
 }
 
+/// Read the active power scheme's USB selective suspend setting as `(AC, DC)` value indices
+/// (0 = disabled, 1 = enabled, 2 = user controlled). Read-only: never changes the power plan.
+pub fn usb_selective_suspend() -> Option<(u32, u32)> {
+    use windows::core::GUID;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL, WIN32_ERROR};
+    use windows::Win32::System::Power::{
+        PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
+    };
+    use windows::Win32::System::Registry::HKEY;
+    // GUID_USB_SETTING / GUID_USB_SELECTIVE_SUSPEND from the Windows power setting reference.
+    const USB_SETTING: GUID = GUID::from_u128(0x2a737441_1930_4402_8d77_b2bebba308a3);
+    const USB_SELECTIVE_SUSPEND: GUID = GUID::from_u128(0x48e6b7a6_50f5_4782_a5d4_53bb8f07e226);
+    let mut scheme: *mut GUID = core::ptr::null_mut();
+    let err = unsafe { PowerGetActiveScheme(HKEY(std::ptr::null_mut()), &mut scheme) };
+    if err != WIN32_ERROR(0) || scheme.is_null() {
+        return None;
+    }
+    let mut ac = 0u32;
+    let mut dc = 0u32;
+    let ac_err = unsafe {
+        PowerReadACValueIndex(
+            HKEY(std::ptr::null_mut()),
+            Some(scheme),
+            Some(&USB_SETTING),
+            Some(&USB_SELECTIVE_SUSPEND),
+            &mut ac,
+        )
+    };
+    let dc_err = unsafe {
+        PowerReadDCValueIndex(
+            HKEY(std::ptr::null_mut()),
+            Some(scheme),
+            Some(&USB_SETTING),
+            Some(&USB_SELECTIVE_SUSPEND),
+            &mut dc,
+        )
+    };
+    unsafe {
+        let _ = LocalFree(HLOCAL(scheme as *mut _));
+    }
+    if ac_err != WIN32_ERROR(0) || dc_err != 0 {
+        return None;
+    }
+    Some((ac, dc))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

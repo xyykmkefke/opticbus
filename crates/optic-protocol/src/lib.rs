@@ -174,6 +174,9 @@ pub enum ControlOp {
     /// Online click/dwell anchor: pair `target_uv` with the telemetry frame at
     /// `frame_timestamp_us` (0 = newest) and robustly refresh the session drift correction.
     SubmitGazeAnchor = 11,
+    /// Read-only gaze calibration stats. Response: `lease_id` = accumulated anchor count,
+    /// `frame_timestamp_us` = last robust-fit RMS residual in micro-UV (0 when not fitted yet).
+    QueryGazeStats = 12,
 }
 
 impl ControlOp {
@@ -192,6 +195,7 @@ impl ControlOp {
             9 => Some(ControlOp::CommitGazeDrift),
             10 => Some(ControlOp::ClearGazeDrift),
             11 => Some(ControlOp::SubmitGazeAnchor),
+            12 => Some(ControlOp::QueryGazeStats),
             _ => None,
         }
     }
@@ -223,7 +227,8 @@ pub struct ControlResponse {
     pub active_modality: Modality,
     pub _pad: [u8; 2],
     pub lease_id: u64,
-    /// For `SubmitGazeSample`: timestamp of the frame actually paired with the sample.
+    /// For `SubmitGazeSample`/`SubmitGazeAnchor`: timestamp of the frame actually paired.
+    /// For `QueryGazeStats`: last robust anchor fit RMS residual in micro-UV (0 = none).
     pub frame_timestamp_us: u64,
 }
 

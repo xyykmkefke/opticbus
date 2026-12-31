@@ -58,14 +58,16 @@ fn drift_control_ops_decode_and_gaze_flags_are_distinct() {
         ControlOp::CommitGazeDrift,
         ControlOp::ClearGazeDrift,
         ControlOp::SubmitGazeAnchor,
+        ControlOp::QueryGazeStats,
     ] {
         assert_eq!(ControlOp::from_u8(op as u8), Some(op));
     }
     assert_eq!(ControlOp::CommitGazeDrift as u8, 9);
     assert_eq!(ControlOp::ClearGazeDrift as u8, 10);
     assert_eq!(ControlOp::SubmitGazeAnchor as u8, 11);
+    assert_eq!(ControlOp::QueryGazeStats as u8, 12);
     assert_eq!(ControlOp::from_u8(0), None);
-    assert_eq!(ControlOp::from_u8(12), None);
+    assert_eq!(ControlOp::from_u8(13), None);
     assert_eq!(ControlOp::from_u8(255), None);
     let gaze = status_flags::GAZE_CALIBRATED
         | status_flags::GAZE_DRIFT_ACTIVE

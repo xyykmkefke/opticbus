@@ -9,6 +9,10 @@ pub const FACE_REDETECT_CONFIDENCE: f32 = 0.65;
 pub const HAND_LOST_CONFIDENCE: f32 = 0.5;
 pub const FACE_ROI_EXPAND: f32 = 1.15;
 pub const HAND_ROI_EXPAND: f32 = 1.3;
+/// After this many consecutive failed detections, idle HeadEye/Hand frames skip two of every
+/// three full-frame detections (10 Hz instead of 30 Hz) to save CPU until a face/hand returns.
+pub const IDLE_BACKOFF_AFTER_MISSES: u32 = 10;
+pub const IDLE_BACKOFF_STRIDE: u32 = 3;
 
 /// Rotated ROI in source-image pixels.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -75,6 +79,7 @@ pub struct RoiTracker {
     frame_index: u32,
     last_roi: Option<Roi>,
     last_confidence: f32,
+    misses: u32,
 }
 
 impl RoiTracker {
@@ -84,6 +89,7 @@ impl RoiTracker {
             frame_index: 0,
             last_roi: None,
             last_confidence: 0.0,
+            misses: 0,
         }
     }
 
@@ -96,6 +102,7 @@ impl RoiTracker {
         self.frame_index = 0;
         self.last_roi = None;
         self.last_confidence = 0.0;
+        self.misses = 0;
     }
 
     fn cycle_len(&self) -> u32 {
@@ -134,6 +141,12 @@ impl RoiTracker {
                 }
             }
             Modality::HeadEye | Modality::Hand => {
+                if self.last_roi.is_none()
+                    && self.misses >= IDLE_BACKOFF_AFTER_MISSES
+                    && !i.is_multiple_of(IDLE_BACKOFF_STRIDE)
+                {
+                    return TrackAction::Skip;
+                }
                 let need_detect = i == 0
                     || self.last_roi.is_none()
                     || self.last_confidence < self.redetect_threshold();
@@ -150,11 +163,17 @@ impl RoiTracker {
     pub fn on_detect(&mut self, roi: Option<Roi>, confidence: f32) {
         self.last_roi = roi;
         self.last_confidence = confidence;
+        if roi.is_some() {
+            self.misses = 0;
+        } else {
+            self.misses = self.misses.saturating_add(1);
+        }
     }
 
     pub fn on_landmark(&mut self, roi: Roi, confidence: f32) {
         self.last_roi = Some(roi);
         self.last_confidence = confidence;
+        self.misses = 0;
     }
 }
 
@@ -525,6 +544,30 @@ mod tests {
         // A failed detection clears the relay: the next frame must detect again.
         tracker.on_detect(None, 0.0);
         assert_eq!(tracker.next_action(), TrackAction::Detect);
+    }
+
+    #[test]
+    fn idle_backoff_skips_most_detections_after_sustained_misses_and_recovers() {
+        let mut tracker = RoiTracker::new(Modality::HeadEye);
+        assert_eq!(tracker.next_action(), TrackAction::Detect);
+        for _ in 0..IDLE_BACKOFF_AFTER_MISSES - 1 {
+            tracker.on_detect(None, 0.0);
+            assert_eq!(tracker.next_action(), TrackAction::Detect);
+        }
+        tracker.on_detect(None, 0.0);
+        // Backoff is now active: two of every three frames skip, one still detects.
+        let mut detects = 0;
+        let mut skips = 0;
+        for _ in 0..9 {
+            match tracker.next_action() {
+                TrackAction::Detect => detects += 1,
+                TrackAction::Skip => skips += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!((detects, skips), (3, 6));
+        tracker.on_detect(Some(Roi::new(320.0, 180.0, 200.0, 200.0)), 0.9);
+        assert!(matches!(tracker.next_action(), TrackAction::Landmark { .. }));
     }
 
     #[test]

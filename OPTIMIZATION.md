@@ -352,6 +352,36 @@ persistence / tray entry points, and check high-res iris estimators offline.
   26.5–28.5 MB; HeadEye / e2e gates PASS at 30 unique fps; Windows.Media.dll (6.92 MB) camera
   privacy / FrameServer stack remains loaded live and is outside AVP's reach. Tests 174 -> 178.
 
+### P0-11. Trust visibility, adaptive blink, anchor quality, hardening (v1.1.12)
+
+Goal: close the v1.1.11 follow-ups without changing the frozen telemetry layout or the 8-feature
+calibration format.
+
+- **Blink state visible**: publish `LID_CLOSED` on gated frames; clients separate blink gating
+  from iris failure. Unit test `frame_flags_add_and_clear_lid_closed_without_touching_other_bits`.
+- **Adaptive blink baseline**: `BlinkBaseline` (90 frames, 80th percentile, >=15 non-blink
+  samples), thresholds `clamp(0.625*base,0.17,0.25)` / `clamp(0.84375*base,0.24,0.34)`;
+  fixed fallback and `OPTIC_BLINK_FIXED=1`. Offline replay: `check_blinkv5` 131/131 both
+  (adaptive +1 FP); 1.15x openness scaling: fixed misses 32/131, adaptive misses 5/131.
+- **Online anchor quality**: 100 ms freshness gate, residual RMS + `QueryGazeStats=12`, persist
+  at 8 anchors then every 4, `ClickAnchorGate` (dwell/radius/click distance/frame age), demo
+  `--anchors` global click -> primary-monitor UV. Pipeline test rejects 200 ms stale frame.
+- **SLA observability**: `SlaCounts` + `capture` line; read-only USB selective suspend note.
+  Dark live run: 120 frames -> 46 detect (backoff) vs 120 detect on v1.1.11; valid 0 due to dark
+  frame (mean luma 28.9-29.8, 7.5 fps), same on old binary.
+- **Hardening / resources**: `PIPE_REJECT_REMOTE_CLIENTS` + `FILE_FLAG_FIRST_PIPE_INSTANCE`;
+  per-thread high-resolution waitable timer replaces process-wide `timeBeginPeriod(1)`;
+  idle backoff after 10 misses; `OPTIC_ORT_SHRINK=1` (no gain on dark frames: 41.8/26.5 MB);
+  `OPTIC_ORT_INTRA=2` 41.3/26.1 MB/18 threads; `OPTIC_ORT_ARENA=off` 37.0/22.6 MB.
+- **C ABI + multi-monitor**: `optic-ffi` (`opticbus.dll`, `include/opticbus.h`) covers
+  telemetry/lease/anchor/stats; `display.rs` uses `MonitorFromPoint`/`GetMonitorInfoW` and
+  adds primary/virtual rects; legacy camera-name calibration key fallback keeps existing
+  calibrations loading after the monitor hash becomes available.
+- **Offline accuracy candidate**: quadratic world-gaze features (`wx2,wy2,wxwy`) improve
+  `calib_lm11 -> verify_lm6` cross-session 11.5% -> 9.2% (worst 24.8% -> 12.8%) and
+  `verify_lm4` 23.9% -> 16.9% (3/9 -> 9/9) but require OGCL v7 + recalibration; not adopted.
+- Tests 182 -> **192**; clippy 0; `check.sh` green.
+
 ### P0-10. Capture trust + online drift anchors + iris estimator extensions (v1.1.11)
 
 Goal: close the remaining correctness gaps found in v1.1.10 (closed eyes still produced a dark

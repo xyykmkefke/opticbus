@@ -13,6 +13,7 @@ members = [
     "crates/optic-core",
     "crates/optic-host",
     "crates/optic-client",
+    "crates/optic-ffi",
     "apps/optic-parallax-demo",
     "apps/optic-gaze-calibrate",
 ]
@@ -26,6 +27,7 @@ license = "MIT"
 optic-protocol = { path = "crates/optic-protocol" }
 optic-core = { path = "crates/optic-core" }
 optic-client = { path = "crates/optic-client" }
+optic-host = { path = "crates/optic-host" }
 
 # 纯算力（严格禁用任何网络或 C++ OpenCV 特性）
 # 必须锁死到 rc.10（含 ort-sys）：rc.10 对应 ONNX Runtime 1.22.x（ORT_API_VERSION 22），caret 会解析到 rc.15
@@ -56,6 +58,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Variant",
     "Win32_System_Registry",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_Graphics_Gdi",
     "Win32_Media",

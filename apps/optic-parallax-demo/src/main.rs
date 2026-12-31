@@ -5,24 +5,27 @@
 //!   optic-parallax-demo              run the transparent window
 //!   optic-parallax-demo --region     run the 3x3 gaze-region grid (uses `gaze_screen_uv`)
 //!   optic-parallax-demo --selftest   print parallax math + jitter + region stats and exit
+//!   optic-parallax-demo --anchors    also turn global left clicks into online gaze anchors
+//!                                    (requires an active calibration and HeadEye lease)
 
-use optic_client::{LeaseGuard, OpticClient, TelemetryReader};
+use optic_client::{ClickAnchorGate, LeaseGuard, OpticClient, TelemetryReader};
 use optic_protocol::Modality;
 
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HGDIOBJ, InvalidateRect, SetBkMode,
     SetTextColor, TextOutW, TRANSPARENT, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostQuitMessage,
-    RegisterClassW, SetLayeredWindowAttributes, SetTimer, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, LWA_COLORKEY, MSG, SetWindowLongPtrW, WINDOW_EX_STYLE,
-    WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TOOLWINDOW,
-    WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, LWA_COLORKEY, MSG, SetWindowLongPtrW, SM_CXSCREEN,
+    SM_CYSCREEN, WINDOW_EX_STYLE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 const WIN_W: i32 = 520;
@@ -173,6 +176,11 @@ struct AppState {
     frames: u64,
     dropped: u64,
     ticks: u32,
+    click_anchors: bool,
+    anchor_gate: ClickAnchorGate,
+    left_down: bool,
+    anchors_sent: u64,
+    anchors_rejected: u64,
 }
 
 impl AppState {
@@ -194,16 +202,65 @@ impl AppState {
                 self.frames += 1;
                 let face = t.faces[0];
                 let valid = face.valid != 0 && face.gaze_screen_uv.iter().all(|v| v.is_finite());
+                let gaze_ok = valid && face.gaze_confidence >= 0.5;
+                let gaze_uv = if gaze_ok { Some(face.gaze_screen_uv) } else { None };
+                self.anchor_gate.observe(gaze_uv, t.timestamp_us);
                 if self.mode == DemoMode::Region {
-                    let uv = if valid { Some(face.gaze_screen_uv) } else { None };
-                    self.gaze_uv = uv;
-                    self.region.update(uv);
+                    self.gaze_uv = gaze_uv;
+                    self.region.update(gaze_uv);
                 } else if face.valid != 0 {
                     self.offsets = self.model.offsets(face.eye_center_filtered_mm);
                 }
             } else {
                 self.dropped += 1;
             }
+        }
+        if self.click_anchors {
+            self.poll_click_anchor();
+        }
+    }
+
+    /// Poll the global left button; a click that follows a stable fixation and lands near the
+    /// gaze point becomes an online anchor (click UV -> paired telemetry frame timestamp).
+    fn poll_click_anchor(&mut self) {
+        let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+        let clicked = down && !self.left_down;
+        self.left_down = down;
+        if !clicked || self.last_ts_us == 0 {
+            return;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            self.anchors_rejected += 1;
+            return;
+        }
+        let (left, top, w, h) = match optic_host::display::primary_monitor_rect() {
+            Some([l, t, r, b]) if r > l && b > t => (l, t, r - l, b - t),
+            _ => {
+                let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+                (0, 0, w, h)
+            }
+        };
+        if w <= 0 || h <= 0 {
+            self.anchors_rejected += 1;
+            return;
+        }
+        let click_uv = [
+            (pt.x - left) as f32 / w as f32,
+            (pt.y - top) as f32 / h as f32,
+        ];
+        let Some((target, frame_ts)) = self.anchor_gate.accept_click(click_uv, self.last_ts_us) else {
+            self.anchors_rejected += 1;
+            return;
+        };
+        let Some(lease) = self.lease.as_ref() else {
+            self.anchors_rejected += 1;
+            return;
+        };
+        match lease.submit_gaze_anchor(target, frame_ts) {
+            Ok(_) => self.anchors_sent += 1,
+            Err(_) => self.anchors_rejected += 1,
         }
     }
 }
@@ -238,8 +295,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 hwnd,
                 GWLP_USERDATA,
             ) as *const AppState;
-            let (mode, offsets, e2e, frames, region_cell, gaze_uv) = if ptr.is_null() {
-                (DemoMode::Parallax, [[0.0f32; 2]; 3], 0u32, 0u64, None, None)
+            let (mode, offsets, e2e, frames, region_cell, gaze_uv, anchors) = if ptr.is_null() {
+                (DemoMode::Parallax, [[0.0f32; 2]; 3], 0u32, 0u64, None, None, 0u64)
             } else {
                 (
                     (*ptr).mode,
@@ -248,6 +305,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     (*ptr).frames,
                     (*ptr).region.cell(),
                     (*ptr).gaze_uv,
+                    (*ptr).anchors_sent,
                 )
             };
 
@@ -276,18 +334,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 match (region_cell, gaze_uv) {
                     (Some(cell), Some(uv)) => format!(
-                        "OpticParallax region {} (col {}, row {})  uv ({:.3},{:.3})  e2e {} us  frames {}",
+                        "OpticParallax region {} (col {}, row {})  uv ({:.3},{:.3})  e2e {} us  frames {}  anchors {}",
                         cell,
                         cell % 3,
                         cell / 3,
                         uv[0],
                         uv[1],
                         e2e,
-                        frames
+                        frames,
+                        anchors
                     ),
                     _ => format!(
-                        "OpticParallax region - (no gaze yet; calibrate first)  e2e {} us  frames {}",
-                        e2e, frames
+                        "OpticParallax region - (no gaze yet; calibrate first)  e2e {} us  frames {}  anchors {}",
+                        e2e, frames, anchors
                     ),
                 }
             } else {
@@ -308,8 +367,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = DeleteObject(HGDIOBJ(brush.0));
                 }
                 format!(
-                    "OpticParallax  e2e {} us  frames {}  layer0 ({:.1},{:.1}) px",
-                    e2e, frames, offsets[0][0], offsets[0][1]
+                    "OpticParallax  e2e {} us  frames {}  anchors {}  layer0 ({:.1},{:.1}) px",
+                    e2e, frames, anchors, offsets[0][0], offsets[0][1]
                 )
             };
 
@@ -328,7 +387,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-fn run_window(mode: DemoMode) -> Result<(), String> {
+fn run_window(mode: DemoMode, click_anchors: bool) -> Result<(), String> {
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
         .map_err(|e| format!("GetModuleHandleW: {e}"))?
         .into();
@@ -396,6 +455,11 @@ fn run_window(mode: DemoMode) -> Result<(), String> {
         frames: 0,
         dropped: 0,
         ticks: 0,
+        click_anchors,
+        anchor_gate: ClickAnchorGate::new(250, 0.04, 0.15),
+        left_down: false,
+        anchors_sent: 0,
+        anchors_rejected: 0,
     });
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut AppState as isize);
@@ -481,7 +545,8 @@ fn main() {
     } else {
         DemoMode::Parallax
     };
-    if let Err(e) = run_window(mode) {
+    let click_anchors = args.iter().any(|a| a == "--anchors");
+    if let Err(e) = run_window(mode, click_anchors) {
         eprintln!("demo failed: {e}");
         std::process::exit(1);
     }

@@ -41,13 +41,17 @@ try {
     $calibrate = Join-Path $root "target\release\optic-gaze-calibrate.exe"
     $demo = Join-Path $root "target\release\optic-parallax-demo.exe"
     if (-not $SkipBuild) {
-        Write-Output "== cargo build --release -p optic-host -p optic-gaze-calibrate -p optic-parallax-demo =="
-        & $cargo build --release -p optic-host -p optic-gaze-calibrate -p optic-parallax-demo
+        Write-Output "== cargo build --release -p optic-host -p optic-gaze-calibrate -p optic-parallax-demo -p optic-ffi =="
+        & $cargo build --release -p optic-host -p optic-gaze-calibrate -p optic-parallax-demo -p optic-ffi
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     }
     if (-not (Test-Path $exe)) { throw "missing $exe (run without -SkipBuild)" }
     if (-not (Test-Path $calibrate)) { throw "missing $calibrate (run without -SkipBuild)" }
     if (-not (Test-Path $demo)) { throw "missing $demo (run without -SkipBuild)" }
+    $ffi = Join-Path $root "target\release\opticbus.dll"
+    if (-not (Test-Path $ffi)) { throw "missing $ffi (run without -SkipBuild)" }
+    $header = Join-Path $root "include\opticbus.h"
+    if (-not (Test-Path $header)) { throw "missing $header" }
 
     if (-not $SkipTests) {
         Write-Output "== cargo test --workspace =="
@@ -82,11 +86,14 @@ try {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "models") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "scripts") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage "include") | Out-Null
 
     Copy-Item -Force $exe (Join-Path $stage "optic-host.exe")
     Copy-Item -Force $calibrate (Join-Path $stage "optic-gaze-calibrate.exe")
     Copy-Item -Force $demo (Join-Path $stage "optic-parallax-demo.exe")
     Copy-Item -Force $dll (Join-Path $stage "onnxruntime.dll")
+    Copy-Item -Force $ffi (Join-Path $stage "opticbus.dll")
+    Copy-Item -Force $header (Join-Path $stage "include\opticbus.h")
     foreach ($m in $required) {
         Copy-Item -Force (Join-Path $models $m) (Join-Path $stage "models\$m")
     }

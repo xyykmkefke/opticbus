@@ -15,8 +15,8 @@ cargo test --workspace
 step "cargo bench -p optic-core"
 cargo bench -p optic-core
 
-step "release host + PE network-import gate"
-cargo build --release -p optic-host
+step "release host + FFI + PE network-import gate"
+cargo build --release -p optic-host -p optic-ffi
 cargo test -p opticbus-audit
 
 if [ -f target/release/optic-host.exe ]; then

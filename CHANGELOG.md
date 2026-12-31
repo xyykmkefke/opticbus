@@ -2,6 +2,82 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.12 — 2026-12-31
+
+### Added
+
+- **眨眼门控客户端可见**：宿主发布遥测时把门控帧并入 `status_flags::LID_CLOSED`（此前该位只定义
+  未置位）；客户端现在可以区分“闭眼门控”（`valid=1`、`gaze_confidence=0`、`lid_closed`）与
+  “虹膜检测失败/低置信度”。`combine_frame_flags` 只增删该位，不影响标定/漂移/姿态标志。
+- **自适应眨眼基线**：`optic-core::vision` 新增 `BlinkBaseline`（90 帧滚动窗口、80 分位、
+  ≥15 个非眨眼样本启用）与 `blink_closed_threshold` / `blink_partial_threshold` /
+  `blink_gated_adaptive`：闭眼阈值 `clamp(0.625*baseline, 0.17, 0.25)`，半闭阈值
+  `clamp(0.84375*baseline, 0.24, 0.34)`，基线由 `blink < 0.22` 的帧更新；样本不足时回退固定
+  阈值（0.20 / 0.27）。`OPTIC_BLINK_FIXED=1` 可强制旧行为；模态切换/重开时清空基线。
+- **在线锚点质量闭环**：
+  - 宿主拒绝超过 100 ms 的旧帧（`ANCHOR_MAX_FRAME_AGE_US`），`SubmitGazeAnchor` 显式时间戳
+    必须落在最新帧 100 ms 窗口内；
+  - 漂移拟合后记录 RMS 残差，`drift.bin` 仅在满 8 个锚点及之后每 4 个新锚点落盘
+    （`ANCHOR_SAVE_EVERY=4`），避免每次点击都写盘；
+  - 新协议 op `QueryGazeStats = 12`（响应 `lease_id` = 锚点数，`frame_timestamp_us` = 残差
+    微 UV，0 表示未拟合），`--status [--json]` 输出 `gaze.anchors` / `gaze.residual_uv`；
+  - `optic-client` 新增 `query_gaze_stats` 与 `ClickAnchorGate`（250 ms 停留、0.04 UV 稳定
+    半径、点击与注视距离 ≤0.15 UV、帧龄 ≤150 ms，停留/新鲜度校验）；`optic-parallax-demo`
+    新增 `--anchors`：轮询全局左键，把屏幕点击映射为主显示器 UV 并提交在线锚点。
+- **SLA 采集诊断**：`SlaReport` 新增 `SlaCounts`（valid / gated / invalid / detect / landmark /
+  iris_fail / gaps>50 ms），`--sla` 输出 `capture` 行；`--frames`/托盘宿主同样可观察无效帧来源。
+  启动时只读探测当前电源方案 USB 选择性暂停值（AC/DC）并打印提示，不修改系统设置。
+- **C ABI（`crates/optic-ffi` + `include/opticbus.h`）**：导出 `opticbus.dll`，提供遥测
+  读取（原始 7360 B `VisionTelemetry` 或扁平 `OpticTelemetrySummary`）、控制管道连接、租约
+  获取/心跳/释放、在线锚点提交与 `QueryGazeStats`；`optic-client` 增加无 RAII 的
+  `acquire_lease_id` / `heartbeat_lease` / `release_lease`。
+- **多显示器基础**：`display::primary_monitor_id` 改用 `MonitorFromPoint` +
+  `GetMonitorInfoW`（`MONITORINFOEXW`）+ `EnumDisplayDevicesW` 获取主显示器接口路径，
+  新增 `primary_monitor_rect` 与 `virtual_screen_rect`；演示点击锚点按主显示器矩形映射 UV。
+  监视器哈希改变时宿主用旧“摄像头名 + 0”键回退加载已有标定，清除后新标定使用新键。
+- **无脸降频**：`RoiTracker` 连续 10 次检测失败后，HeadEye/Hand 每 3 帧只做 1 次全帧检测
+  （约 10 Hz，其余 `Skip`），检测到目标立即恢复；暗帧 120 帧实测检测次数 120 → 46。
+
+### Changed
+
+- **高分辨率等待定时器**：`sched.rs` 不再调用系统级 `timeBeginPeriod(1)`，改用每线程
+  `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` 的 `sleep_precise`（不可用
+  时回退 `thread::sleep`）；状态轮询、管道重试、客户端等帧循环改用该函数。`SchedReport`
+  字段 `timer_1ms` 改为 `high_res_timer`。
+- **命名管道加固**：`CreateNamedPipeW` 增加 `PIPE_REJECT_REMOTE_CLIENTS`；首个实例加
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`（后续并发实例不加），防止同名管道抢占。
+- **ORT 调优开关**：新增 `OPTIC_ORT_SHRINK=1`（`memory.enable_memory_arena_shrinkage=cpu`，
+  实验性）；`OPTIC_ORT_INTRA` 可调；`OPTIC_ORT_ARENA=off` 仍是低内存档位。
+- 协议布局测试覆盖 ops 1..=12（13/255 拒绝）；`--status --json` 增加 `gaze` 对象。
+- `package.ps1` / `install.ps1` 同时构建/安装 `opticbus.dll` 与 `include/opticbus.h`。
+
+### Tests
+
+- `cargo test --workspace` **192 通过**（client 11、core 76 + PnP 1、ffi 2、gaze-calibrate 8、
+  host lib 75 + bin 4、demo 5、protocol layout 4、audit 6）；clippy `-D warnings` 0；
+  `scripts/check.sh` 全绿。
+- 新增覆盖：自适应眨眼基线/阈值、`ClickAnchorGate`、`QueryGazeStats`、锚点新鲜度与落盘
+  节奏、`LID_CLOSED` 合并、旧标定键回退、无脸降频、主显示器矩形/虚拟桌面、C ABI 空句柄。
+
+### 实景 / 离线验证
+
+- 实景 `--sla 120`（测试时房间昏暗，摄像头自动曝光降到 7.5 fps，帧平均亮度 28.9–29.8，
+  0/120 有效；旧 v1.1.11 二进制同条件同样 7.5 fps / 0 有效，确认非本版回归）：
+  工作集 41.6 MB / 私有 26.4 MB / 19–20 线程，crop 109–112 / p99 366–407 µs，e2e 737–765 /
+  p99 3160–3278 µs，PASS；USB 选择性暂停提示正常打印；`capture` 行显示 valid 0 / invalid 120 /
+  detect 46 / landmark 0 / gaps>50ms 119。新 `--status --json` 实测输出
+  `"gaze":{"anchors":0,"residual_uv":null}`。
+- ORT 暗帧 A/B：默认 41.6 / 26.4 MB / 20 线程；`OPTIC_ORT_INTRA=2` **41.3 / 26.1 MB / 18 线程**；
+  `=3` 41.6 / 26.3 / 19；`OPTIC_ORT_SHRINK=1` 41.8 / 26.5 / 20（无收益）；`OPTIC_ORT_ARENA=off`
+  **37.0 / 22.6 MB**、detect-only e2e p99 7.4 ms。默认仍为 shared arena + 4 intra。
+- 眨眼自适应离线回放：`check_blinkv5.log` 276 样本，固定与自适应均 131/131 门控（自适应多
+  1 帧误门控）；把开度整体放大 1.15× 模拟高开度用户时，固定漏检 32/131，自适应漏检 5/131。
+- 离线注视特征评估：`base8 + wx²,wy²,wx·wy` 在 `calib_lm11 -> verify_lm6` 上 LOTO 样本
+  14.9%→13.8%、跨会话 11.5%→9.2%、最差目标 24.8%→12.8%、区域 9/9；`verify_lm4` 跨会话
+  23.9%→16.9%、区域 3/9→9/9；但需要 11 特征 OGCL v7 与重新标定，本轮未改模型格式，列为下一候选。
+- **未能在本轮实景验证**：眨眼门控/点击锚点/有脸延迟（测试时摄像头画面昏暗、无人脸，见
+  VERIFICATION 第 17 章）；以离线轨迹回放、单元测试、宿主/标定 selftest 覆盖。
+
 ## v1.1.11 — 2026-12-31
 
 ### Added

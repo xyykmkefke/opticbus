@@ -461,15 +461,137 @@ pub const BLINK_SCORE_CLOSED: f32 = 0.55;
 /// True when the geometric lid aperture and/or the blendshape blink score say the eyes are
 /// closed. `ear` is the minimum openness of the two eyes when both contours were available.
 pub fn blink_gated(ear: Option<f32>, blink_score: f32) -> bool {
+    blink_gated_with_thresholds(ear, blink_score, BLINK_EAR_CLOSED, BLINK_EAR_PARTIAL)
+}
+
+/// Same gate with caller-supplied closed/partial openness thresholds (used by the adaptive
+/// baseline); the blendshape thresholds stay fixed.
+pub fn blink_gated_with_thresholds(
+    ear: Option<f32>,
+    blink_score: f32,
+    closed: f32,
+    partial: f32,
+) -> bool {
     let score = if blink_score.is_finite() { blink_score } else { 0.0 };
     match ear {
         Some(e) => {
-            e < BLINK_EAR_CLOSED
-                || (e < BLINK_EAR_PARTIAL && score >= BLINK_SCORE_PARTIAL)
+            e < closed
+                || (e < partial && score >= BLINK_SCORE_PARTIAL)
                 || score >= BLINK_SCORE_CLOSED
         }
         None => score >= BLINK_SCORE_CLOSED,
     }
+}
+
+/// Adaptive blink baseline: 80th percentile of recent non-blink openness samples over a ~3 s
+/// rolling window (90 frames at 30 fps). A single user's open-eye aperture varies with glasses,
+/// distance and anatomy, so the closed-eye threshold scales with their own baseline while the
+/// fixed constants remain the fallback until enough samples exist.
+pub const BLINK_BASELINE_WINDOW: usize = 90;
+pub const BLINK_BASELINE_MIN_SAMPLES: usize = 15;
+pub const BLINK_BASELINE_CLOSED_RATIO: f32 = 0.625;
+pub const BLINK_BASELINE_PARTIAL_RATIO: f32 = 0.84375;
+pub const BLINK_EAR_CLOSED_MIN: f32 = 0.17;
+pub const BLINK_EAR_CLOSED_MAX: f32 = 0.25;
+pub const BLINK_EAR_PARTIAL_MIN: f32 = 0.24;
+pub const BLINK_EAR_PARTIAL_MAX: f32 = 0.34;
+
+#[derive(Clone, Debug)]
+pub struct BlinkBaseline {
+    samples: [f32; BLINK_BASELINE_WINDOW],
+    len: usize,
+    next: usize,
+}
+
+impl Default for BlinkBaseline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BlinkBaseline {
+    pub fn new() -> Self {
+        Self {
+            samples: [0.0; BLINK_BASELINE_WINDOW],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    pub fn push(&mut self, ear: f32) {
+        if !ear.is_finite() || ear <= 0.0 {
+            return;
+        }
+        self.samples[self.next] = ear;
+        self.next = (self.next + 1) % BLINK_BASELINE_WINDOW;
+        if self.len < BLINK_BASELINE_WINDOW {
+            self.len += 1;
+        }
+    }
+
+    /// 80th percentile of the window, or `None` until enough samples have been collected.
+    pub fn baseline(&self) -> Option<f32> {
+        if self.len < BLINK_BASELINE_MIN_SAMPLES {
+            return None;
+        }
+        let mut sorted = [0.0f32; BLINK_BASELINE_WINDOW];
+        sorted[..self.len].copy_from_slice(&self.samples[..self.len]);
+        for i in 1..self.len {
+            let v = sorted[i];
+            let mut j = i;
+            while j > 0 && sorted[j - 1] > v {
+                sorted[j] = sorted[j - 1];
+                j -= 1;
+            }
+            sorted[j] = v;
+        }
+        let idx = ((self.len - 1) * 80) / 100;
+        Some(sorted[idx])
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Closed-eye openness threshold derived from a baseline, clamped so an unusual face geometry
+/// cannot collapse or inflate the gate.
+pub fn blink_closed_threshold(baseline: Option<f32>) -> f32 {
+    match baseline {
+        Some(b) if b.is_finite() && b > 0.0 => {
+            (b * BLINK_BASELINE_CLOSED_RATIO).clamp(BLINK_EAR_CLOSED_MIN, BLINK_EAR_CLOSED_MAX)
+        }
+        _ => BLINK_EAR_CLOSED,
+    }
+}
+
+/// Partial-openness threshold derived from a baseline, clamped to the validated range.
+pub fn blink_partial_threshold(baseline: Option<f32>) -> f32 {
+    match baseline {
+        Some(b) if b.is_finite() && b > 0.0 => {
+            (b * BLINK_BASELINE_PARTIAL_RATIO).clamp(BLINK_EAR_PARTIAL_MIN, BLINK_EAR_PARTIAL_MAX)
+        }
+        _ => BLINK_EAR_PARTIAL,
+    }
+}
+
+/// Blink gate using an adaptive baseline when available; falls back to the fixed thresholds.
+pub fn blink_gated_adaptive(ear: Option<f32>, blink_score: f32, baseline: Option<f32>) -> bool {
+    blink_gated_with_thresholds(
+        ear,
+        blink_score,
+        blink_closed_threshold(baseline),
+        blink_partial_threshold(baseline),
+    )
 }
 
 /// Build the `[1, 146, 2]` blendshape MLP input from image-pixel landmarks.
@@ -768,6 +890,43 @@ mod tests {
         assert!(blink_gated(Some(closed), 0.0));
         lm[contour[3]] = [f32::NAN, 0.0, 0.0];
         assert_eq!(eye_openness(&lm, &contour), None);
+    }
+
+    #[test]
+    fn blink_baseline_adapts_closed_threshold_and_gates() {
+        let mut b = BlinkBaseline::new();
+        assert!(b.is_empty());
+        assert_eq!(b.baseline(), None);
+        assert_eq!(blink_closed_threshold(None), BLINK_EAR_CLOSED);
+        for _ in 0..BLINK_BASELINE_MIN_SAMPLES - 1 {
+            b.push(0.32);
+        }
+        assert_eq!(b.baseline(), None);
+        b.push(0.32);
+        let base = b.baseline().expect("baseline");
+        assert!((base - 0.32).abs() < 1e-5);
+        let closed = blink_closed_threshold(Some(base));
+        assert!((closed - 0.20).abs() < 0.005, "closed {closed}");
+        assert!(!blink_gated_adaptive(Some(0.30), 0.10, Some(base)));
+        assert!(blink_gated_adaptive(Some(0.19), 0.10, Some(base)));
+        // A lower open-eye baseline scales the closed threshold down.
+        assert!(!blink_gated_adaptive(Some(0.19), 0.10, Some(0.22)));
+        assert!(blink_gated_adaptive(Some(0.16), 0.10, Some(0.22)));
+        // Clamps keep unusual baselines inside the validated range.
+        assert!((blink_closed_threshold(Some(0.10)) - BLINK_EAR_CLOSED_MIN).abs() < 1e-6);
+        assert!((blink_closed_threshold(Some(0.40)) - BLINK_EAR_CLOSED_MAX).abs() < 1e-6);
+        // A blink score above the partial threshold still gates at the partial openness.
+        assert!(blink_gated_adaptive(Some(0.23), 0.25, Some(0.22)));
+        assert!(!blink_gated_adaptive(Some(0.24), 0.25, Some(0.22)));
+        assert!((blink_partial_threshold(Some(0.32)) - 0.27).abs() < 0.001);
+        assert!((blink_partial_threshold(Some(0.50)) - BLINK_EAR_PARTIAL_MAX).abs() < 1e-6);
+        assert!((blink_partial_threshold(Some(0.10)) - BLINK_EAR_PARTIAL_MIN).abs() < 1e-6);
+        // A higher open-eye baseline still gates a proportionally closed eye.
+        assert!(blink_gated_adaptive(Some(0.28), 0.30, Some(0.37)));
+        assert!(!blink_gated_adaptive(Some(0.35), 0.10, Some(0.37)));
+        b.clear();
+        assert!(b.is_empty());
+        assert_eq!(b.baseline(), None);
     }
 
     #[test]

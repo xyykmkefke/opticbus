@@ -151,6 +151,18 @@ fn arena_mode_value(raw: Option<&str>) -> ArenaMode {
     }
 }
 
+/// `OPTIC_ORT_SHRINK=1|cpu` enables ONNX Runtime's CPU memory-arena shrinkage after each run
+/// (experimental low-memory option; default off to keep the shared arena fast).
+fn shrink_enabled() -> bool {
+    match std::env::var("OPTIC_ORT_SHRINK") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "cpu" | "yes"
+        ),
+        Err(_) => false,
+    }
+}
+
 fn register_shared_arena() -> Result<(), String> {
     use ort::AsPointer;
     use ort::sys;
@@ -212,6 +224,9 @@ impl OrtBackend {
                 .with_intra_op_spinning(true)?
                 .with_prepacking(false)?
                 .with_config_entry("session.use_env_allocators", "1")?;
+            if shrink_enabled() {
+                builder = builder.with_config_entry("memory.enable_memory_arena_shrinkage", "cpu")?;
+            }
             if arena_mode() == ArenaMode::Off {
                 use ort::AsPointer;
                 let status = unsafe { (ort::api().DisableCpuMemArena)(builder.ptr_mut()) };

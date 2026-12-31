@@ -1323,6 +1323,29 @@ calibrations during the tests (174 B v3 with meta).
 `--dense` is kept as an optional experimental mode; the default remains the 9-point grid. The
 headless `--drift-clear` CLI path is covered by the host selftest round-trip (live CLI not exercised).
 
+**Follow-up live regression (same day, after the v1.1.9 release commit):**
+
+- Fresh 9-point calibration (54 samples) → `--drift` (30 samples, flags `gaze_calibrated +
+  gaze_drift_active`, no pose offset) → `--verify`: **3/9, mean 26.3% / max 45.5%** this round.
+  The calibration samples had a much weaker vertical signal than the earlier run (raw y span
+  ~0.12 rad: top row +0.10, middle +0.06, bottom +0.01; the log-only fit residual was 23.6%), so
+  the fitted vertical slope is ~8.5/rad and tiny posture differences shift y by 0.2–0.3. This is
+  the known vertical physical limit / run-to-run variance, not a code regression; the drift fit
+  itself succeeded and the status flags were correct.
+- `--sla 120`: 120/120 valid, crop mean 99.9 us / p99 406 us, **e2e mean 2560.3 / p50 2465 /
+  p99 4501 / max 6301 us**, 60.5 fps, PASS.
+- Three-minute soak (10800 frames): 185.6 s, **10800/10800 valid**, 60.0 fps, crop 96.7 us,
+  **e2e mean 2551.1 / p50 2488 / p99 4327 / max 6075 us**, PASS; memory **52.6 MB WS / 35.2 MB
+  private / 27 threads** (drift 50.7 → 52.6 WS, 32.3 → 34.0 private) — same ballpark as v1.1.8
+  (51.3 / 32.9), no drift-path regression; WS still ~7.6 MB over the 45 MB budget, private under.
+- Blink / eye-cover degradation test (two 18 s `--check` traces, user asked to close/cover eyes
+  for ~5 s): 273 and 275 trace frames, all `valid=1 conf=1.000`, `raw` never (0,0), `uv` never
+  (0.5,0.5). The classical iris detector still returns a dark-region centre with closed eyes
+  (eyelid/lash shadow clears `MIN_CONTRAST = 8`), so ordinary eye closure does **not** enter the
+  fallback path (`gaze_confidence = 0`, `raw = (0,0)`, `uv = (0.5,0.5)`, head pose and
+  blendshapes kept). That fallback remains covered by the `iris_centre_from_luma` flat-luma unit
+  test; triggering it live would need a low-contrast/defocused image with the face still tracked.
+
 ### 14.4 Offline C — head-pose normalization / feature evaluation (existing data)
 
 `scripts/eval_gaze.py --matrix-calib lm_calib_{mesh192_r1,r3,v116,v116_r2}.txt --matrix-verify
@@ -1367,8 +1390,6 @@ calibration captures, 108 frames each, 1280×720), face crop via bundled YuNet 2
 
 ### 14.6 Not exercised
 
-- Deliberate blink / low-contrast live test of the iris-failure path (still pending).
+- Low-contrast / defocused live trigger of the iris-failure fallback (ordinary eye closure keeps
+  producing an iris estimate, see the follow-up regression above; the fallback is unit-tested).
 - `--drift-clear` via the live CLI (selftest covers the pipe round-trip).
-- `--sla` / 3-minute soak regression on v1.1.9 (the drift path is an identity mapping when no drift is
-  active — one 4-parameter multiply-add per frame; the v1.1.8 latency/memory measurements remain
-  representative and were not re-run).

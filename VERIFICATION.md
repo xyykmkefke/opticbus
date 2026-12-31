@@ -1070,6 +1070,40 @@ VERIFY summary points=9 region_hits=8/9 mean_err=0.134 max_err=0.256
   (13.7% / 19.9% / 16.6% / 9.9% / 10.8%; region 8/9, 9/9, 8/9). The gaze model and calibration
   math are unchanged in v1.1.6; the active calibration is the fresh v1.1.6 one.
 
+**Second calibration round (same day, user present):**
+
+- Calibration r2: 54 samples, `COMMIT ok` (log 548 lines). In-session `--verify` on r2:
+
+```
+VERIFY target=0 want=(0.10,0.10) got=(0.010,0.099) err=(-0.090,-0.001) region=0->0 hit=1 n=6
+VERIFY target=1 want=(0.50,0.10) got=(0.369,0.138) err=(-0.131,+0.038) region=1->1 hit=1 n=6
+VERIFY target=2 want=(0.90,0.10) got=(0.850,0.148) err=(-0.050,+0.048) region=2->2 hit=1 n=6
+VERIFY target=3 want=(0.10,0.50) got=(0.088,0.532) err=(-0.012,+0.032) region=3->3 hit=1 n=6
+VERIFY target=4 want=(0.50,0.50) got=(0.458,0.566) err=(-0.042,+0.066) region=4->4 hit=1 n=6
+VERIFY target=5 want=(0.90,0.50) got=(0.886,0.529) err=(-0.014,+0.029) region=5->5 hit=1 n=6
+VERIFY target=6 want=(0.10,0.90) got=(0.135,0.649) err=(+0.035,-0.251) region=6->3 hit=0 n=6
+VERIFY target=7 want=(0.50,0.90) got=(0.494,0.675) err=(-0.006,-0.225) region=7->7 hit=1 n=6
+VERIFY target=8 want=(0.90,0.90) got=(0.790,0.652) err=(-0.110,-0.248) region=8->5 hit=0 n=6
+VERIFY summary points=9 region_hits=7/9 mean_err=0.132 max_err=0.271
+```
+
+  **Region hits 7/9**, mean 13.2%, max 27.1%: the bottom row (v=0.90) collapsed to v~0.65-0.68
+  (vertical error -0.22..-0.25), while round 1 had missed only the top-left point.
+- Offline cross-session matrix (`scripts/eval_gaze.py --matrix-calib ... --matrix-verify ...`,
+  k=0.5, lambda=1e-3; target-mean / worst / region hits):
+
+  | fit \ verify | `lm_verify_v116` (r1) | `lm_verify_v116_r2` (r2) |
+  | --- | --- | --- |
+  | `lm_calib_v116` (r1) | 14.0% / 26.2% **8/9** | 13.6% / 20.4% **8/9** |
+  | `lm_calib_v116_r2` (r2) | 33.1% / 57.6% 4/9 | 13.7% / 29.2% 8/9 |
+  | `calib_lm11` (v1.1.5) | 40.1% / 60.2% 2/9 | 18.7% / 27.9% 7/9 |
+
+  The r1 calibration generalises (8/9 on both verify sessions); r2 is as good in-session but
+  drifts badly onto the r1 verify session (4/9). **Active calibration restored to r1**
+  (`calibration_v116_r1.bin`, sha256 `7f993e10...`; r2 kept as `calibration_v116_r2.bin`,
+  v1.1.5 as `calibration_v115.bin`). Same spread as earlier rounds (10.8-13.7% mean, 7-9/9
+  regions): vertical gaze remains the limiting axis.
+
 ### 11.4 Not done in this round
 
 - YUY2-only camera (device negotiates NV12), lid / S0ix and monitor identity hash (session

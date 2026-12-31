@@ -61,6 +61,7 @@
   `~/.capy/work/calibration_v115.bin`）；同轮 `--verify` **region hits 8/9、平均 13.4% / 最大 25.6%**
   （唯一失手为左上 t0，垂直偏 +0.249；其余 8 点全部命中，垂直仍是物理短板）。两次运行前后
   `--status --json` 均为 `{"running":true,"modality":"Idle",...}` 退出码 0，进程清理干净（`processes left: 0`）。
+- 第二轮标定（同日）：54 样本 `COMMIT ok`，同轮 `--verify` **7/9 区域、13.2% / 27.1%**（底行 v=0.90 塌到 0.65–0.68，垂直偏 −0.22..−0.25）。离线跨会话矩阵（`eval_gaze.py --matrix-calib/--matrix-verify`）：r1 标定对 r1/r2 两轮 verify 都是 **8/9**（14.0% / 13.6%），r2 标定对 r1 verify 掉到 4/9（33.1%），v1.1.5 旧标定对两轮是 2/9 与 7/9。**活动标定已恢复为 r1**（`calibration_v116_r1.bin`，sha256 `7f993e10…`；r2 备份 `calibration_v116_r2.bin`，v1.1.5 备份 `calibration_v115.bin`）。
 - 未测（沿用 v1.1.5）：YUY2-only 相机（设备协商 NV12）、合盖 / 显示器身份哈希。
 
 ## v1.1.5 — 2026-12-31

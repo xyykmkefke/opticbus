@@ -56,7 +56,7 @@
   PASS；`--sla 60 --modality guard` PASS；**3 分钟浸泡 185.6 s、10800/10800 有效、60.0 fps、crop 178.7 µs、
   e2e 均值 6.18 ms / p50 5.92 ms / p99 10.17 ms（< 14 ms，PASS）、内存 74.7 → 75.1 MB 持平**；新标定 54 样本
   `COMMIT ok`，同轮 `--verify` **region hits 8/9、平均 13.4% / 最大 25.6%**（唯一失手为左上 t0 垂直偏 +0.249）；
-  运行中宿主 `--status --json` 正常；手部实景左右手均正确（左手 `right 0 score 0.282`、右手 `right 1 score 0.948`）；标定模型保持 base8 / OGCL v6 / k=0.5 / λ=1e-3。
+  第二轮标定同轮 `--verify` 7/9、13.2% / 27.1%（底行垂直偏移），离线跨会话矩阵显示 r1 标定对两轮 verify 均 8/9、r2 对 r1 verify 仅 4/9，活动标定保持 r1；运行中宿主 `--status --json` 正常；手部实景左右手均正确（左手 `right 0 score 0.282`、右手 `right 1 score 0.948`）；标定模型保持 base8 / OGCL v6 / k=0.5 / λ=1e-3。
 
 ## 已知限制
 

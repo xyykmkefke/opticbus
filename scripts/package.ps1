@@ -84,6 +84,9 @@ try {
     foreach ($m in $required) {
         Copy-Item -Force (Join-Path $models $m) (Join-Path $stage "models\$m")
     }
+    Get-ChildItem -Path $models -Filter "*.ort" -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $stage "models\$($_.Name)")
+    }
     if (Test-Path (Join-Path $models "README.md")) {
         Copy-Item -Force (Join-Path $models "README.md") (Join-Path $stage "models\README.md")
     }

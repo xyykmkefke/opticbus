@@ -2,6 +2,46 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.8 — 2026-12-31
+
+### Changed
+
+- **ORT 1.22.1 极简构建 `onnxruntime.dll`（3,211,264 B，原 stock 12,416,032 B，−73%）**：源码
+  `--minimal_build extended --include_ops_by_config`（只编 6 个模型用到的算子，含
+  `com.microsoft` FusedConv/FusedGemm 与 `com.microsoft.nchwc` 布局算子）+ 补回上游 v1.22.1 缺失的
+  `cmake/external/onnx_minimal.cmake`（issue #25796）。构建方法记录在 `models/README.md`。
+- **ORT 格式模型**：用 ORT 1.22.1 `convert_onnx_models_to_ort --optimization_style Fixed
+  --target_platform amd64 --enable_type_reduction` 生成 6 个 `models/*.ort`；`models::model_path`
+  优先解析 `<stem>.ort`，缺失回退 `<stem>.onnx`（stock DLL 仍可用）。`--check-models` 显示实际解析
+  到的文件名；`--target_platform amd64` 必需，否则漏掉 NCHWc 融合导致 Conv 模型慢 3–7 倍。
+- **共享环境 CPU arena（默认）**：`ort_backend` 在环境上注册一个共享 CPU arena（`CreateArenaCfg`
+  `arena_extend_strategy=kSameAsRequested` + `CreateCpuMemoryInfo` + `CreateAndRegisterAllocator`），
+  三个会话共用；`OPTIC_ORT_ARENA=per|session|separate` 回每会话独立 arena，`off|0|false|disable`
+  关闭 arena（最低内存但 p99 变差）。新增解析/路径单元测试 2 项（测试 164 → **166**）。
+- `scripts/package.ps1` / `install.ps1` 自动打包/安装 `models/*.ort`；`.gitignore` 忽略
+  `models/*.ort`。README 环境变量与 `models/README.md` 同步。
+
+### Verification (offline + live, user present, 2026-12-31)
+
+- 离线回放 `exp_auto.nv12` 600 帧 ×2 交替：极简 DLL + `.ort` + 共享 arena 峰值 **30.9 MB 工作集 /
+  23.4 MB 私有**、e2e 均值 2.59–2.67 ms / p99 4.67–5.07 ms；per-session 34.1 / 33.8 MB、
+  2.52–2.55 ms / 4.62 ms；arena off 28.2–31.9 / 22.1–25.1 MB、3.07–3.37 ms / 8.8–9.7 ms；
+  stock DLL + `.onnx` 对照 50.1–50.4 / 44.2–45.2 MB、2.46–2.47 ms / 4.3–4.5 ms。遥测一致
+  （`gaze_rad [-0.150, 0.017]`、`euler [5.6, -5.1, -5.8]`、`blendshape_max 0.575`）。
+- `--probe-models 60`：YuNet 1.40 ms、FaceMesh 192 1.48 ms、blendshape 0.71 ms、palm 4.31 ms、
+  hand 1.31 ms（与 stock 1.34–1.39 / 1.42–1.45 / 0.71–0.72 / 4.28–4.39 / 1.34–1.39 持平）。
+- 实景（用户在场）`--frames 180` 180/180 有效；`--sla 120` e2e 均值 **2858 µs** / p50 2755 /
+  p99 **4929 µs** PASS（`OPTIC_ORT_ARENA=per` 对照 2693 / 2586 / 4560）；**3 分钟浸泡** 185.6 s、
+  **10799/10800 有效（99.99%）**、60.0 fps、crop 100.5 µs、e2e 均值 **2690 µs** / p50 2612 /
+  p99 **4549 µs** / max 9612 µs PASS；**内存峰值 51.3 MB 工作集 / 32.9 MB 私有**（稳定
+  51.0→51.2 / 32.5→32.7，29 线程；v1.1.7 为 68.3 / 54.6 MB）。私有内存已低于 45 MB 预算；
+  工作集（RSS）仍高约 6 MB。`OPTIC_ORT_ARENA=off` 浸泡峰值 54.4 / 36.2 MB、e2e 2959 µs /
+  p99 8184 µs（不作默认）。
+- 同轮 `--verify`（旧标定）6/9、22.2%；stock DLL + `.onnx` 同条件对照 7/9、16.6%，属坐姿/标定
+  漂移，非极简构建回归（离线回放逐位一致）。故意眨眼降级实景测试仍未做。
+- 采集侧尝试：`MF_READWRITE_DISABLE_CONVERTERS=1` 导致开相机 `0x80070057`，已回退；
+  `MF_SOURCE_READER_DISABLE_DXVA=1` 内存/延迟无收益，已回退。
+
 ## v1.1.7 — 2026-12-31
 
 ### Changed

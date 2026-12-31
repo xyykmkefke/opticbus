@@ -44,6 +44,9 @@ Copy-Item -Force $dll (Join-Path $Dest "onnxruntime.dll")
 foreach ($name in $required) {
     Copy-Item -Force (Join-Path $models $name) (Join-Path $Dest "models\$name")
 }
+Get-ChildItem -Path $models -Filter "*.ort" -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item -Force $_.FullName (Join-Path $Dest "models\$($_.Name)")
+}
 Write-Output "installed files to $Dest"
 
 $destExe = Join-Path $Dest "optic-host.exe"

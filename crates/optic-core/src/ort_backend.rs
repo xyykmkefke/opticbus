@@ -119,9 +119,71 @@ fn init_shared_thread_pool(intra: usize, inter: usize) -> Result<(), String> {
             .with_global_thread_pool(options)
             .commit()
             .map(|_| ())
-            .map_err(|e| format!("ort environment: {e}"))
+            .map_err(|e| format!("ort environment: {e}"))?;
+        if arena_mode() == ArenaMode::Shared {
+            register_shared_arena()?;
+        }
+        Ok(())
     })
     .clone()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArenaMode {
+    Shared,
+    PerSession,
+    Off,
+}
+
+/// `OPTIC_ORT_ARENA`: the default `shared` (or `env`) registers one shared CPU arena on the
+/// environment (same-as-requested growth) used by every session; `per`/`session`/`separate` keeps
+/// one arena per session; `off`/`0`/`false`/`disable` disables the CPU memory arena entirely
+/// (lowest memory, per-run allocation cost).
+fn arena_mode() -> ArenaMode {
+    arena_mode_value(std::env::var("OPTIC_ORT_ARENA").ok().as_deref())
+}
+
+fn arena_mode_value(raw: Option<&str>) -> ArenaMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off") | Some("0") | Some("false") | Some("disable") => ArenaMode::Off,
+        Some("per") | Some("session") | Some("separate") => ArenaMode::PerSession,
+        _ => ArenaMode::Shared,
+    }
+}
+
+fn register_shared_arena() -> Result<(), String> {
+    use ort::AsPointer;
+    use ort::sys;
+    let env = ort::environment::get_environment().map_err(|e| format!("ort environment: {e}"))?;
+    let api = ort::api();
+    let mut arena_cfg: *mut sys::OrtArenaCfg = std::ptr::null_mut();
+    let status = unsafe { (api.CreateArenaCfg)(0, 1, -1, -1, &mut arena_cfg) };
+    unsafe { ort::error::status_to_result(status) }.map_err(|e| format!("ort arena cfg: {e}"))?;
+    let mut mem_info: *mut sys::OrtMemoryInfo = std::ptr::null_mut();
+    let status = unsafe {
+        (api.CreateCpuMemoryInfo)(
+            sys::OrtAllocatorType::OrtArenaAllocator,
+            sys::OrtMemType::OrtMemTypeDefault,
+            &mut mem_info,
+        )
+    };
+    let res = unsafe { ort::error::status_to_result(status) }
+        .map_err(|e| format!("ort memory info: {e}"))
+        .and_then(|_| {
+            let status =
+                unsafe { (api.CreateAndRegisterAllocator)(env.ptr().cast_mut(), mem_info, arena_cfg) };
+            unsafe { ort::error::status_to_result(status) }
+                .map_err(|e| format!("ort env allocator: {e}"))
+        });
+    unsafe {
+        if !mem_info.is_null() {
+            (api.ReleaseMemoryInfo)(mem_info);
+        }
+        if !arena_cfg.is_null() {
+            (api.ReleaseArenaCfg)(arena_cfg);
+        }
+    }
+    res
 }
 
 /// Engine backend that loads ONNX Runtime sessions from `models/`.
@@ -141,7 +203,7 @@ impl OrtBackend {
     fn build_session(&self, path: &Path) -> Result<Session, String> {
         init_shared_thread_pool(self.config.intra_threads, self.config.inter_threads)?;
         let build = || -> Result<Session, ort::Error> {
-            Session::builder()?
+            let mut builder = Session::builder()?
                 .with_optimization_level(GraphOptimizationLevel::Level3)?
                 .with_intra_threads(self.config.intra_threads)?
                 .with_inter_threads(self.config.inter_threads)?
@@ -149,14 +211,19 @@ impl OrtBackend {
                 .with_parallel_execution(false)?
                 .with_intra_op_spinning(true)?
                 .with_prepacking(false)?
-                .with_config_entry("session.use_env_allocators", "1")?
-                .commit_from_file(path)
+                .with_config_entry("session.use_env_allocators", "1")?;
+            if arena_mode() == ArenaMode::Off {
+                use ort::AsPointer;
+                let status = unsafe { (ort::api().DisableCpuMemArena)(builder.ptr_mut()) };
+                unsafe { ort::error::status_to_result(status)? };
+            }
+            builder.commit_from_file(path)
         };
         build().map_err(|e| e.to_string())
     }
 
     fn open(&self, modality: Modality, entry: &ModelEntry) -> Result<LoadedModel, EngineError> {
-        let path = self.config.model_dir.join(entry.file);
+        let path = crate::models::model_path(&self.config.model_dir, entry.file);
         if !path.exists() {
             return Err(EngineError::BackendUnavailable(modality));
         }
@@ -225,6 +292,20 @@ impl InferenceBackend for OrtBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_knob_parses_explicit_values() {
+        for v in ["off", "OFF", " 0 ", "false", "disable"] {
+            assert_eq!(arena_mode_value(Some(v)), ArenaMode::Off, "{v}");
+        }
+        for v in ["per", "SESSION", " separate "] {
+            assert_eq!(arena_mode_value(Some(v)), ArenaMode::PerSession, "{v}");
+        }
+        for v in ["shared", "ENV", "on", "1", "true", "", "auto"] {
+            assert_eq!(arena_mode_value(Some(v)), ArenaMode::Shared, "{v}");
+        }
+        assert_eq!(arena_mode_value(None), ArenaMode::Shared);
+    }
 
     #[test]
     fn missing_model_dir_reports_backend_unavailable() {

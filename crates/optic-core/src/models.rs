@@ -120,6 +120,18 @@ pub fn model_table(modality: Modality) -> &'static [ModelEntry] {
     }
 }
 
+/// Resolve a model file inside `dir`: prefer the pre-converted ORT-format `<stem>.ort` when it
+/// exists (required by minimal ONNX Runtime builds), otherwise fall back to `<stem>.onnx`.
+pub fn model_path(dir: &std::path::Path, file: &str) -> std::path::PathBuf {
+    if let Some(stem) = file.strip_suffix(".onnx") {
+        let ort = dir.join(format!("{stem}.ort"));
+        if ort.is_file() {
+            return ort;
+        }
+    }
+    dir.join(file)
+}
+
 /// Directory the runtime looks for `*.onnx` in: `<exe dir>/models` when it exists, otherwise
 /// `models` relative to the current working directory.
 pub fn default_model_dir() -> std::path::PathBuf {
@@ -232,6 +244,16 @@ mod tests {
         let hand = model_table(Modality::Hand);
         assert_eq!(hand[0].file, PALM_DETECTOR);
         assert_eq!(hand[1].file, HAND_LANDMARKER);
+    }
+
+    #[test]
+    fn model_path_prefers_ort_format_when_present() {
+        let dir = std::env::temp_dir().join(format!("opticbus_model_path_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(model_path(&dir, "face_mesh_192.onnx"), dir.join("face_mesh_192.onnx"));
+        std::fs::write(dir.join("face_mesh_192.ort"), b"x").unwrap();
+        assert_eq!(model_path(&dir, "face_mesh_192.onnx"), dir.join("face_mesh_192.ort"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

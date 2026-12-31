@@ -4,6 +4,7 @@
 
 # Offline model weights and ONNX Runtime DLL (large binaries, loaded at runtime)
 models/*.onnx
+models/*.ort
 models/*.dll
 
 # Local calibration / logs

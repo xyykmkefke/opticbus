@@ -237,6 +237,36 @@ The 192x192 FaceMesh (468 points, 35 MMac vs 113 MMac for the 478-point Face Lan
 - Shipped as the default; `OPTIC_FACE_MODEL=v2` keeps the 478 model. 45 MB memory is still not met
   (54.6 MB private peak) - the next lever there remains an ORT minimal build.
 
+### P0-7. Minimal ONNX Runtime + ORT-format models + shared arena — memory halved (v1.1.8)
+
+Goal: close the 45 MB memory budget after P0-6 (live peak 68.3 MB WS / 54.6 MB private).
+
+- Minimal ORT 1.22.1 build (`--minimal_build extended --include_ops_by_config ... --disable_ml_ops`):
+  `onnxruntime.dll` 3,211,264 B vs 12,416,032 B stock (-73%). Needs `onnx_minimal.cmake` from
+  v1.22.0 (missing upstream in v1.22.1, issue #25796) and `.ort` models
+  (`convert_onnx_models_to_ort --optimization_style Fixed --target_platform amd64
+  --enable_type_reduction`); without `--target_platform amd64` NCHWc fusion is skipped and Conv
+  models run 3-7x slower. Recipe in `models/README.md`.
+- Shared environment CPU arena (default): `CreateArenaCfg(max_mem=0, kSameAsRequested, -1, -1)` +
+  `CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault)` + `CreateAndRegisterAllocator` on
+  the ORT environment, sessions keep `session.use_env_allocators=1`. One arena for YuNet + mesh192
+  + blendshape instead of three. `OPTIC_ORT_ARENA=per|session|separate` / `off`.
+- Offline replay 600 frames x2 (same exe, interleaved): stock DLL + `.onnx` 50.1-50.4 MB WS /
+  44.2-45.2 MB private, 2456-2469 us mean, p99 4.3-4.5 ms; minimal + `.ort` per-session 34.1 / 33.8
+  MB, 2515-2549 us, p99 4.62 ms; minimal + `.ort` shared **30.9 / 23.4 MB**, 2587-2671 us, p99
+  4.67-5.07 ms; arena off 28.2-31.9 / 22.1-25.1 MB, 3065-3365 us, p99 8.8-9.7 ms. Telemetry
+  identical (`gaze_rad [-0.150, 0.017]`, `euler [5.6, -5.1, -5.8]`, `blendshape_max 0.575`).
+- Probe (minimal + `.ort`): Guard 1.40, YuNet 1.39, FaceMesh 192 1.48, blendshape 0.71, palm 4.31,
+  hand 1.31 ms - on par with stock.
+- Live (user present): `--sla 120` e2e mean 2858 us / p99 4929 us PASS (per-session A/B 2693 /
+  4560 us); 3-minute soak 10799/10800 valid, 60.0 fps, e2e mean **2690 us** / p50 2612 / p99
+  **4549 us** PASS, peak **51.3 MB WS / 32.9 MB private** (v1.1.7 68.3 / 54.6 MB; drift 51.0->51.2
+  / 32.5->32.7). Arena off soak: maxWS 54.4 / private 36.2 MB, e2e 2959 / p99 8184 us - not default.
+- 45 MB: private memory now under budget (32.9 MB); working set 51.3 MB is ~6 MB over. Live adds
+  ~20 MB WS over replay (camera / Media Foundation DLLs and buffers); capture-side attempts
+  (`MF_READWRITE_DISABLE_CONVERTERS` breaks camera open with 0x80070057, `MF_SOURCE_READER_DISABLE_DXVA`
+  no change) did not help. Next lever would be replacing the MF conversion/capture path itself.
+
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 
 | Item | State | Notes |

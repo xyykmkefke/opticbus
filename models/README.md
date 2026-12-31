@@ -2,9 +2,12 @@
 
 Runtime loads these by relative path from `models/` (the working directory of `optic-host.exe`)
 and `onnxruntime.dll` from the exe directory or `PATH`. None of these files are committed
-(`models/*.onnx` and `models/*.dll` are gitignored). Verified facts about each asset, confirmed
-against the real files with `optic-host --probe-models` (ONNX models 2026-12-30/31; `onnxruntime.dll`
-switched to 1.22.25 with `ort 2.0.0-rc.10` on 2026-12-31):
+(`models/*.onnx`, `models/*.ort` and `models/*.dll` are gitignored). For every model the runtime
+first looks for a pre-converted ORT-format `<stem>.ort` and falls back to `<stem>.onnx`
+(`optic_core::models::model_path`); the minimal ONNX Runtime build can only load `.ort` models,
+the stock NuGet build loads either. Verified facts about each asset, confirmed against the real
+files with `optic-host --probe-models` (ONNX models 2026-12-30/31; `onnxruntime.dll` 1.22.1
+with `ort 2.0.0-rc.10` on 2026-12-31):
 
 | File expected by the host | Upstream source | Verified I/O | Licence |
 | --- | --- | --- | --- |
@@ -14,7 +17,8 @@ switched to 1.22.25 with `ort 2.0.0-rc.10` on 2026-12-31):
 | `face_blendshapes.onnx` | `t9749/mediapipe-face-landmarker-onnx` (`face_blendshapes.onnx`) | input `serving_default_input_points:0` `[1,146,2]` (image-pixel x,y of the 146 indices in `blendshape_subset.json`, embedded as `BLENDSHAPE_SUBSET`) -> `StatefulPartitionedCall:0` `[52]`. 1,883,829 B | Apache-2.0 |
 | `palm_detection.onnx` | `opencv/palm_detection_mediapipe` (`palm_detection_mediapipe_2023feb.onnx`, via `hf-mirror.com`) | input `input_1` `[1,192,192,3]` NHWC RGB `[0,1]`; outputs `Identity` `[1,2016,18]` (4 box + 14 keypoint deltas), `Identity_1` `[1,2016,1]` logits; 2016 anchors = 24x24x2 + 12x12x6. 3,905,734 B | Apache-2.0 |
 | `hand_landmarker.onnx` | `opencv/handpose_estimation_mediapipe` (`handpose_estimation_mediapipe_2023feb.onnx`, via `hf-mirror.com`) | input `input_1` `[1,224,224,3]` NHWC RGB `[0,1]`; outputs `Identity` `[1,63]` landmarks in 224 px, `Identity_1` `[1]` presence, `Identity_2` `[1]` handedness, `Identity_3` `[1,63]` world landmarks (metres). 4,099,621 B | Apache-2.0 |
-| `onnxruntime.dll` | NuGet `microsoft.ml.onnxruntime` **1.22.1** -> `runtimes/win-x64/native/onnxruntime.dll` (file version **1.22.25**) | required by `ort 2.0.0-rc.10` (`load-dynamic`); place next to `optic-host.exe` | MIT |
+| `*.ort` (one per `.onnx`) | converted from the `.onnx` above with ORT 1.22.1 `python -m onnxruntime.tools.convert_onnx_models_to_ort . --output_dir <out> --optimization_style Fixed --target_platform amd64 --enable_type_reduction` | ORT format, same I/O and names; ~0.3–5.2 MB each. `--target_platform amd64` is mandatory: without it NCHWc layout fusion is skipped and Conv-heavy models run 3–7x slower. Outputs match the stock `.onnx` path (`gaze_rad [-0.150, 0.017]`, `euler [5.6, -5.1, -5.8]`, `blendshape_max 0.575` on the recorded replay frame) | same as source model |
+| `onnxruntime.dll` | (a) NuGet `microsoft.ml.onnxruntime` **1.22.1** -> `runtimes/win-x64/native/onnxruntime.dll` (file version **1.22.25**, 11.84 MB); or (b) minimal build of ORT **1.22.1** source (3.21 MB, see recipe below; loads `.ort` only) | required by `ort 2.0.0-rc.10` (`load-dynamic`); place next to `optic-host.exe`. v1.1.8 ships (b): same latency/telemetry, replay peak WS 34.1→30.9 MB (shared arena) and live peak WS 68.3→51.3 MB / private 54.6→32.9 MB | MIT |
 
 Notes:
 
@@ -43,6 +47,20 @@ Notes:
   i9-14900HX, 4 intra-op threads): YuNet 1.65 ms, Face Landmarker v2 5.14 ms, FaceMesh 192
   1.54 ms, blendshapes 0.86 ms, palm 5.06 ms, hand landmarker 1.55 ms. With ORT 1.20.24 the same
   harness gave YuNet 1.97 / Face Landmarker 5.32 / blendshapes 0.81 / palm 5.13 / hand 1.64 ms.
+  With the minimal 1.22.1 build + `.ort` models (2026-12-31): YuNet 1.40, FaceMesh 192 1.48,
+  blendshapes 0.71, palm 4.31, hand 1.31 ms.
+- **Minimal `onnxruntime.dll` recipe (v1.1.8, 3,211,264 B vs 12,416,032 B stock).** Extract ORT
+  1.22.1 source, put the missing `cmake/external/onnx_minimal.cmake` from ORT v1.22.0 into
+  `cmake/external/` (upstream removed it in v1.22.1, issue #25796), convert the 6 models with
+  `--target_platform amd64 --enable_type_reduction` to get `required_operators_and_types.config`
+  (ops: Conv/MaxPool/Resize/Add/Concat/Div/Gemm/Mul/Neg/Pad/Reciprocal/ReduceMean/ReduceSum/
+  Reshape/Slice/Sqrt/Squeeze/Sub/Transpose/Sigmoid/PRelu/GlobalAveragePool + `com.microsoft`
+  FusedConv/FusedGemm + `com.microsoft.nchwc` Conv/GlobalAveragePool/MaxPool/ReorderInput/
+  ReorderOutput/Upsample, float only), pre-fetch the CMake deps into `mirror/`, then run
+  `build.bat --config Release --build_shared_lib --parallel 12 --minimal_build extended
+  --include_ops_by_config <config> --enable_reduced_operator_type_support --disable_ml_ops
+  --skip_tests --skip_submodule_sync --cmake_generator Ninja --build_dir <dir> --update --build`.
+  A minimal build cannot load `.onnx` (`ONNX format model is not supported in this build`).
 - The workspace pins **both** `ort = "=2.0.0-rc.10"` and `ort-sys = "=2.0.0-rc.10"`: with a caret
   range `ort` resolves to rc.15 (which wants ORT 1.31), and the two crates must stay on the same
   version or the `ortsys!` macro does not compile. rc.10 changed three APIs used by the backend:

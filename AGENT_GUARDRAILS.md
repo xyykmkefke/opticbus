@@ -60,7 +60,9 @@ Origin at the bound display centre, millimetres:
 
 | Item | Fact |
 | --- | --- |
-| `ort 2.0.0-rc.10` | binds ONNX Runtime **1.22**; ship `onnxruntime.dll` 1.22.x (measured with 1.22.25) |
+| `ort 2.0.0-rc.10` | binds ONNX Runtime **1.22**; v1.1.8 ships a minimal ORT 1.22.1 build (3.21 MB, loads `.ort` only); stock NuGet 1.22.1 (1.22.25, 11.84 MB) also works with `.onnx`. Runtime prefers `<stem>.ort`, falls back to `<stem>.onnx` (`models::model_path`) |
+| `.ort` models | converted with ORT 1.22.1 `convert_onnx_models_to_ort --optimization_style Fixed --target_platform amd64 --enable_type_reduction`; the `amd64` target is mandatory (NCHWc fusion) |
+| CPU arena | default shared environment arena (`OPTIC_ORT_ARENA` = shared default / per / off); shared cuts live peak from 54.5 WS / 44.3 private to 51.3 / 32.9 MB at ~+0.1 ms replay mean |
 | `face_detection_yunet_2026may.onnx` | opencv_zoo, dynamic H/W (both must be divisible by 32; host feeds 512x288), BGR `[0,255]`, 12 outputs stride 8/16/32, faces 10–300 px |
 | Face landmarker | default `face_mesh_192.onnx` (468 pts, `[1,3,192,192]` NCHW RGB, logit score) **plus** the classical iris detector in `optic-core::vision`; `OPTIC_FACE_MODEL=v2` falls back to `face_landmarker_v2.onnx` (478 pts, `[1,256,256,3]` NHWC RGB, iris included) |
 | Blendshapes | separate MLP (`[1,146,2]` → 52); the 146-point subset includes the 10 iris slots, filled by the synthetic iris ring under mesh192 |

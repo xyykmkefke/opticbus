@@ -1182,3 +1182,78 @@ pipeline (HeadEye): 363 detect / 10437 landmark frames, valid telemetry on 10798
   pose and blendshapes but reports no gaze; not yet exercised live with a deliberate blink test
   (the 180-frame and soak runs lost only 2 of 10800 frames).
 - Not re-run: YUY2-only camera (device negotiates NV12), lid / S0ix, monitor identity hash.
+
+## 13. Round-6: minimal ORT + ORT-format models + shared arena (v1.1.8, 2026-12-31)
+
+Goal: cut the remaining memory gap (45 MB budget) without losing the v1.1.7 latency win.
+
+### 13.1 Build
+
+- ORT 1.22.1 source built with `--minimal_build extended --include_ops_by_config
+  required_operators_and_types.config --enable_reduced_operator_type_support --disable_ml_ops
+  --skip_tests --skip_submodule_sync --cmake_generator Ninja --config Release --build_shared_lib`.
+  Upstream v1.22.1 is missing `cmake/external/onnx_minimal.cmake` (issue #25796); copied the file
+  from v1.22.0. CMake deps were pre-fetched into `mirror/` (22 archives, SHA1-verified).
+  Result: `onnxruntime.dll` **3,211,264 B** (stock NuGet 1.22.25: 12,416,032 B, -73%).
+- A minimal build rejects `.onnx` (`ONNX format model is not supported in this build`). Converted
+  the 6 models with ORT 1.22.1 `convert_onnx_models_to_ort --optimization_style Fixed
+  --target_platform amd64 --enable_type_reduction`. Without `--target_platform amd64` the NCHWc
+  transformer is skipped and Conv models run 3-7x slower (YuNet 4.26 vs 1.34 ms, palm 13.9 vs
+  4.3 ms, hand 10.2 vs 1.3 ms); with it the ops config gains `com.microsoft.nchwc`
+  Conv/GlobalAveragePool/MaxPool/ReorderInput/ReorderOutput/Upsample.
+- `optic-core::models::model_path` resolves `<stem>.ort` first, else `<stem>.onnx`; the minimal
+  DLL needs `.ort`, the stock DLL accepts either.
+- Arena: default `shared` registers one environment CPU arena (`CreateArenaCfg` max_mem=0,
+  `arena_extend_strategy=kSameAsRequested`, defaults for chunk sizes; `CreateCpuMemoryInfo`
+  arena/default; `CreateAndRegisterAllocator`) used by all sessions through
+  `session.use_env_allocators=1`; `OPTIC_ORT_ARENA=per|session|separate` = per-session arena,
+  `off|0|false|disable` = no arena.
+- Capture-side experiments (both reverted): `MF_READWRITE_DISABLE_CONVERTERS=1` made
+  `MFCreateSourceReaderFromMediaSource` / camera open fail with `0x80070057`; `MF_SOURCE_READER_DISABLE_DXVA=1`
+  had no effect on live WS/private (47.5-47.7 / 29.3-29.4 MB) or crop.
+
+### 13.2 Offline (no camera)
+
+Replay `--nv12 exp_auto.nv12 1280 720 600`, 2 interleaved reps per config, same exe:
+
+| Config | peak WS | peak private | e2e mean | p99 |
+| --- | --- | --- | --- | --- |
+| stock DLL + `.onnx` | 50.1-50.4 MB | 44.2-45.2 MB | 2456-2469 us | 4.3-4.5 ms |
+| minimal DLL + `.ort`, per-session arena | 34.1 MB | 33.8 MB | 2515-2549 us | 4.62 ms |
+| minimal DLL + `.ort`, **shared arena (default)** | **30.9 MB** | **23.4 MB** | 2587-2671 us | 4.67-5.07 ms |
+| minimal DLL + `.ort`, arena off | 28.2-31.9 MB | 22.1-25.1 MB | 3065-3365 us | 8.8-9.7 ms |
+
+Telemetry identical to stock: `eye_raw_mm [35.2, 25.8, 397.9]`, `gaze_rad [-0.150, 0.017]`,
+`euler_deg [5.6, -5.1, -5.8]`, `blendshape_max 0.575`. Probe 60: Guard 1.40, HeadEye YuNet 1.39,
+FaceMesh 192 1.48, blendshape 0.71, palm 4.31, hand 1.31 ms (stock 1.34 / 1.42 / 0.71 / 4.39 / 1.39).
+
+### 13.3 Live (user present)
+
+- `--frames 180`: 180/180 valid, crop 98.5 us.
+- `--sla 120` (shared arena): 120/120 valid, crop 115.2 us, **e2e mean 2858.0 / p50 2755 / p99 4929 /
+  max 6140 us**, 60.5 fps, PASS. `OPTIC_ORT_ARENA=per` A/B: 2692.8 / 2586 / 4560 / 7138 us PASS.
+- Three-minute soak (shared arena, default):
+
+```
+soak finished in 185.6s exit=0 samples=37
+memory: maxWS=51.3MB maxPrivate=32.9MB maxThreads=29
+drift:  ws 51 -> 51.2 MB, private 32.5 -> 32.7 MB
+pipeline (HeadEye): 366 detect / 10434 landmark frames, valid telemetry on 10799/10800
+  crop      mean   100.5 us  p50     87 us  p99    421 us  max   1183 us   [PASS <= 400 us mean]
+  e2e       mean  2690.2 us  p50   2612 us  p99   4549 us  max   9612 us   [PASS mean < 10000 us, p99 < 14000 us]
+  interval  mean 16666.0 us  p50   3688 us  p99  70281 us  max  75392 us   [60.0 fps effective]
+  verdict: PASS (capture -> crop -> inference -> publish)
+```
+
+  **10799/10800 valid (99.99%)**, 60.0 fps, **e2e 2.69 ms mean / p99 4.55 ms**, memory peak
+  **51.3 MB WS / 32.9 MB private** (v1.1.7: 68.3 / 54.6 MB). Private memory is now under the 45 MB
+  budget; working set (RSS) is still ~6 MB over.
+- Arena-off soak (`OPTIC_ORT_ARENA=off`): maxWS 54.4 MB / maxPrivate 36.2 MB (drift 47.9-49.9 /
+  29.6-31.8), e2e mean 2959.2 / p50 2472 / p99 8184 / max 10156 us, 10588/10800 valid - not the
+  default (p99 worse, soak WS peak not lower).
+- Gaze verify on the stored calibration: 6/9 regions, mean 22.2% / max 50.6% (bottom row targets
+  predicted y 0.40-0.55). Stock DLL + `.onnx` A/B immediately after: 7/9, 16.6% / 31.5% - the
+  degradation is posture/calibration drift, not the minimal build (offline replay is bit-identical).
+  The active calibration file (15:19 mesh192) was not modified; v1.1.7's same-calibration verify
+  scored 9/9 / 7.4%.
+- Not exercised: deliberate blink / low-contrast live test of the iris-failure path.

@@ -276,9 +276,13 @@ fn run_check_models() -> Result<(), String> {
     for modality in [Modality::Guard, Modality::HeadEye, Modality::Hand] {
         println!("  {:?}:", modality);
         for entry in optic_core::models::model_table(modality) {
-            let path = dir.join(entry.file);
+            let path = optic_core::models::model_path(&dir, entry.file);
+            let shown = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(entry.file);
             match std::fs::metadata(&path) {
-                Ok(m) => println!("    [ok]      {:40} {:>10} bytes", entry.file, m.len()),
+                Ok(m) => println!("    [ok]      {:40} {:>10} bytes", shown, m.len()),
                 Err(_) => println!("    [missing] {}", entry.file),
             }
         }
@@ -298,9 +302,10 @@ fn run_check_models() -> Result<(), String> {
         (optic_core::models::FACE_MESH_192, mesh_mode),
         (optic_core::models::FACE_LANDMARKER, legacy_mode),
     ] {
-        let path = dir.join(file);
+        let path = optic_core::models::model_path(&dir, file);
+        let shown = path.file_name().and_then(|n| n.to_str()).unwrap_or(file);
         match std::fs::metadata(&path) {
-            Ok(meta) => println!("  {:40} {:>10} bytes ({mode})", file, meta.len()),
+            Ok(meta) => println!("  {:40} {:>10} bytes ({mode})", shown, meta.len()),
             Err(_) => println!("  {} missing ({mode})", file),
         }
     }

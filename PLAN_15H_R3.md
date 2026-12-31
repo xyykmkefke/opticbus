@@ -107,4 +107,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 8 追加完成（v1.1.2）——`--adopt-check`（全部 reject）、空闲托盘宿主 `--status --json` 实测、`gaze_calib`/`pipeline` 4 项测试（155 → 159）、重新出包并打标签 v1.1.2。
 - 2026-12-31：轨道 9 完成（v1.1.3）——`eval_gaze.py --selftest` 进 Linux CI（venv + numpy）、README 目录树、AGENT_KICKOFF 第三轮状态；重新出包并打标签 v1.1.3。
 - 2026-12-31：轨道 10 完成（v1.1.4）——`soak.ps1 -Replay` 离线浸泡、panic 审计、模型探测刷新、rustdoc 门禁进 CI；重新出包并打标签 v1.1.4。
-- 2026-12-31：轨道 7 `[live]` 完成（用户在场，v1.1.5）——3 分钟浸泡（10800 帧、10794 有效、60.0 fps、crop PASS、e2e p99 15.6 ms FAIL、内存 73.5–74.0 MB 持平）；旧标定 verify 6/9 / 23.9%（跨会话漂移，离线复核一致）；新标定后同轮 verify **8/9、10.8% / 18.4%**（离线 11.4% / 8/9）；运行中宿主 `--status --json` 实测；YUY2-only 相机本机不可得（回放代替）。重新出包 v1.1.5。
+- 2026-12-31：轨道 7 `[live]` 完成（用户在场，v1.1.5）——3 分钟浸泡（10800 帧、10794 有效、60.0 fps、crop PASS、e2e p99 15.6 ms FAIL、内存 73.5–74.0 MB 持平）；旧标定 verify 6/9 / 23.9%（跨会话漂移，离线复核一致）；新标定后同轮 verify **8/9、10.8% / 18.4%**（离线 11.4% / 8/9）；运行中宿主 `--status --json` 实测；YUY2-only 相机本机不可得（回放代替）。重新出包 `dist/OpticBus-v1.1.5.zip`（sha256 `43480a6b34be0f835981a88668a4567493ba7b1298d4bbe5754173b8a83b74ac`，`Get-FileHash` 复核）、标签 `v1.1.5`。

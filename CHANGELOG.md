@@ -68,6 +68,7 @@
   后 `drift.bin` 由存在变不存在；测试后无残留进程。测试结束已清除漂移（当前 `drift.bin` 不存在）。
 - **浸泡（10800 帧）**：浸泡（`soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass`）：400.9 s，**10768/10800 有效（99.70%）**，interval 均值 36685.8 / p50 32058 / p99 80019 / max 101879 µs（27.3 fps effective，30 唯一帧/秒 + 偶发采集停顿），crop 均值 89.2 / p99 348 µs，e2e 均值 **2377.6** / p50 2241 / p99 **3938** / max 21022 µs，verdict PASS；内存峰值 **44.2 MB 工作集 / 28.5 MB 私有 / 20 线程**（漂移 42.7→43.0 / 27.0→27.2 MB）——工作集与私有内存均低于 45 MB 预算，工作集余量 0.8 MB。
 - 最终二进制复测 `--sla 120`：120/120 有效，crop 均值 96.0 / p99 347 µs，e2e 均值 **2404.2** / p50 2259 / p99 **3751** / max 7273 µs，interval 33679.9 µs（29.7 fps），verdict PASS。
+- **打包 / 安装修复**：`scripts/package.ps1` 同时构建并打包 `optic-gaze-calibrate.exe` 与 `optic-parallax-demo.exe`（托盘标定菜单需要同级标定程序；zip 28 个文件、21.6 MB）；`scripts/install.ps1` 支持从解压后的 zip 目录安装（回退查找同级 exe）并安装标定/演示程序；从解压 zip 实测 `install ok`（安装目录含 3 个 exe）。
 - **离线**：`cargo test --workspace` **178 通过**（client 9、core 72 + PnP 1、gaze-calibrate 8、
   host lib 70 + bin 3、demo 5、protocol layout 4、audit 6）；clippy `-D warnings` 0；
   `bash scripts/check.sh` 全绿。

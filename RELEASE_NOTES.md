@@ -6,6 +6,7 @@
 
 | 主题 | 内容 |
 | --- | --- |
+| 打包 / 安装 | `package.ps1` 同时构建并打包 `optic-gaze-calibrate.exe` 与 `optic-parallax-demo.exe`（托盘标定菜单需要同级标定程序）；`install.ps1` 支持从解压 zip 目录安装（回退查找同级 exe）并安装标定/演示程序，从解压 zip 实测 `install ok` |
 | 漂移持久化 | `gaze_calib` 新增 `drift.bin`（与 `calibration.bin` 同目录）：46 B 记录（magic `OGDR`、version u16=1、设备 key u64、标定指纹 u32、drift x/y 各 2 个 f32、保存时间 u64、CRC32）；TTL 1800 s；标定指纹不匹配 / 过期 / 非有限 / 增益越界（[0.5, 2.5]）忽略；`reload()` 恢复，`commit()` / `clear()` / `clear_drift()` 删除，`commit_drift()` 写入；`OPTIC_DRIFT_PERSIST=0|off|false|disable` 可关（纯内存旧行为） |
 | 托盘菜单 | 右键菜单新增 `重新标定（9 点）`、`漂移校正（5 点）`（`--drift`）、`清除漂移校正`（`--drift-clear`），分隔线后为 `显示状态` / `退出 OpticBus`；`calibrate_exe_path()` 定位宿主同级 `optic-gaze-calibrate.exe`，`launch_calibrate` 启动，`calibrate_args_for` 映射命令号 |
 | 相机采集（45 MB 关键） | `OPTIC_MF_AVP` 默认关闭并在打开失败时自动回退开启；关闭后不再加载 D3D10Warp/d3d11/msvproc/dxgi 等 9 个模块（13.25 MB 映像），**工作集 42.2–42.3 MB（< 45 MB 预算）**、私有 26.5–26.6 MB、19 线程；新增 `OPTIC_MF_SUBTYPE=nv12\|yuy2\|mjpg` 诊断过滤 |
@@ -29,7 +30,8 @@
 | `scripts/` | `check.sh`、`install.ps1` / `uninstall.ps1`、`soak.ps1`、`eval_gaze.py`、`package.ps1` |
 
 安装：`powershell -ExecutionPolicy Bypass -File scripts\install.ps1`（装到 `%LOCALAPPDATA%\OpticBus\app`，
-可选 `-Autostart`），或解压 zip 后运行 `scripts\install.ps1`（zip 内已含 exe、极简 dll、6 个 `.onnx` + 6 个 `.ort`）。
+可选 `-Autostart`），或解压 zip 后运行 `scripts\install.ps1`（zip 内已含 `optic-host.exe`、`optic-gaze-calibrate.exe`、
+`optic-parallax-demo.exe`、极简 dll、6 个 `.onnx` + 6 个 `.ort`、脚本与文档，共 28 个文件）。
 
 ## 实测数据（i9-14900HX 笔记本，Windows 11，rustc 1.100.1）
 

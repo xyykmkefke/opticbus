@@ -11,9 +11,14 @@ if ($SourceDir -eq "") { $SourceDir = Split-Path -Parent $PSScriptRoot }
 if ($Dest -eq "") { $Dest = Join-Path $env:LOCALAPPDATA "OpticBus\app" }
 
 $exe = Join-Path $SourceDir "target\release\optic-host.exe"
+if (-not (Test-Path $exe)) { $exe = Join-Path $SourceDir "optic-host.exe" }
 if (-not (Test-Path $exe)) {
-    throw "optic-host.exe not found at $exe - run: cargo build --release -p optic-host"
+    throw "optic-host.exe not found at $SourceDir\target\release or $SourceDir - run: cargo build --release --workspace"
 }
+$calibrate = Join-Path $SourceDir "target\release\optic-gaze-calibrate.exe"
+if (-not (Test-Path $calibrate)) { $calibrate = Join-Path $SourceDir "optic-gaze-calibrate.exe" }
+$demo = Join-Path $SourceDir "target\release\optic-parallax-demo.exe"
+if (-not (Test-Path $demo)) { $demo = Join-Path $SourceDir "optic-parallax-demo.exe" }
 
 $dll = Join-Path $SourceDir "target\release\onnxruntime.dll"
 if (-not (Test-Path $dll)) { $dll = Join-Path $SourceDir "onnxruntime.dll" }
@@ -40,6 +45,14 @@ New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Dest "models") | Out-Null
 
 Copy-Item -Force $exe (Join-Path $Dest "optic-host.exe")
+if (Test-Path $calibrate) {
+    Copy-Item -Force $calibrate (Join-Path $Dest "optic-gaze-calibrate.exe")
+} else {
+    Write-Output "warning: optic-gaze-calibrate.exe not found (tray calibrate menu will not launch)"
+}
+if (Test-Path $demo) {
+    Copy-Item -Force $demo (Join-Path $Dest "optic-parallax-demo.exe")
+}
 Copy-Item -Force $dll (Join-Path $Dest "onnxruntime.dll")
 foreach ($name in $required) {
     Copy-Item -Force (Join-Path $models $name) (Join-Path $Dest "models\$name")

@@ -166,6 +166,11 @@ Origin at the bound display centre, millimetres:
   spawn the sibling `optic-gaze-calibrate.exe` with `[]` / `["--drift"]` / `["--drift-clear"]`;
   keep `calibrate_args_for` and `calibrate_exe_path` covered by tests, and keep `显示状态` /
   `退出 OpticBus` working.
+- **Release package ships all three apps (v1.1.10).** `scripts/package.ps1` builds and stages
+  `optic-host.exe`, `optic-gaze-calibrate.exe` and `optic-parallax-demo.exe` (the tray calibrate
+  menu launches the sibling calibrator); `scripts/install.ps1` resolves exes from
+  `target\release` (repo checkout) or next to `scripts\` (extracted zip) and installs all three.
+  Never ship a package with only `optic-host.exe` while the tray menu references the calibrator.
 - **Classical iris estimator stays (v1.1.10).** A 14-estimator offline comparison (dark centroid
   baseline vs row bands, dark fractions, column bands, Daugman gradient rings and hybrids) on
   2x108 labelled frames with >= 1.0 s settle found the baseline best or tied; gradient variants

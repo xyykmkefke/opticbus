@@ -38,12 +38,16 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 Push-Location $root
 try {
     $exe = Join-Path $root "target\release\optic-host.exe"
+    $calibrate = Join-Path $root "target\release\optic-gaze-calibrate.exe"
+    $demo = Join-Path $root "target\release\optic-parallax-demo.exe"
     if (-not $SkipBuild) {
-        Write-Output "== cargo build --release -p optic-host =="
-        & $cargo build --release -p optic-host
+        Write-Output "== cargo build --release -p optic-host -p optic-gaze-calibrate -p optic-parallax-demo =="
+        & $cargo build --release -p optic-host -p optic-gaze-calibrate -p optic-parallax-demo
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     }
     if (-not (Test-Path $exe)) { throw "missing $exe (run without -SkipBuild)" }
+    if (-not (Test-Path $calibrate)) { throw "missing $calibrate (run without -SkipBuild)" }
+    if (-not (Test-Path $demo)) { throw "missing $demo (run without -SkipBuild)" }
 
     if (-not $SkipTests) {
         Write-Output "== cargo test --workspace =="
@@ -80,6 +84,8 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "scripts") | Out-Null
 
     Copy-Item -Force $exe (Join-Path $stage "optic-host.exe")
+    Copy-Item -Force $calibrate (Join-Path $stage "optic-gaze-calibrate.exe")
+    Copy-Item -Force $demo (Join-Path $stage "optic-parallax-demo.exe")
     Copy-Item -Force $dll (Join-Path $stage "onnxruntime.dll")
     foreach ($m in $required) {
         Copy-Item -Force (Join-Path $models $m) (Join-Path $stage "models\$m")

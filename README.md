@@ -205,7 +205,7 @@ bash scripts/check.sh
 - 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`；默认设备自动曝光（手动 `-6` 时画面平均亮度 Y=20，自动曝光 Y=80 且仍 60.3 fps）；人脸入镜 `--frames 180` 180/180 帧有效遥测；`--sla 120`（含关键点帧）crop 206.9 µs / e2e 7203 µs 均值（p99 11215 µs）/ 60.3 fps，verdict PASS。
 - 托盘宿主：空闲工作集 12.8 MB / 私有 3.5 MB；加载 HeadEye 三会话 + 相机时 70.3 MB / 58.8 MB / 34 线程；`OpticBusTrayWindow` 存在，`WM_COMMAND` 退出命令使宿主干净退出。
 - PE 门禁：`target/release/optic-host.exe` 导入表无 `WS2_32.DLL` / `WINHTTP.DLL` / `WININET.DLL` / `WSOCK32.DLL`。
-- 详见 `VERIFICATION.md`。
+- **v1.1.6 实景复验（用户在场，2026-12-31）**：`--frames 180` 180/180 有效；`--sla 120` e2e 均值 7.89 ms / p99 12.06 ms PASS；`--sla 60 --modality guard` PASS；**3 分钟浸泡 10800 帧 / 10800 有效 / 60.0 fps、crop 178.7 µs、e2e 均值 6.18 ms / p99 10.17 ms（PASS，上一轮 p99 15.6 ms FAIL）、内存 74.7 → 75.1 MB 持平**；新标定 54 样本 `COMMIT ok`，同轮 `--verify` **region hits 8/9、平均 13.4% / 最大 25.6%**；运行中宿主 `--status --json` 正常。详见 `VERIFICATION.md` 第 11 章。
 
 ## 性能基准
 
@@ -251,7 +251,7 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 - 推理性能：HeadEye 关键点帧约 6.2 ms（Face Landmarker 5.14 ms + blendshape 0.86 ms + 裁剪；探测机负载不同时 Face Landmarker 4.4–5.3 ms 波动），**超出 4 ms 目标**——调研过 int8 量化（更慢）、FaceMesh 192 小地标（快 2–3 倍，但 468 点模型没有虹膜输出，需另配虹膜方案，尚未在实景验证）、Rust 重写 blendshape（32 M MACs，不划算），见 `OpticBus-硬预算攻关调研报告.md`；Hand 检测帧 5.1 ms、关键点帧 1.6 ms（< 8 ms）。Guard（YuNet）1.65 ms。
 - 内存：HeadEye 三会话 + 相机时工作集 73.1 MB / 私有 62.4 MB（线程 24），Guard 56.0 / 39.0 MB；只加载模型不开相机（`--probe-models 5`）峰值就 47.7 / 47.4 MB，因此 **45 MB 草图预算在 ONNX Runtime CPU 下不可达**（宿主本体空闲 12.8 MB / 3.5 MB）。
 - 手部链路（palm → hand landmarker）实景双向验证：右手 `right 1 conf 0.537 score 0.949`；左手 `right 0 conf 0.992 score 0.016`、180/180 帧有效，21 点骨架与画面吻合。手快速移动或离开画面时检出会间歇，阈值保持 0.5。
-- 推理时延在桌面 CPU 占用 90–100% 时会明显上升（演示窗状态行实测关键点帧 e2e 13–23 ms）。v1.1.6 的调度加固（关 EcoQoS、ABOVE_NORMAL、MMCSS Games、1 ms 定时器、绑到最高 EfficiencyClass 的 P 核；`OPTIC_SCHED` 可关）在 12 进程 CPU 负载下把离线回放 p50 降 21% / p99 降 15%（11.13 / 16.22 ms，v1.1.5 为 13.73 / 20.92），空闲时 p99 降 9–17%；但 14 ms p99 预算在重负载下仍不保证成立。
+- 推理时延在桌面 CPU 占用 90–100% 时会明显上升（演示窗状态行实测关键点帧 e2e 13–23 ms）。v1.1.6 的调度加固（关 EcoQoS、ABOVE_NORMAL、MMCSS Games、1 ms 定时器、绑到最高 EfficiencyClass 的 P 核；`OPTIC_SCHED` 可关）在 12 进程 CPU 负载下把离线回放 p50 降 19–21% / p99 降 15–22%（11.13 / 16.22 ms，v1.1.5 为 13.73 / 20.92），空闲时 p99 降 9–17%；v1.1.6 实景 3 分钟浸泡 e2e p99 10.17 ms PASS（上一轮 15.6 ms FAIL），但 14 ms p99 预算在重负载下仍不保证成立。
 - 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
 - 9 点屏幕标定已由真人实景走过四轮（标定 + `--verify`，戴眼镜）：平均误差 13.7% / 19.9% / 16.6% / 9.9%，第三轮新标定同轮 `--verify` 为 **10.8% / 最大 18.4% / 区域命中 8/9**（旧标定跨会话 23.9% / 6/9），详见 VERIFICATION 5d 与 §9；精度受传感器限制（普通 720p 摄像头 + 眼镜），是“屏幕区域级”而非指针级。标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
 - 演示窗已通过真实桌面截图验证：透明分层窗口、3 层卡片绘制与实时帧计数；接入 ORT 后层偏移随头部移动（`layer0 (-16.7,-17.5) → (7.7,21.1) px`）。
@@ -261,7 +261,7 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
-| v1.1.6 | 2026-12-31 | 硬预算离线攻关：`ort` rc.10 + ONNX Runtime 1.22.25（YuNet 1.97→1.65 ms、Face Landmarker 5.32→5.14 ms、palm 5.13→5.06、hand 1.64→1.55）；新增 `optic-host::sched` 调度加固（EcoQoS off / ABOVE_NORMAL / HIGHEST / MMCSS Games / 1 ms 定时器 / P 核 CPU 集，`OPTIC_SCHED` 可关）→ 12 进程负载回放 p50 13.73→11.13 ms、p99 20.92→16.22 ms，空闲 p50 7.36→7.07、p99 12.21→11.13；`with_prepacking(false)`；回放遥测与 v1.1.5 一致（`eye_filtered_mm` 仅 ±0.1 mm 计时抖动）；测试 159→161；内存不变（仍 > 45 MB）；实景项未重跑 |
+| v1.1.6 | 2026-12-31 | 离线硬预算攻关 + 实景复验：`ort` rc.10 + ONNX Runtime 1.22.25（YuNet 1.97→1.65 ms、Face Landmarker 5.32→5.14 ms、palm 5.13→5.06、hand 1.64→1.55）；新增 `optic-host::sched` 调度加固（EcoQoS off / ABOVE_NORMAL / HIGHEST / MMCSS Games / 1 ms 定时器 / P 核 CPU 集，`OPTIC_SCHED` 可关）→ 12 进程负载回放 p50 13.73→11.13 ms、p99 20.92→16.22 ms，空闲 p50 7.36→7.07、p99 12.21→11.13；`with_prepacking(false)`；回放遥测与 v1.1.5 一致（`eye_filtered_mm` 仅 ±0.1 mm 计时抖动）；测试 159→161；内存不变（仍 > 45 MB）；实景项未重跑；**实景（用户在场）**：3 分钟浸泡 10800 帧全有效、60.0 fps、e2e 均值 6.18 ms / **p99 10.17 ms PASS**（上一轮 15.6 ms FAIL）、内存持平；`--sla 120` PASS（7.89 / 12.06 ms）；新标定 54 样本 `COMMIT ok`，同轮 `--verify` **8/9 区域、13.4% / 25.6%**；Guard PASS |
 | v1.1.5 | 2026-12-31 | 第三轮实景验证（用户在场）：3 分钟浸泡 10800 帧 / 10794 有效 / 60.0 fps、crop PASS、e2e p99 15.6 ms FAIL（负载敏感）、内存持平；新标定后同轮 `--verify` **region hits 8/9、10.8% / 18.4%**（旧标定 6/9 / 23.9%，跨会话漂移）；运行中宿主 `--status --json` 实测 |
 | v1.1.4 | 2026-12-31 | `soak.ps1 -Replay` 离线浸泡模式（不开相机，CSV + 漂移基线 2 s，实测 800 帧 ws 53.5 → 53.6 MB）；`unwrap/expect` 非测试代码审计（28 处全部为分配失败/固定切片/互斥锁毒化/前置判空）；模型探测刷新（YuNet 1.78–2.20 ms、Face Landmarker 4.65 ms、blendshapes 0.67 ms、palm 4.74 ms、hand 1.38 ms）；Linux CI 增加 `RUSTDOCFLAGS=-D warnings cargo doc` |
 | v1.1.3 | 2026-12-31 | `eval_gaze.py --selftest`（仅 numpy：区域映射、岭回归拟合/预测与限幅、区域命中）并进 Linux CI（venv + numpy）；README 目录树与 AGENT_KICKOFF 第三轮状态更新 |

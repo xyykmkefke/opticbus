@@ -45,7 +45,22 @@
 - 内存：200 帧 HeadEye 回放峰值工作集 58.2 → 59.9 MB、私有 60.5 → 59.4 MB（噪声内，45 MB 预算不变）。
 - 文档：`VERIFICATION.md` 第 10 章、`OPTIMIZATION.md` P0-5、`models/README.md`、`AGENT_GUARDRAILS.md`、
   `README.md`、`RELEASE_NOTES.md`；工作区 `OpticBus-硬预算攻关调研报告.md` 追加实验结论。
-- 未测（沿用 v1.1.5）：实景相机、新标定 + `--verify`、3 分钟浸泡、YUY2-only 相机、合盖 / 显示器身份。
+### Verification (live, user present, 2026-12-31)
+
+- 实景相机（USB2.0 HD UVC WebCam，1280×720@60 NV12 自动曝光，默认 `OPTIC_SCHED=high`）：
+  `--frames 180` 180/180 有效（conf 1.000，crop 294.8 µs）；`--sla 120` 120/120 有效、crop 316.7 µs、
+  e2e 均值 7.89 ms / p50 7.77 ms / p99 12.06 ms、60.3 fps、**PASS**；`--sla 60 --modality guard`
+  60/60 有效、e2e 均值 0.14 ms / p99 4.41 ms、**PASS**；`--frames 60 --modality hand` 相机与 Hand 会话
+  正常加载（画面中无手，0/60 有效）。
+- **3 分钟实景浸泡**（`soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass`）：185.6 s、10800 帧、
+  **10800/10800 有效（100%）**、60.0 fps；crop 均值 178.7 µs（p99 511 µs）PASS；e2e 均值 **6.18 ms** /
+  p50 5.92 ms / **p99 10.17 ms**（< 14 ms，**PASS**；v1.1.5 同项 p99 15.6 ms FAIL）、max 16.25 ms；
+  内存 max 工作集 75.2 MB / 私有 64.7 MB、漂移 74.7 → 75.1 / 63.5 → 63.3 MB（持平）、31 线程。
+- **新标定 + 同轮 `--verify`**（9 点、戴眼镜）：54 样本 `COMMIT ok`，新标定落盘（旧 v1.1.5 标定备份在
+  `~/.capy/work/calibration_v115.bin`）；同轮 `--verify` **region hits 8/9、平均 13.4% / 最大 25.6%**
+  （唯一失手为左上 t0，垂直偏 +0.249；其余 8 点全部命中，垂直仍是物理短板）。两次运行前后
+  `--status --json` 均为 `{"running":true,"modality":"Idle",...}` 退出码 0，进程清理干净（`processes left: 0`）。
+- 未测（沿用 v1.1.5）：手部实景（本轮无手入镜）、YUY2-only 相机（设备协商 NV12）、合盖 / 显示器身份哈希。
 
 ## v1.1.5 — 2026-12-31
 

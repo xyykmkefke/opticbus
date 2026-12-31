@@ -991,8 +991,82 @@ still those of section 9 and were not re-run for this version.
 - Peak memory during the 200-frame HeadEye replay (3 runs each): v1.1.5 58.2 MB working set /
   60.5 MB private, v1.1.6 59.9 / 59.4 MB - no change within noise.
 
-### 10.4 Not verified in this pass
+### 10.4 Live items
 
-- Live camera, fresh 9-point calibration + `--verify`, 3-minute soak, YUY2-only camera, lid /
-  S0ix and monitor identity checks were not re-run; the model set and calibration math are
-  unchanged, but the v1.1.6 binaries have only been exercised offline so far.
+Run separately afterwards, with the user present: see section 11. YUY2-only camera, lid / S0ix and
+monitor identity checks were still not re-run (same constraints as section 9: the device
+negotiates NV12, closing the lid ends the session).
+
+## 11. Round-4 live verification (v1.1.6, 2026-12-31, user present)
+
+v1.1.6 release binaries (`ort 2.0.0-rc.10` + ONNX Runtime 1.22.25, default `OPTIC_SCHED=high`),
+real camera `USB2.0 HD UVC WebCam` negotiating 1280x720 @60fps NV12 with auto exposure.
+
+### 11.1 Live camera smoke and SLA
+
+- `--frames 180` (HeadEye): 6 detect / 174 landmark frames, **valid telemetry on 180/180**,
+  `conf 1.000`, crop mean 294.8 us (p99 1014 us). `OPTIC_SCHED_LOG=1` reported
+  `sched mode=high ecoqos_off=true process_prio=true thread_prio=true mmcss=true timer_1ms=true cpu=16/32 P-core sets`.
+- `--sla 120` (HeadEye): 4 detect / 116 landmark, 120/120 valid; crop mean 316.7 us (p99 1507 us);
+  e2e mean **7891.1 us**, p50 7772 us, p99 **12055 us**, max 15023 us; 60.3 fps; **verdict PASS**.
+- `--sla 60 --modality guard`: 60/60 valid, face conf 0.933; crop mean 22.4 us; e2e mean 142.6 us,
+  p99 4414 us; 60.6 fps; **verdict PASS**.
+- `--frames 60 --modality hand`: camera and Hand sessions load and run (crop mean 403.4 us); no
+  hand was in frame during this run, so 0/60 valid - the Hand telemetry path was not re-checked
+  live with a hand in this round.
+
+### 11.2 Three-minute soak (`scripts/soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass`)
+
+```
+soak finished in 185.6s exit=0 samples=37
+memory: maxWS=75.2MB maxPrivate=64.7MB maxThreads=31
+drift:  ws 74.7 -> 75.1 MB, private 63.5 -> 63.3 MB
+pipeline (HeadEye): 360 detect / 10440 landmark frames, valid telemetry on 10800/10800
+  crop      mean   178.7 us  p50    160 us  p99    511 us  max   1450 us   [PASS <= 400 us mean]
+  e2e       mean  6178.9 us  p50   5915 us  p99  10172 us  max  16245 us   [PASS mean < 10000 us, p99 < 14000 us]
+  interval  mean 16665.1 us  p50  13319 us  p99  41852 us  max  60994 us   [60.0 fps effective]
+  verdict: PASS (capture -> crop -> inference -> publish)
+```
+
+- **10800/10800 valid frames (100%)**, 60.0 fps, **e2e p99 10.17 ms < 14 ms -> PASS** (v1.1.5 round:
+  p99 15.6 ms FAIL under background load). Memory flat (ws 74.7 -> 75.1 MB, private 63.5 -> 63.3 MB,
+  max 75.2 / 64.7 MB, 31 threads).
+- Note: an earlier 10800-frame attempt was cut at 50 s because a concurrent 600-frame soak
+  invocation killed the running host (soak.ps1 stops any running optic-host in live mode); the
+  600-frame run itself passed (e2e 6.16 ms / p99 8.53 ms, 600/600 valid, ws 75.9 MB) and the clean
+  10800-frame run is the one reported above.
+
+### 11.3 Fresh calibration + in-session `--verify`
+
+- Tray host started hidden, `--status --json` before each app run:
+  `{"running":true,"modality":"Idle","lease_id":0,"pipe_status":0,"mailbox_modality":"Idle","protocol":1,"flags":[],"fps":0.00,"telemetry":null}`,
+  exit code 0. Both runs ended with `processes left: 0` (calibrate closed via `WM_CLOSE`, tray host
+  via `WM_COMMAND 2`).
+- 9-point calibration: 54 samples (6 per target, `conf=1.000`), **`COMMIT ok`**, log 582 lines,
+  54 landmark dumps; persisted to `%LOCALAPPDATA%\OpticBus\calibration.bin` (previous v1.1.5
+  calibration backed up at `~/.capy/work/calibration_v115.bin`).
+- In-session `--verify` (same session, new calibration):
+
+```
+VERIFY target=0 want=(0.10,0.10) got=(0.040,0.349) err=(-0.060,+0.249) region=0->3 hit=0 n=6
+VERIFY target=1 want=(0.50,0.10) got=(0.514,0.292) err=(+0.014,+0.192) region=1->1 hit=1 n=6
+VERIFY target=2 want=(0.90,0.10) got=(0.946,0.194) err=(+0.046,+0.094) region=2->2 hit=1 n=6
+VERIFY target=3 want=(0.10,0.50) got=(0.057,0.559) err=(-0.043,+0.059) region=3->3 hit=1 n=6
+VERIFY target=4 want=(0.50,0.50) got=(0.495,0.606) err=(-0.005,+0.106) region=4->4 hit=1 n=6
+VERIFY target=5 want=(0.90,0.50) got=(0.868,0.629) err=(-0.032,+0.129) region=5->5 hit=1 n=6
+VERIFY target=6 want=(0.10,0.90) got=(0.147,0.986) err=(+0.047,+0.086) region=6->6 hit=1 n=6
+VERIFY target=7 want=(0.50,0.90) got=(0.523,0.999) err=(+0.023,+0.099) region=7->7 hit=1 n=6
+VERIFY target=8 want=(0.90,0.90) got=(0.798,0.996) err=(-0.102,+0.096) region=8->8 hit=1 n=6
+VERIFY summary points=9 region_hits=8/9 mean_err=0.134 max_err=0.256
+```
+
+- **Region hits 8/9**, mean error **13.4%**, max **25.6%** of screen. The single miss is t0
+  (top-left): got v = 0.349 against the 1/3 boundary (vertical error +0.249); vertical remains the
+  physical weak axis (eyelid follows the iris). Within the same spread as the earlier live rounds
+  (13.7% / 19.9% / 16.6% / 9.9% / 10.8%; region 8/9, 9/9, 8/9). The gaze model and calibration
+  math are unchanged in v1.1.6; the active calibration is the fresh v1.1.6 one.
+
+### 11.4 Not done in this round
+
+- Hand with a hand in frame (live), YUY2-only camera (device negotiates NV12), lid / S0ix and
+  monitor identity hash (session constraints unchanged).

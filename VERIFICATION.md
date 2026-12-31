@@ -1338,6 +1338,12 @@ headless `--drift-clear` CLI path is covered by the host selftest round-trip (li
   **e2e mean 2551.1 / p50 2488 / p99 4327 / max 6075 us**, PASS; memory **52.6 MB WS / 35.2 MB
   private / 27 threads** (drift 50.7 → 52.6 WS, 32.3 → 34.0 private) — same ballpark as v1.1.8
   (51.3 / 32.9), no drift-path regression; WS still ~7.6 MB over the 45 MB budget, private under.
+- **Recalibration after a rest** (9-point, 54 samples → `--drift` 30 samples → `--verify` in one
+  host session): calibration samples had a healthy signal again (raw x span 0.497 rad, raw y span
+  0.201 rad; log-only fit residual 15.6%), status flags `gaze_calibrated + gaze_drift_active` (no
+  pose offset), and `--verify` scored **9/9 regions, mean 7.4% / max 14.5%** — ties the best
+  v1.1.7 result and confirms the earlier 3/9 round was signal variance, not a regression. The
+  stored calibration (v3, 174 B) is now this run.
 - Blink / eye-cover degradation test (two 18 s `--check` traces, user asked to close/cover eyes
   for ~5 s): 273 and 275 trace frames, all `valid=1 conf=1.000`, `raw` never (0,0), `uv` never
   (0.5,0.5). The classical iris detector still returns a dark-region centre with closed eyes

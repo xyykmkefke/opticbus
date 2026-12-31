@@ -60,7 +60,7 @@ Shipped as `crop_affine_yuy2_avx2` (v0.1.24), same structure as the NV12 kernel 
   direct kernel calls) and `yuy2_avx2_matches_scalar_randomized` (4 seeds x 260 cases), both
   asserting raw `f32` bit equality against `crop_affine_yuy2_scalar`.
 
-### P0-2. ORT session configuration — DONE, measured with the real models (ORT 1.20.24)
+### P0-2. ORT session configuration — DONE, measured with the real models (ORT 1.20.24, refreshed on ORT 1.22.25 in v1.1.6)
 - `ort_backend.rs` (`--features ort-backend`; the host enables it, so `optic-host` always builds
   with it) builds sessions with `with_intra_threads(4)` (`OPTIC_ORT_INTRA` overrides),
   `with_inter_threads(1)`, `with_memory_pattern(false)`, `with_parallel_execution(false)`,
@@ -98,13 +98,15 @@ Shipped as `crop_affine_yuy2_avx2` (v0.1.24), same structure as the NV12 kernel 
   `session.use_env_allocators=1`. HeadEye threads 32 -> 24; latencies YuNet 1.91 -> 1.68, Face
   Landmarker 4.84 -> 4.38, blendshapes 0.75 -> 0.63, palm 4.73 -> 4.19, hand 1.66 -> 1.27 ms;
   HeadEye landmark frame ~5.8 -> ~5.2 ms; `--sla 60` e2e 7.2 -> 5.56 ms mean, p99 11.2 -> 10.26 ms.
-- Still open: `SetThreadAffinityMask` pinning to a P-core (tested with `ProcessorAffinity = 0xFFFF`
-  on the i9-14900HX: no change); a lite landmarker (the 4.38 ms landmarker is the whole HeadEye
-  gap); the blendshape MLPMixer has ~42 M MACs so a hand-written kernel would be slower than the
-  0.63 ms ORT session.
-- Version pin: `ort = "=2.0.0-rc.9"` and `ort-sys = "=2.0.0-rc.9"` (caret resolves to rc.15 /
-  ORT 1.31, and ort-sys rc.10 does not compile with ort rc.9). Runtime needs `onnxruntime.dll`
-  1.20.x next to the exe (measured: 1.20.24 from NuGet `microsoft.ml.onnxruntime.1.20.1`).
+- Still open: a lite landmarker (the ~5 ms landmarker is the whole HeadEye gap); the blendshape
+  MLPMixer has ~32 M MACs so a hand-written kernel would be slower than the ~0.8 ms ORT session.
+  Pinning to P-cores was revisited in v1.1.6 (P0-5): the earlier `ProcessorAffinity = 0xFFFF`
+  test was wrong because the CPU sets report the P-cores as efficiency class **1** (logical
+  processors 0-15, SMT pairs) and the E-cores as class 0, so the first pin attempt landed on the
+  E-cores.
+- Version pin (v1.1.6): `ort = "=2.0.0-rc.10"` and `ort-sys = "=2.0.0-rc.10"` (caret resolves to
+  rc.15 / ORT 1.31; ort and ort-sys must match). Runtime needs `onnxruntime.dll` 1.22.x next to
+  the exe (measured: 1.22.25 from NuGet `microsoft.ml.onnxruntime.1.22.1`).
 
 ### P0-2b. int8 quantization of the Face Landmarker — TRIED AND REJECTED (v0.1.24)
 - Goal: close the 4 ms HeadEye gap by swapping fp32 weights for int8.
@@ -131,9 +133,9 @@ Shipped as `crop_affine_yuy2_avx2` (v0.1.24), same structure as the NV12 kernel 
 
 - Contention: with the desktop at 90-100% CPU (browser + background apps) the landmark-frame e2e
   rises from ~6 ms to 13-23 ms (observed in the demo status line) and `--probe-models` latencies
-  grow 2-3x. The latency budgets below assume the host is not competing for cores; pinning to
-  P-cores (`ProcessorAffinity = 0xFFFF` on the i9-14900HX) made no difference, so the budget is
-  stated for an otherwise idle machine.
+  grow 2-3x. v1.1.6 adds scheduling hardening (P0-5): under a 12-process CPU load the replay p50
+  drops 21% and p99 15% versus v1.1.5, but the budget is still stated for an otherwise idle
+  machine.
 
 ### P0-4. PnP Levenberg-Marquardt convergence threshold — DONE (v0.1.33 + v1.1.1)
 `benches/geometry_pipeline.rs` (round 3) showed the geometry stage is dominated by
@@ -161,6 +163,53 @@ per-frame geometry stage 2.0 us mean / 2.1 us p99 (was 2.34 / 2.40), worst case 
 PnP 5.2 us (was 9.1; an earlier post-change run measured 1.72 / 1.90 and 3.96). Replay output on
 the recorded NV12 and YUY2 frames is bit-identical to the pre-change run.
 
+### P0-5. Scheduling hardening + ORT 1.22 upgrade — DONE (v1.1.6)
+
+Goal: stop the e2e p99 from doubling under desktop load and pick up any runtime-side gain.
+Offline only (no camera): replay of `exp_auto.nv12` (200 frames, 1280x720) and `--probe-models 60`,
+interleaved A/B against the v1.1.5 binary (`ort 2.0.0-rc.9` + ORT 1.20.24).
+
+- `optic-host::sched` (`apply_current_thread` is the first line of `main`):
+  disable EcoQoS (`SetProcessInformation(ProcessPowerThrottling)`), `ABOVE_NORMAL_PRIORITY_CLASS`,
+  `THREAD_PRIORITY_HIGHEST` + MMCSS `Games`/`AVRT_PRIORITY_HIGH`, `timeBeginPeriod(1)`, and
+  process + thread CPU-set pinning to the highest `EfficiencyClass` (`GetSystemCpuSetInformation`:
+  on the i9-14900HX class 1 = logical 0-15 = 8 P-cores with SMT, class 0 = logical 16-31 = 16
+  E-cores). `OPTIC_SCHED=off|normal|high` (default `high`), `OPTIC_SCHED_STEPS` for bisecting,
+  `OPTIC_SCHED_LOG=1` prints the report. `SchedGuard` reverts MMCSS and the timer on drop.
+  The first version selected the **lowest** class and was 2x slower (pinned to E-cores); the
+  ctypes dump of the CPU sets (core index pairs 0,0 2,2 ... 14,14 at class 1) showed class 1 is
+  the P-core class on this machine.
+- ORT `2.0.0-rc.9` -> `2.0.0-rc.10` (ONNX Runtime 1.22.25). rc.10 API changes handled in
+  `ort_backend.rs`: `TensorRef::from_array_view` instead of `Tensor::from_array` (no input copy),
+  `ort::inputs!` returns the vec directly, `Session::run` takes `&mut self`, output shape is a
+  `Shape` (derefs to `[i64]`), `ValueType::Tensor { shape, .. }`. `with_prepacking(false)` added
+  to `build_session` (prepacking off was neutral-to-slightly-better in the probe and does not
+  change replay output).
+- Probe medians (3 interleaved runs, 60 iterations each, `OPTIC_SCHED=off`):
+  YuNet 1.97 -> **1.65 ms**, Face Landmarker 5.32 -> **5.14 ms**, blendshapes 0.81 -> 0.86 ms,
+  palm 5.13 -> 5.06 ms, hand 1.64 -> 1.55 ms.
+- Replay (interleaved, 6 reps idle / 4 reps under 12 busy Python processes):
+
+  | condition | idle p50 | idle p99 | load-12 p50 | load-12 p99 |
+  | --- | --- | --- | --- | --- |
+  | v1.1.5 binary (rc.9 + ORT 1.20.24) | 7.36 ms | 12.21 ms | 13.73 ms | 20.92 ms |
+  | v1.1.6, `OPTIC_SCHED=off` | 7.37 ms | 11.92 ms | 13.85 ms | 21.09 ms |
+  | v1.1.6, default `high` | **7.07 ms** | **11.13 ms** | **11.13 ms** | **16.22 ms** |
+
+  Second idle run (after a rebuild): old 6.16 / 10.56 ms, new-high 5.94 / 8.72 ms; under load
+  old 14.07 / 20.56 ms, new-high 11.11 / 17.51 ms. Direction is consistent: ~4% p50 / ~9-17% p99
+  idle, ~21% p50 / ~15% p99 under load. A separate bisect (`OPTIC_SCHED_STEPS`) on a noisy moment
+  ranked `cpus` alone and `prio,threadprio` best, with the full set within noise of them; all
+  steps stay on by default.
+- Replay telemetry is identical to v1.1.5 on all raw fields (`conf`, `eye_raw_mm`, `euler_deg`,
+  `gaze_rad`, `uv`, `blendshape_max`); `eye_filtered_mm` varies by 0.1 mm between runs of the
+  *same* binary because the replay feeds wall-clock timestamps into the One Euro filter.
+- Memory unchanged: peak working set during the 200-frame HeadEye replay 58.2 MB (old) vs 59.9 MB
+  (new), peak private 60.5 vs 59.4 MB - within noise, so prepacking off / ORT 1.22 do not move
+  the 45 MB budget.
+- Not changed: FaceMesh 192 landmarker swap (blocked on iris accuracy, see the workspace research
+  report), blendshape Rust kernel (32 M MACs), gaze model (stays base8 / OGCL v6 / k=0.5).
+
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 
 | Item | State | Notes |
@@ -177,6 +226,8 @@ the recorded NV12 and YUY2 frames is bit-identical to the pre-change run.
 - RSS: MF starts lazily on the first camera open and is dropped when the modality returns to
   `Idle` or the power policy stops capture. Measured idle tray host (no lease, no ORT sessions):
   12.8 MB working set / 3.5 MB private bytes / 10 threads.
+- v1.1.6 (ORT 1.22.25, prepacking off): peak working set 59.9 MB / private 59.4 MB during the
+  200-frame HeadEye replay (v1.1.5 binary: 58.2 / 60.5 MB) - no measurable change.
 - With real models the memory is dominated by ONNX Runtime, not by the host. Measured with the
   shared thread pool (v0.1.19, `--frames 24`, peak): Guard 56.0 MB working set / 39.0 MB private /
   25 threads; HeadEye 73.1 MB / 62.4 MB / 24 threads; Hand 71.2 MB / 64.7 MB / 25 threads;

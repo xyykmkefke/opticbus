@@ -1,6 +1,6 @@
 //! Optional ONNX Runtime backend (`ort-backend` feature).
 //!
-//! Wraps `ort` 2.0.0-rc.9 (ONNX Runtime 1.20.x, `load-dynamic`) behind the engine's
+//! Wraps `ort` 2.0.0-rc.10 (ONNX Runtime 1.22.x, `load-dynamic`) behind the engine's
 //! [`InferenceBackend`] trait: one session group per modality, configured for low-latency
 //! single-stream CPU inference (2 intra-op threads, 1 inter-op thread, memory pattern off,
 //! sequential execution, graph optimization level 3). Image input layout and colour order are
@@ -56,7 +56,7 @@ pub struct LoadedModel {
 
 impl LoadedModel {
     /// Run one image tensor (layout and length taken from the probed spec).
-    pub fn run_image(&self, input: &[f32]) -> Result<Vec<ModelOutput>, EngineError> {
+    pub fn run_image(&mut self, input: &[f32]) -> Result<Vec<ModelOutput>, EngineError> {
         let spec = self
             .input_spec
             .ok_or_else(|| EngineError::BackendFailure(format!("{} has no image input", self.file)))?;
@@ -76,11 +76,10 @@ impl LoadedModel {
     }
 
     /// Run an arbitrary `f32` input tensor and copy every output into owned buffers.
-    pub fn run(&self, shape: &[i64], input: &[f32]) -> Result<Vec<ModelOutput>, EngineError> {
-        let tensor = ort::value::Tensor::from_array((shape.to_vec(), input))
+    pub fn run(&mut self, shape: &[i64], input: &[f32]) -> Result<Vec<ModelOutput>, EngineError> {
+        let tensor = ort::value::TensorRef::from_array_view((shape, input))
             .map_err(|e| EngineError::BackendFailure(format!("{} input: {e}", self.file)))?;
-        let inputs = ort::inputs![self.input_name.as_str() => tensor]
-            .map_err(|e| EngineError::BackendFailure(format!("{} inputs: {e}", self.file)))?;
+        let inputs = ort::inputs![self.input_name.as_str() => tensor];
         let outputs = self
             .session
             .run(inputs)
@@ -88,7 +87,7 @@ impl LoadedModel {
         let mut out = Vec::with_capacity(self.output_names.len());
         for name in &self.output_names {
             let (dims, data) = outputs[name.as_str()]
-                .try_extract_raw_tensor::<f32>()
+                .try_extract_tensor::<f32>()
                 .map_err(|e| EngineError::BackendFailure(format!("{} output {name}: {e}", self.file)))?;
             out.push(ModelOutput {
                 name: name.clone(),
@@ -149,6 +148,7 @@ impl OrtBackend {
                 .with_memory_pattern(false)?
                 .with_parallel_execution(false)?
                 .with_intra_op_spinning(true)?
+                .with_prepacking(false)?
                 .with_config_entry("session.use_env_allocators", "1")?
                 .commit_from_file(path)
         };
@@ -169,7 +169,7 @@ impl OrtBackend {
             .ok_or_else(|| EngineError::BackendFailure(format!("{} has no inputs", entry.file)))?;
         let input_name = input.name.clone();
         let input_dims = match &input.input_type {
-            ValueType::Tensor { dimensions, .. } => dimensions.clone(),
+            ValueType::Tensor { shape, .. } => shape.to_vec(),
             other => {
                 return Err(EngineError::BackendFailure(format!(
                     "{} input is not a tensor: {other:?}",

@@ -12,13 +12,13 @@ Command: `cargo test --workspace`
 | `optic-protocol` (layout) | 3 | pass |
 | `optic-core` (pixel, filter, geometry, engine, models, vision; 63 without the feature, 64 when `ort-backend` is unified in from `optic-host`) | 64 | pass |
 | `optic-core` integration: PnP head pose vs. 5 real 1280x720 landmark recordings | 1 | pass |
-| `optic-host` lib (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline) | 61 | pass |
+| `optic-host` lib (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline, sched) | 63 | pass |
 | `optic-host` bin (`--status --json` formatting and escaping) | 3 | pass |
 | `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers, error paths, `wait_for_frame`) | 9 | pass |
 | `optic-parallax-demo` (parallax math + gaze region mapping/hysteresis) | 5 | pass |
 | `optic-gaze-calibrate` (calibration flow state machine, verify region statistics) | 7 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **159** (158 with `cargo test -p optic-core` standalone: no `ort_backend` test) | **pass** |
+| **Total** | **161** (160 with `cargo test -p optic-core` standalone: no `ort_backend` test) | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -922,3 +922,77 @@ exit code 0
 
 Both processes exited cleanly at the end of each run (calibrate window closed via `WM_CLOSE`,
 tray host via `WM_COMMAND 2`; `processes left: 0`).
+
+## 10. Offline hard-budget pass (v1.1.6, 2026-12-31, no camera)
+
+Everything in this section was measured without opening the camera (replay of the recorded NV12
+frame `exp_auto.nv12`, `--probe-models`, unit tests). Live camera / calibration / soak items are
+still those of section 9 and were not re-run for this version.
+
+### 10.1 Gates
+
+- `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --workspace`: **161 passed** (159 -> 161: two `sched` tests for mode parsing and
+  report formatting).
+- `bash scripts/check.sh`: all steps pass (tests, both benches, release host + PE network-import
+  gate, host/demo/gaze-calibrate selftests).
+
+### 10.2 Runtime upgrade: `ort 2.0.0-rc.9` -> `2.0.0-rc.10`, ONNX Runtime 1.20.24 -> 1.22.25
+
+- `onnxruntime.dll` 1.22.25 (file version) from NuGet `microsoft.ml.onnxruntime` 1.22.1
+  (`runtimes/win-x64/native/`, 12,416,032 B) placed next to `target/release/optic-host.exe`.
+- `optic-host --check-models`:
+  `onnxruntime.dll: next to optic-host.exe — version 1.22.25 (matches ort 2.0.0-rc.10)`;
+  the five ONNX files are `[ok]`.
+- rc.10 API changes in `optic-core::ort_backend` / `optic-host::pipeline`:
+  `TensorRef::from_array_view((shape, input))` (borrowed, no per-frame input copy),
+  `ort::inputs!` used directly (it now returns the input vector), `try_extract_tensor`,
+  `ValueType::Tensor { shape, .. }`, `Session::run(&mut self)` with
+  `run_image_on(&mut self.engine, ..)` so the input buffer and the session borrow disjoint fields.
+  `with_prepacking(false)` added to the session builder.
+- Replay telemetry on `exp_auto.nv12` (200 frames, HeadEye / Guard / Hand) matches the v1.1.5
+  binary on every raw field: `conf 1.000`, `eye_raw_mm [36.3, 27.3, 384.2]`,
+  `euler_deg [5.4, -7.9, -5.5]`, `gaze_rad [-0.036, -0.066]`, `uv [0.482, 0.532]`,
+  `blendshape_max 0.722`, Guard `faces 1 ... alert 1`, Hand `faces 0 hands 0`. Only
+  `eye_filtered_mm` differs by 0.1 mm, and it also differs between two runs of the same binary
+  because the replay feeds wall-clock timestamps into the One Euro filter.
+- Probe medians (3 interleaved runs of `--probe-models 60`, `OPTIC_SCHED=off`):
+
+  | model | ORT 1.20.24 (rc.9) | ORT 1.22.25 (rc.10) |
+  | --- | --- | --- |
+  | `face_detection_yunet_2026may.onnx` | 1.97 ms | **1.65 ms** |
+  | `face_landmarker_v2.onnx` | 5.32 ms | **5.14 ms** |
+  | `face_blendshapes.onnx` | 0.81 ms | 0.86 ms |
+  | `palm_detection.onnx` | 5.13 ms | 5.06 ms |
+  | `hand_landmarker.onnx` | 1.64 ms | 1.55 ms |
+
+### 10.3 Scheduling hardening (`optic-host::sched`)
+
+- CPU-set dump on the i9-14900HX (`GetSystemCpuSetInformation`, 32 sets): logical 0-15 (8 cores
+  with SMT pairs: core index 0,0 2,2 ... 14,14) have `EfficiencyClass = 1`; logical 16-31
+  (16 E-cores, no SMT) have `EfficiencyClass = 0`. The module pins to the **highest** class.
+  (An earlier build that picked the lowest class ran the replay at ~11 ms vs ~6.5 ms - pinned to
+  E-cores.)
+- `OPTIC_SCHED_LOG=1` report:
+  `sched mode=high ecoqos_off=true process_prio=true thread_prio=true mmcss=true timer_1ms=true cpu=16/32 P-core sets`.
+- Replay A/B (`--nv12 exp_auto.nv12 1280 720 200`, interleaved old/new, medians):
+
+  | condition | idle p50 | idle p99 | 12-process load p50 | 12-process load p99 |
+  | --- | --- | --- | --- | --- |
+  | v1.1.5 binary | 7.36 ms | 12.21 ms | 13.73 ms | 20.92 ms |
+  | v1.1.6, `OPTIC_SCHED=off` | 7.37 ms | 11.92 ms | 13.85 ms | 21.09 ms |
+  | v1.1.6, default (`high`) | **7.07 ms** | **11.13 ms** | **11.13 ms** | **16.22 ms** |
+
+  A second idle run: old 6.16 / 10.56 ms, new-high 5.94 / 8.72 ms; under the same load old
+  14.07 / 20.56 ms, new-high 11.11 / 17.51 ms. The machine was also carrying background load
+  during these runs (absolute numbers move by +-20% between moments; the interleaved pairs are the
+  evidence). Step bisect (`OPTIC_SCHED_STEPS`) on a noisy run ranked `cpus` and
+  `prio,threadprio` best, full set within noise.
+- Peak memory during the 200-frame HeadEye replay (3 runs each): v1.1.5 58.2 MB working set /
+  60.5 MB private, v1.1.6 59.9 / 59.4 MB - no change within noise.
+
+### 10.4 Not verified in this pass
+
+- Live camera, fresh 9-point calibration + `--verify`, 3-minute soak, YUY2-only camera, lid /
+  S0ix and monitor identity checks were not re-run; the model set and calibration math are
+  unchanged, but the v1.1.6 binaries have only been exercised offline so far.

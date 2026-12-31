@@ -197,14 +197,14 @@ fn run_probe_models(iterations: usize) -> Result<(), String> {
     let mut backend = OrtBackend::new(OrtConfig::default());
     for modality in [Modality::Guard, Modality::HeadEye, Modality::Hand] {
         println!("{modality:?}:");
-        let models = match backend.create_session(modality) {
+        let mut models = match backend.create_session(modality) {
             Ok(m) => m,
             Err(e) => {
                 println!("  unavailable: {e}");
                 continue;
             }
         };
-        for model in &models {
+        for model in &mut models {
             println!(
                 "  {} input `{}` dims {:?} outputs {:?}",
                 model.file, model.input_name, model.input_dims, model.output_names
@@ -296,13 +296,13 @@ fn run_check_models() -> Result<(), String> {
     match found {
         Some((where_, path)) => match file_version(&path) {
             Some((maj, min, build, _)) => {
-                let ok = maj == 1 && min == 20;
+                let ok = maj == 1 && min == 22;
                 println!(
                     "  {dll}: {where_} — version {maj}.{min}.{build} ({})",
                     if ok {
-                        "matches ort 2.0.0-rc.9"
+                        "matches ort 2.0.0-rc.10"
                     } else {
-                        "ort 2.0.0-rc.9 needs 1.20.x"
+                        "ort 2.0.0-rc.10 needs 1.22.x"
                     }
                 );
             }
@@ -993,6 +993,7 @@ fn run_replay(
 }
 
 fn main() {
+    let _sched = optic_host::sched::apply_current_thread();
     let args: Vec<String> = std::env::args().collect();
     for (flag, format) in [("--nv12", ReplayFormat::Nv12), ("--yuy2", ReplayFormat::Yuy2)] {
         if let Some(pos) = args.iter().position(|a| a == flag) {

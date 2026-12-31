@@ -146,6 +146,30 @@ pub struct VisionPipeline {
     pub last_error: Option<String>,
 }
 
+fn run_image_on(
+    engine: &mut Engine<OrtBackend>,
+    model_index: usize,
+    input: &[f32],
+) -> Option<Vec<ModelOutput>> {
+    let model = engine.session_mut()?.get_mut(model_index)?;
+    match model.run_image(input) {
+        Ok(out) => Some(out),
+        Err(err) => {
+            eprintln!("model {} failed: {err}", model.file);
+            None
+        }
+    }
+}
+
+fn run_tensor_on(
+    engine: &mut Engine<OrtBackend>,
+    model_index: usize,
+    shape: &[i64],
+    input: &[f32],
+) -> Option<Vec<ModelOutput>> {
+    engine.session_mut()?.get_mut(model_index)?.run(shape, input).ok()
+}
+
 impl VisionPipeline {
     pub fn new(camera: CameraModel) -> Self {
         let yunet_spec = TensorSpec::yunet_512x288();
@@ -207,21 +231,8 @@ impl VisionPipeline {
         self.engine.has_session()
     }
 
-    fn run_image(&self, model_index: usize, input: &[f32]) -> Option<Vec<ModelOutput>> {
-        let models = self.engine.session()?;
-        let model = models.get(model_index)?;
-        match model.run_image(input) {
-            Ok(out) => Some(out),
-            Err(err) => {
-                eprintln!("model {} failed: {err}", model.file);
-                None
-            }
-        }
-    }
-
-    fn run_tensor(&self, model_index: usize, shape: &[i64], input: &[f32]) -> Option<Vec<ModelOutput>> {
-        let models = self.engine.session()?;
-        models.get(model_index)?.run(shape, input).ok()
+    fn run_tensor(&mut self, model_index: usize, shape: &[i64], input: &[f32]) -> Option<Vec<ModelOutput>> {
+        run_tensor_on(&mut self.engine, model_index, shape, input)
     }
 
     /// Run YuNet on the full frame and return every NMS'd face in image pixels, best first.
@@ -242,7 +253,7 @@ impl VisionPipeline {
         ) {
             return Vec::new();
         }
-        let Some(outputs) = self.run_image(0, self.yunet_buf.as_slice()) else {
+        let Some(outputs) = run_image_on(&mut self.engine, 0, self.yunet_buf.as_slice()) else {
             return Vec::new();
         };
         let dets = decode_yunet(
@@ -288,7 +299,7 @@ impl VisionPipeline {
         ) {
             return None;
         }
-        let outputs = self.run_image(0, self.palm_buf.as_slice())?;
+        let outputs = run_image_on(&mut self.engine, 0, self.palm_buf.as_slice())?;
         let dets = decode_palm(&outputs, spec.width, PALM_SCORE_THRESHOLD, PALM_NMS_THRESHOLD);
         let best = dets.into_iter().max_by(|a, b| a.score.total_cmp(&b.score))?;
         let inv = roi.inverse_affine(spec.width, spec.height);
@@ -326,7 +337,7 @@ impl VisionPipeline {
         ) {
             return None;
         }
-        let outputs = self.run_image(1, self.face_buf.as_slice())?;
+        let outputs = run_image_on(&mut self.engine, 1, self.face_buf.as_slice())?;
         let mesh: FaceMesh = decode_face_landmarker(&outputs)?;
         if mesh.presence < FACE_PRESENCE_THRESHOLD {
             return None;
@@ -419,7 +430,7 @@ impl VisionPipeline {
         ) {
             return None;
         }
-        let outputs = self.run_image(1, self.hand_buf.as_slice())?;
+        let outputs = run_image_on(&mut self.engine, 1, self.hand_buf.as_slice())?;
         let hand = decode_hand_landmarker(&outputs)?;
         if hand.confidence < HAND_PRESENCE_THRESHOLD {
             return None;

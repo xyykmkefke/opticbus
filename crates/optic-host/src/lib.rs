@@ -10,5 +10,6 @@ pub mod lease;
 pub mod pipeline;
 pub mod power;
 pub mod power_notify;
+pub mod sched;
 pub mod sla;
 pub mod tray;

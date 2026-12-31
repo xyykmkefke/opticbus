@@ -60,7 +60,7 @@ Origin at the bound display centre, millimetres:
 
 | Item | Fact |
 | --- | --- |
-| `ort 2.0.0-rc.9` | binds ONNX Runtime **1.20**; ship `onnxruntime.dll` 1.20.x |
+| `ort 2.0.0-rc.10` | binds ONNX Runtime **1.22**; ship `onnxruntime.dll` 1.22.x (measured with 1.22.25) |
 | `face_detection_yunet_2026may.onnx` | opencv_zoo, dynamic H/W (both must be divisible by 32; host feeds 512x288), BGR `[0,255]`, 12 outputs stride 8/16/32, faces 10–300 px |
 | Face Landmarker | 478-pt model (`[1,256,256,3]` NHWC RGB) **plus** a separate blendshape MLP (`[1,146,2]` → 52) |
 | Palm / hand | `[1,192,192,3]` and `[1,224,224,3]` NHWC RGB in common conversions; world landmarks in metres |

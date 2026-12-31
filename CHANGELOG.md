@@ -2,6 +2,51 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.6 — 2026-12-31
+
+### Added
+
+- `optic-host::sched`（`crates/optic-host/src/sched.rs`，`main()` 第一行调用）：Windows 调度加固——
+  关 EcoQoS（`SetProcessInformation(ProcessPowerThrottling)`）、进程 `ABOVE_NORMAL_PRIORITY_CLASS`、
+  主线程 `THREAD_PRIORITY_HIGHEST` + MMCSS `Games`/`AVRT_PRIORITY_HIGH`、`timeBeginPeriod(1)`、
+  进程默认 CPU 集与当前线程绑到混合核的最高 `EfficiencyClass`（`GetSystemCpuSetInformation`；
+  本机 i9-14900HX：class 1 = 逻辑 0–15 = 8 个带 SMT 的 P 核，class 0 = 逻辑 16–31 = 16 个 E 核）。
+  `OPTIC_SCHED=off|normal|high`（默认 `high`）、`OPTIC_SCHED_STEPS=prio,threadprio,mmcss,cpus`
+  分步 A/B、`OPTIC_SCHED_LOG=1` 把生效项打到 stderr；`SchedGuard` drop 时还原 MMCSS 与定时器。
+  新增 2 项测试（模式解析、报告格式）。
+- `crates/optic-core/src/engine.rs`：`Engine::session_mut`（rc.10 的 `Session::run` 需要 `&mut self`）。
+
+### Changed
+
+- `ort` / `ort-sys` `=2.0.0-rc.9` → `=2.0.0-rc.10`（ONNX Runtime 1.22.x；配套 `onnxruntime.dll`
+  1.22.25，来自 NuGet `microsoft.ml.onnxruntime` 1.22.1）。`ort_backend.rs` 适配 rc.10 API：
+  `TensorRef::from_array_view((shape, input))` 替代 `Tensor::from_array`（不复制输入）、
+  `ort::inputs!` 直接使用返回值、`try_extract_tensor`、`ValueType::Tensor { shape, .. }`、
+  `Session::run(&mut self)`；`pipeline.rs` 改用 `run_image_on(&mut self.engine, ..)` 拆分借用。
+- `ort_backend.rs` 会话加 `.with_prepacking(false)`。
+- `optic-host --check-models`：DLL 版本匹配判断改为 `ort 2.0.0-rc.10` / 1.22.x
+  （本机实测 1.22.25 → `matches ort 2.0.0-rc.10`）。
+- `Cargo.toml`：`windows` 特性增加 `Win32_Media`、`Win32_System_SystemInformation`（`timeBeginPeriod`、
+  `GetSystemCpuSetInformation`）。
+
+### Verification (offline, no camera)
+
+- `cargo clippy --workspace --all-targets -- -D warnings` 0 警告；`cargo test --workspace` **161 项通过**
+  （159 → 161）；`bash scripts/check.sh` 全绿。
+- 探测（`--probe-models 60`，v1.1.5 与 v1.1.6 交错三次中位数）：YuNet 1.97 → 1.65 ms、Face Landmarker
+  5.32 → 5.14 ms、blendshape 0.81 → 0.86 ms、palm 5.13 → 5.06 ms、hand 1.64 → 1.55 ms。
+- 回放（`--nv12 exp_auto.nv12 1280 720 200`，交错 A/B，中位数）：空闲 p50 7.36 → **7.07 ms**、
+  p99 12.21 → **11.13 ms**；12 进程 CPU 负载下 p50 13.73 → **11.13 ms**、p99 20.92 → **16.22 ms**；
+  `OPTIC_SCHED=off` 的新二进制与 v1.1.5 持平（7.37 / 11.92、13.85 / 21.09），说明增益主要来自调度加固。
+  第二组独立复测同向（空闲 p99 10.56 → 8.72；负载 p50 14.07 → 11.11、p99 20.56 → 17.51）。
+- 回放遥测与 v1.1.5 在所有原始字段一致（`conf`、`eye_raw_mm`、`euler_deg`、`gaze_rad`、`uv`、
+  `blendshape_max`；HeadEye / Guard / Hand 三种模态）；`eye_filtered_mm` 的 0.1 mm 差异同一二进制
+  两次运行也会出现（回放喂墙钟时间戳给一欧元滤波）。
+- 内存：200 帧 HeadEye 回放峰值工作集 58.2 → 59.9 MB、私有 60.5 → 59.4 MB（噪声内，45 MB 预算不变）。
+- 文档：`VERIFICATION.md` 第 10 章、`OPTIMIZATION.md` P0-5、`models/README.md`、`AGENT_GUARDRAILS.md`、
+  `README.md`、`RELEASE_NOTES.md`；工作区 `OpticBus-硬预算攻关调研报告.md` 追加实验结论。
+- 未测（沿用 v1.1.5）：实景相机、新标定 + `--verify`、3 分钟浸泡、YUY2-only 相机、合盖 / 显示器身份。
+
 ## v1.1.5 — 2026-12-31
 
 ### Verification (live, user present)

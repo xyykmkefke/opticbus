@@ -20,14 +20,14 @@
 | 项目 | 内容 |
 | --- | --- |
 | 项目名 | OpticBus |
-| 版本 | v1.1.5（发布标签 `v1.1.5`；基线 `v1.0.0`） |
+| 版本 | v1.1.6（发布标签 `v1.1.6`；基线 `v1.0.0`） |
 | 仓库位置 | 工作区根目录下的 `opticbus/`（Cargo workspace 根）；计划/总结/交接/验收/复查文档与 `screenshots/` 在工作区根 |
 | 远端 | `origin` → `https://github.com/xyykmkefke/opticbus.git`（public） |
-| 状态 | M1 纯算力内核、M2 宿主 IPC 与采集、M4 客户端 SDK 与视差演示、ORT 推理全链路已完成并实测（模型与 `onnxruntime.dll` 1.20.x 需自备，不入库） |
+| 状态 | M1 纯算力内核、M2 宿主 IPC 与采集、M4 客户端 SDK 与视差演示、ORT 推理全链路已完成并实测（模型与 `onnxruntime.dll` 1.22.x 需自备，不入库） |
 | 交付形态 | Rust workspace（`optic-protocol` / `optic-core` / `optic-host` / `optic-client` / `optic-parallax-demo`）；纯本地运行，零网络符号 |
 | 平台 | Windows x86_64（`windows` 0.58）；`optic-protocol` / `optic-core` / 静态门禁可跨平台检查 |
 | 许可证 | MIT（见 `LICENSE`） |
-| 工作区文档 | 仓库内：`AGENT_KICKOFF.md`（第一轮计划与各轮状态）、`AGENT_GUARDRAILS.md`（红线与坐标系）、`VERIFICATION.md`（实测证据）、`OPTIMIZATION.md`（优化方案）；工作区根（仓库外）：`OpticBus-15小时自主工作计划.md` / `OpticBus-下一个15小时自主工作计划.md` / `OpticBus-第三个15小时自主工作计划.md` 及对应 `工作总结`、`OpticBus-交接全案-v1.1.5.md`、`OpticBus-构建验收报告.md`、`OpticBus-复查评估.md`、`screenshots/` |
+| 工作区文档 | 仓库内：`AGENT_KICKOFF.md`（第一轮计划与各轮状态）、`AGENT_GUARDRAILS.md`（红线与坐标系）、`VERIFICATION.md`（实测证据）、`OPTIMIZATION.md`（优化方案）；工作区根（仓库外）：`OpticBus-15小时自主工作计划.md` / `OpticBus-下一个15小时自主工作计划.md` / `OpticBus-第三个15小时自主工作计划.md` 及对应 `工作总结`、`OpticBus-交接全案-v1.1.5.md`、`OpticBus-构建验收报告.md`、`OpticBus-复查评估.md`、`OpticBus-硬预算攻关调研报告.md`、`screenshots/` |
 
 ## 交付物
 
@@ -66,7 +66,7 @@
 | --- | --- |
 | 运行形态 | 纯计算静态库 `optic-core` + 单实例系统托盘宿主 `optic-host.exe` |
 | 模态并发 | 严格互斥模态槽（`Idle` / `Guard` / `HeadEye` / `Hand`），切换先 Drop 旧会话再建新会话 |
-| 推理后端 | ONNX Runtime 纯 CPU（AVX2 + 绑核），`ort 2.0.0-rc.9` → 需 `onnxruntime.dll` 1.20.x |
+| 推理后端 | ONNX Runtime 纯 CPU（AVX2 + 绑核 + 调度加固），`ort 2.0.0-rc.10` → 需 `onnxruntime.dll` 1.22.x |
 | 视线与防窥 | 主操作者复用 Face Landmarker 虹膜 + 岭回归校准；背景防窥用 YuNet 5 锚点 |
 | 跨进程通信 | 命名共享内存 4 槽 Seqlock（`Local\OpticBus_Telemetry_v1`）+ 消息模式命名管道租约仲裁（`\\.\pipe\OpticBus_Control_v1`） |
 | 安全边界 | DACL `D:(A;;GA;;;OW)(A;;GA;;;SY)` + 强制标签 `S:(ML;;NWNR;;;ME)`；管道客户端身份取自 `GetNamedPipeClientProcessId` |
@@ -77,7 +77,7 @@
 ```mermaid
 flowchart LR
     CAM["UVC 相机<br/>MF 1280x720 NV12 / YUY2"] --> CROP["optic-core::pixel<br/>AVX2 仿射裁剪 + BT.601"]
-    CROP --> ORT["optic-core::ort_backend<br/>ORT 1.20 纯 CPU · 4 intra<br/>YuNet / Face Landmarker / blendshapes / palm / hand"]
+    CROP --> ORT["optic-core::ort_backend<br/>ORT 1.22 纯 CPU · 4 intra<br/>YuNet / Face Landmarker / blendshapes / palm / hand"]
     ORT --> DEC["optic-core::vision<br/>纯函数解码器"]
     DEC --> GEO["optic-core::geometry<br/>IPD 反投影 · 6-DoF PnP 头姿 · 视线角<br/>8 特征岭回归校准"]
     GEO --> FIL["optic-core::filter<br/>一欧元滤波"]
@@ -141,7 +141,7 @@ lease.release();                                       // 也可等 Drop
 ## 快速开始
 
 ```bash
-# 1. 全量测试（159 项）
+# 1. 全量测试（161 项）
 cargo test --workspace
 
 # 2. 像素管线基准（release）
@@ -160,6 +160,8 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1          # 卸载
 # 4. 模型资产与推理探测（模型不入库，见 models/README.md）
 target/release/optic-host.exe --check-models
 target/release/optic-host.exe --probe-models 60
+# 调度加固（默认 high）：OPTIC_SCHED=off|normal|high，OPTIC_SCHED_LOG=1 打印生效项，
+# OPTIC_SCHED_STEPS=prio,threadprio,mmcss,cpus 只跑其中几步（用于 A/B）
 
 # 5. 真实摄像头采集 N 帧（NV12 720p60 + 曝光封顶 + 裁剪 + ONNX 推理）；--modality head|guard|hand
 target/release/optic-host.exe --frames 120
@@ -192,14 +194,14 @@ cargo run -p optic-client --example minimal_client
 bash scripts/check.sh
 ```
 
-模型资产（不入库）：按 `models/README.md` 把 5 个 ONNX 文件放入 `models/`、把 `onnxruntime.dll` 1.20.x 放到 `optic-host.exe` 同目录，然后用 `optic-host --check-models` 核对（注意 Windows 11 自带的 `System32\onnxruntime.dll` 是 1.17，不匹配 `ort 2.0.0-rc.9`）。模型缺失时宿主仍可启动：遥测照常发布，只是 `faces[0].valid = 0`。
+模型资产（不入库）：按 `models/README.md` 把 5 个 ONNX 文件放入 `models/`、把 `onnxruntime.dll` 1.22.x 放到 `optic-host.exe` 同目录，然后用 `optic-host --check-models` 核对（注意 Windows 11 自带的 `System32\onnxruntime.dll` 是 1.17，不匹配 `ort 2.0.0-rc.10`）。模型缺失时宿主仍可启动：遥测照常发布，只是 `faces[0].valid = 0`。
 
 ## 验收记录
 
-- `cargo test --workspace`：**136 项通过**（protocol 3、core 54 + PnP 真实关键点回归 1、host 57、client 5、demo 5、gaze-calibrate 5、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 55 项，共 137）。
+- `cargo test --workspace`：**161 项通过**（protocol 3、core 64 + PnP 真实关键点回归 1、host 63 + bin 3、client 9、demo 5、gaze-calibrate 7、audit 6）；`cargo test -p optic-core --features ort-backend` 额外跑 ORT 后端测试（core 64 项）。`cargo clippy --workspace --all-targets -- -D warnings` 0 警告。
 - 注视标定实测（1280×720 笔记本摄像头、戴眼镜、`--verify` 9 点，四轮有效）：平均误差 **13.7% / 19.9% / 16.6% / 9.9%** 屏幕（最大 22.8% / 30.6% / 32.4% / 23.1%），最终 k=0.5 世界注视模型 **9.9%**；模型为 8 特征世界注视（眼内角 + 0.5×头姿，blink/squint/brow 通道，`OGCL` v6），离线留一目标 CV 9.8–15.8%。垂直是物理短板（虹膜垂直信号被眼睑跟随压扁，轮间幅度差 20–30%），结论是“屏幕区域级”可用，未达指针级，详见 VERIFICATION 5d。
 - 真实 Windows API 覆盖：`CreateFileMappingW` / `MapViewOfFile` 2 万帧并发无撕裂、消息模式命名管道双客户端抢占、`GetNamedPipeClientProcessId` 身份校验、`MFStartup` + `MFEnumDeviceSources`、真实子进程退出后租约自动回收。
-- 真实模型推理（ORT 1.20.24 + 5 个 ONNX，`--probe-models 60`）：YuNet 512×288 1.91 ms、Face Landmarker 256×256 4.84 ms、blendshape 0.75 ms、palm 192×192 4.73 ms、hand landmarker 224×224 1.66 ms；HeadEye 单帧约 5.8 ms（**超 4 ms 目标**），Hand 检测帧 4.7 ms / 关键点帧 1.7 ms（< 8 ms）。
+- 真实模型推理（ORT 1.22.25 + 5 个 ONNX，`--probe-models 60`，三次交错中位数）：YuNet 512×288 1.65 ms、Face Landmarker 256×256 5.14 ms、blendshape 0.86 ms、palm 192×192 5.06 ms、hand landmarker 224×224 1.55 ms；HeadEye 关键点帧约 6.2 ms（**仍超 4 ms 目标**），Hand 检测帧 5.1 ms / 关键点帧 1.6 ms（< 8 ms）。离线回放（`exp_auto.nv12` 200 帧）e2e p50 7.07 ms / p99 11.13 ms（v1.1.5：7.36 / 12.21）；12 进程 CPU 负载下 p50 11.13 ms / p99 16.22 ms（v1.1.5：13.73 / 20.92）。
 - 真实摄像头：`USB2.0 HD UVC WebCam`，协商 `1280x720 @60fps NV12`；默认设备自动曝光（手动 `-6` 时画面平均亮度 Y=20，自动曝光 Y=80 且仍 60.3 fps）；人脸入镜 `--frames 180` 180/180 帧有效遥测；`--sla 120`（含关键点帧）crop 206.9 µs / e2e 7203 µs 均值（p99 11215 µs）/ 60.3 fps，verdict PASS。
 - 托盘宿主：空闲工作集 12.8 MB / 私有 3.5 MB；加载 HeadEye 三会话 + 相机时 70.3 MB / 58.8 MB / 34 线程；`OpticBusTrayWindow` 存在，`WM_COMMAND` 退出命令使宿主干净退出。
 - PE 门禁：`target/release/optic-host.exe` 导入表无 `WS2_32.DLL` / `WINHTTP.DLL` / `WININET.DLL` / `WSOCK32.DLL`。
@@ -245,11 +247,11 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 
 ## 已知限制
 
-- 模型与运行时**不入库**：`models/*.onnx` 与 `onnxruntime.dll` 1.20.x 需按 `models/README.md` 自备（缺失时宿主仍能跑，只发布空遥测）。
-- 推理性能：HeadEye 单帧约 5.2 ms（Face Landmarker 4.38 ms + blendshape 0.63 ms + 裁剪），**超出 4 ms 目标**——共享 ORT 线程池后 intra 4/6/8 都卡在 4.4 ms 左右，要进 4 ms 只能换更小的地标模型或上 iGPU EP；Hand 检测帧 4.2 ms、关键点帧 1.3 ms（< 8 ms）。Guard（YuNet）1.7 ms。`--sla 60` 实测 e2e 5.56 ms 均值 / p99 10.26 ms，60/60 有效帧，PASS。
+- 模型与运行时**不入库**：`models/*.onnx` 与 `onnxruntime.dll` 1.22.x 需按 `models/README.md` 自备（缺失时宿主仍能跑，只发布空遥测）。
+- 推理性能：HeadEye 关键点帧约 6.2 ms（Face Landmarker 5.14 ms + blendshape 0.86 ms + 裁剪；探测机负载不同时 Face Landmarker 4.4–5.3 ms 波动），**超出 4 ms 目标**——调研过 int8 量化（更慢）、FaceMesh 192 小地标（快 2–3 倍，但 468 点模型没有虹膜输出，需另配虹膜方案，尚未在实景验证）、Rust 重写 blendshape（32 M MACs，不划算），见 `OpticBus-硬预算攻关调研报告.md`；Hand 检测帧 5.1 ms、关键点帧 1.6 ms（< 8 ms）。Guard（YuNet）1.65 ms。
 - 内存：HeadEye 三会话 + 相机时工作集 73.1 MB / 私有 62.4 MB（线程 24），Guard 56.0 / 39.0 MB；只加载模型不开相机（`--probe-models 5`）峰值就 47.7 / 47.4 MB，因此 **45 MB 草图预算在 ONNX Runtime CPU 下不可达**（宿主本体空闲 12.8 MB / 3.5 MB）。
 - 手部链路（palm → hand landmarker）实景双向验证：右手 `right 1 conf 0.537 score 0.949`；左手 `right 0 conf 0.992 score 0.016`、180/180 帧有效，21 点骨架与画面吻合。手快速移动或离开画面时检出会间歇，阈值保持 0.5。
-- 推理时延在桌面 CPU 占用 90–100% 时会涨到 2–3 倍（演示窗状态行实测关键点帧 e2e 13–23 ms），14 ms p99 预算只在机器空闲时成立。
+- 推理时延在桌面 CPU 占用 90–100% 时会明显上升（演示窗状态行实测关键点帧 e2e 13–23 ms）。v1.1.6 的调度加固（关 EcoQoS、ABOVE_NORMAL、MMCSS Games、1 ms 定时器、绑到最高 EfficiencyClass 的 P 核；`OPTIC_SCHED` 可关）在 12 进程 CPU 负载下把离线回放 p50 降 21% / p99 降 15%（11.13 / 16.22 ms，v1.1.5 为 13.73 / 20.92），空闲时 p99 降 9–17%；但 14 ms p99 预算在重负载下仍不保证成立。
 - 托盘图标、右键菜单与退出路径已在真实桌面验证；图标外观与菜单点击未由人工目视确认。
 - 9 点屏幕标定已由真人实景走过四轮（标定 + `--verify`，戴眼镜）：平均误差 13.7% / 19.9% / 16.6% / 9.9%，第三轮新标定同轮 `--verify` 为 **10.8% / 最大 18.4% / 区域命中 8/9**（旧标定跨会话 23.9% / 6/9），详见 VERIFICATION 5d 与 §9；精度受传感器限制（普通 720p 摄像头 + 眼镜），是“屏幕区域级”而非指针级。标定键为 `device_key(摄像头名, 主显示器接口路径哈希)`，显示器探测在本机代理会话里返回 None（键退化为摄像头名）。
 - 演示窗已通过真实桌面截图验证：透明分层窗口、3 层卡片绘制与实时帧计数；接入 ORT 后层偏移随头部移动（`layer0 (-16.7,-17.5) → (7.7,21.1) px`）。
@@ -259,6 +261,7 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
+| v1.1.6 | 2026-12-31 | 硬预算离线攻关：`ort` rc.10 + ONNX Runtime 1.22.25（YuNet 1.97→1.65 ms、Face Landmarker 5.32→5.14 ms、palm 5.13→5.06、hand 1.64→1.55）；新增 `optic-host::sched` 调度加固（EcoQoS off / ABOVE_NORMAL / HIGHEST / MMCSS Games / 1 ms 定时器 / P 核 CPU 集，`OPTIC_SCHED` 可关）→ 12 进程负载回放 p50 13.73→11.13 ms、p99 20.92→16.22 ms，空闲 p50 7.36→7.07、p99 12.21→11.13；`with_prepacking(false)`；回放遥测与 v1.1.5 一致（`eye_filtered_mm` 仅 ±0.1 mm 计时抖动）；测试 159→161；内存不变（仍 > 45 MB）；实景项未重跑 |
 | v1.1.5 | 2026-12-31 | 第三轮实景验证（用户在场）：3 分钟浸泡 10800 帧 / 10794 有效 / 60.0 fps、crop PASS、e2e p99 15.6 ms FAIL（负载敏感）、内存持平；新标定后同轮 `--verify` **region hits 8/9、10.8% / 18.4%**（旧标定 6/9 / 23.9%，跨会话漂移）；运行中宿主 `--status --json` 实测 |
 | v1.1.4 | 2026-12-31 | `soak.ps1 -Replay` 离线浸泡模式（不开相机，CSV + 漂移基线 2 s，实测 800 帧 ws 53.5 → 53.6 MB）；`unwrap/expect` 非测试代码审计（28 处全部为分配失败/固定切片/互斥锁毒化/前置判空）；模型探测刷新（YuNet 1.78–2.20 ms、Face Landmarker 4.65 ms、blendshapes 0.67 ms、palm 4.74 ms、hand 1.38 ms）；Linux CI 增加 `RUSTDOCFLAGS=-D warnings cargo doc` |
 | v1.1.3 | 2026-12-31 | `eval_gaze.py --selftest`（仅 numpy：区域映射、岭回归拟合/预测与限幅、区域命中）并进 Linux CI（venv + numpy）；README 目录树与 AGENT_KICKOFF 第三轮状态更新 |

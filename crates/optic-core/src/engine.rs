@@ -224,6 +224,10 @@ impl<B: InferenceBackend> Engine<B> {
         self.session.as_ref().map(|(_, s)| s)
     }
 
+    pub fn session_mut(&mut self) -> Option<&mut B::Session> {
+        self.session.as_mut().map(|(_, s)| s)
+    }
+
     pub fn events(&self) -> &[EngineEvent] {
         &self.events
     }

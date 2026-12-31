@@ -1011,9 +1011,13 @@ real camera `USB2.0 HD UVC WebCam` negotiating 1280x720 @60fps NV12 with auto ex
   e2e mean **7891.1 us**, p50 7772 us, p99 **12055 us**, max 15023 us; 60.3 fps; **verdict PASS**.
 - `--sla 60 --modality guard`: 60/60 valid, face conf 0.933; crop mean 22.4 us; e2e mean 142.6 us,
   p99 4414 us; 60.6 fps; **verdict PASS**.
-- `--frames 60 --modality hand`: camera and Hand sessions load and run (crop mean 403.4 us); no
-  hand was in frame during this run, so 0/60 valid - the Hand telemetry path was not re-checked
-  live with a hand in this round.
+- Hand live (user present, `--frames 180 --modality hand`, run twice):
+  - left hand raised: 140 detect / 40 landmark frames, **42/180 valid** telemetry,
+    `right 0 conf 0.979 handedness_score 0.282`, crop mean 261.1 us;
+  - right hand raised: 54 detect / 126 landmark frames, **131/180 valid** telemetry,
+    `right 1 conf 0.995 handedness_score 0.948`, crop mean 212.3 us.
+  Both handedness directions correct; `wrist_rel_mm` is `[0, 0, 0]` by construction (the wrist is
+  the origin of the wrist-relative joint coordinates).
 
 ### 11.2 Three-minute soak (`scripts/soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass`)
 
@@ -1068,5 +1072,5 @@ VERIFY summary points=9 region_hits=8/9 mean_err=0.134 max_err=0.256
 
 ### 11.4 Not done in this round
 
-- Hand with a hand in frame (live), YUY2-only camera (device negotiates NV12), lid / S0ix and
-  monitor identity hash (session constraints unchanged).
+- YUY2-only camera (device negotiates NV12), lid / S0ix and monitor identity hash (session
+  constraints unchanged).

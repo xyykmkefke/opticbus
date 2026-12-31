@@ -277,8 +277,8 @@ Goal: make screen-region gaze reliable across sessions/postures after the v1.1.8
   `x' = gx * x + ox`, `y' = gy * y + oy` (least squares, needs >= 5 confident finite samples,
   >= 0.25 predicted span per axis, gain in [0.5, 2.5]; clamped to [0, 1] after the correction).
   `GazeMapping` = base calibration (`predict_unclamped`) -> drift -> clamp. Memory-only in the host
-  (not persisted); reset on commit / clear calibration, clear drift, or device-key change; the
-  stored `OGCL` calibration is never rewritten. Protocol `CommitGazeDrift = 9` /
+  in v1.1.9 (v1.1.10 adds a 30-min persisted `drift.bin`, see P0-9); reset on commit / clear
+  calibration, clear drift, or device-key change; the stored `OGCL` calibration is never rewritten. Protocol `CommitGazeDrift = 9` /
   `ClearGazeDrift = 10` (frozen layouts unchanged), flags `GAZE_DRIFT_ACTIVE = 1<<4`,
   `GAZE_POSE_OFFSET = 1<<5` (live vs stored reference posture: yaw 3 deg / pitch 2.5 deg /
   roll 4 deg / eye distance 12%). `optic-gaze-calibrate --drift` = 5-point corners+centre x6
@@ -308,6 +308,49 @@ Goal: make screen-region gaze reliable across sessions/postures after the v1.1.8
   during the 65 s capture); the same session's 5-point `--drift` then restored **9/9, 8.5% /
   23.9%** - the key proof that A rescues a misaligned calibration. `--dense` stays an optional
   experimental mode; default remains 9-point. Tests 166 -> 174; clippy 0; `check.sh` green.
+
+### P0-9. 45 MB working set: capture path AVP off + drift persistence + tray (v1.1.10)
+
+Goal: close the remaining ~6 MB working-set gap on the live capture path, finish drift
+persistence / tray entry points, and check high-res iris estimators offline.
+
+- **Capture path (shipped, default AVP off).** `MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING`
+  is no longer set by default; `CameraSession::open` tries AVP off and falls back to on if the
+  open fails. `OPTIC_MF_AVP` forces either mode; `OPTIC_MF_SUBTYPE=nv12|yuy2|mjpg` restricts the
+  device subtype for diagnostics.
+- **Live A/B (`--sla 120`, same camera).** AVP on: 50.6–50.7 MB WS / 32.0–32.1 MB private /
+  23–25 threads / 67 modules, e2e 3154.2 / 5029 us, interval 16510 us (60.6 fps timestamps).
+  AVP off: **42.2–42.3 MB WS / 26.5–26.6 MB private / 19 threads / 58 modules**, e2e 3087.6 /
+  4947 us, interval 33321 us (30.0 fps). Default AVP-off re-run: e2e **2849.4 / 4741 us** PASS,
+  crop 114.9 / 415 us, 120/120 valid. Removed 9 modules (D3D10Warp 5.97 MB, d3d11 2.49 MB,
+  msvproc 1.62 MB, dxgi 1.32 MB, uxtheme 0.70 MB, directxdatabasehelper 0.39 MB, powrprof
+  0.39 MB, dxcore 0.30 MB, UMPDC 0.09 MB; 13.25 MB image total).
+- **Why 60 fps was not lost (duplicate-frame finding).** With AVP on, MF's video processor emits
+  60 fps timestamps but every second frame is byte-identical to the previous one (180 frames:
+  90/179 luma diff < 0.05, rest >= 5; uniform 16667 us timestamps). With AVP off the sensor's
+  real 30 fps stream arrives with 0/179 duplicates (luma diff ~3.6). NV12 / YUY2 and manual
+  exposure -6 behave the same; MJPG without AVP does not decode (0 valid frames). Unique
+  information rate is 30 fps either way, so AVP off halves inference work, lowers e2e and meets
+  the 45 MB WS budget; `OPTIC_MF_AVP=1` restores the old 60 Hz timestamp stream at ~50.6 MB.
+- **Drift persistence (shipped).** `drift.bin` next to `calibration.bin`: 46 B record (`OGDR`
+  v1, key u64, calibration fingerprint u32, x/y gains+offsets f32, unix secs u64, CRC32),
+  30-min TTL, fingerprint-bound, gain range [0.5, 2.5], `OPTIC_DRIFT_PERSIST=0` opt-out.
+  Live: commit -> 46 B file; host restart -> status flags `gaze_calibrated + gaze_drift_active`
+  and trace flags 0x18 / 0x38; tray `CMD_DRIFT_CLEAR` deletes the file.
+- **Tray calibrate menu (shipped).** `重新标定（9 点）` / `漂移校正（5 点）` / `清除漂移校正`
+  spawn the sibling `optic-gaze-calibrate.exe` with no args / `--drift` / `--drift-clear`.
+- **Iris estimator offline evaluation (no code change).** 14 estimators over 2x108 labelled
+  frames with >= 1.0 s settle (32 frames/run): baseline dark centroid best or tied (LOTO r1
+  13.8% / 27.6% 7/9, LOTO r2 9.9% / 13.9% 9/9, r1->r2 16.2% / 27.5% 8/9, r2->r1 30.5% / 42.2%
+  3/9); gradient variants 15–78%; no settle filter (90 frames/run) degrades everything to
+  15–45%. Keep the classical dark centroid.
+- **Soak (10800 frames, default AVP off):** 400.9 s, **10768/10800 valid (99.70%)**, crop 89.2 /
+  348 us, **e2e mean 2377.6 / p99 3938 us PASS**, interval mean 36685.8 us (27.3 fps effective),
+  **peak 44.2 MB WS / 28.5 MB private / 20 threads** (drift 42.7 -> 43.0 WS, 27.0 -> 27.2
+  private). Final `--sla 120`: e2e **2404.2 / 3751 us** PASS.
+- **Result:** working set **42.3–44.2 MB < 45 MB budget** in the default configuration; private
+  26.5–28.5 MB; HeadEye / e2e gates PASS at 30 unique fps; Windows.Media.dll (6.92 MB) camera
+  privacy / FrameServer stack remains loaded live and is outside AVP's reach. Tests 174 -> 178.
 
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 

@@ -95,9 +95,17 @@ Origin at the bound display centre, millimetres:
 - **Session drift correction (v1.1.9).** `GazeMapping` = base calibration `predict_unclamped` ->
   `DriftCorrection::apply` -> clamp [0,1]. `DriftCorrection` is per-axis stretch + offset
   (`x' = gain * x + offset`, 4 parameters), fitted by least squares only with >= 5 finite confident
-  samples, >= 0.25 predicted span on each axis, gain in [0.5, 2.5] (`DriftError` otherwise). It lives
-  in host memory only, never rewrites the stored calibration, and resets to identity on calibration
-  commit/clear, drift clear, or device-key change. Control ops `CommitGazeDrift = 9` and
+  samples, >= 0.25 predicted span on each axis, gain in [0.5, 2.5] (`DriftError` otherwise). It
+  never rewrites the stored calibration and resets to identity on calibration commit/clear, drift
+  clear, or device-key change. Since v1.1.10 the drift is also persisted in a separate 46-byte
+  `drift.bin` next to `calibration.bin`: magic `OGDR`, version u16 = 1, device key u64, calibration
+  fingerprint u32 (CRC32 of the `OGCL` payload **without** its trailing CRC; hashing the full record
+  always gives 0x2144df1c), drift x/y (2 f32 each), saved unix seconds u64, CRC32 u32; TTL 1800 s,
+  stale / fingerprint-mismatched / non-finite / gain-out-of-range records are ignored, `commit` /
+  `clear` / `clear_drift` delete the file, `commit_drift` writes it, and
+  `OPTIC_DRIFT_PERSIST=0|off|false|disable` restores memory-only behavior. Use
+  `GetSystemTimeAsFileTime` for timestamps (the static audit bans the literal
+  `SystemTime::now` token even in comments). Control ops `CommitGazeDrift = 9` and
   `ClearGazeDrift = 10` were appended without changing the frozen request/response layouts
   (`PROTOCOL_VERSION` stays 1); status flags `GAZE_DRIFT_ACTIVE = 1<<4` and
   `GAZE_POSE_OFFSET = 1<<5` (pose/distance thresholds 3 deg yaw / 2.5 deg pitch / 4 deg roll /
@@ -142,3 +150,25 @@ Origin at the bound display centre, millimetres:
 - **`--status --json` is hand-written JSON.** Single line, no serde, non-finite floats written as
   `0.0`, strings escaped by `json_escape`; `{"running":false}` (+ `"error"`) with exit code 1 when
   no host answered.
+
+## 9. Round-4 rules (verified 2026-12-31)
+
+- **Capture AVP is off by default (v1.1.10).** `CameraSession::open` tries Media Foundation
+  advanced video processing off first and falls back to on only if the open fails;
+  `OPTIC_MF_AVP=1|on|true` forces AVP on, `0|off|false|disable` forces it off (no fallback).
+  With AVP on this camera's 60 fps timestamps are frame-duplicated 30 fps (every second frame is
+  byte-identical; 90/179 identical pairs), and the video processor loads D3D10Warp / d3d11 / dxgi /
+  msvproc (~13.25 MB image, WS 50.6 MB). With AVP off the sensor's real 30 unique fps arrives,
+  WS drops to ~42.3 MB, private to ~26.5 MB, e2e improves, and CPU roughly halves. Never claim
+  60 fps from `MF_MT_FRAME_RATE` alone; check unique frames or the `--sla` interval line.
+  `OPTIC_MF_SUBTYPE=nv12|yuy2|mjpg` restricts negotiation to one subtype for diagnostics.
+- **Tray calibrate menu (v1.1.10).** `CMD_CALIB = 3` / `CMD_DRIFT = 4` / `CMD_DRIFT_CLEAR = 5`
+  spawn the sibling `optic-gaze-calibrate.exe` with `[]` / `["--drift"]` / `["--drift-clear"]`;
+  keep `calibrate_args_for` and `calibrate_exe_path` covered by tests, and keep `显示状态` /
+  `退出 OpticBus` working.
+- **Classical iris estimator stays (v1.1.10).** A 14-estimator offline comparison (dark centroid
+  baseline vs row bands, dark fractions, column bands, Daugman gradient rings and hybrids) on
+  2x108 labelled frames with >= 1.0 s settle found the baseline best or tied; gradient variants
+  were 15–78% and unstable. Do not swap the dark-centroid estimator without beating it on both
+  LOTO runs and cross-session directions.
+

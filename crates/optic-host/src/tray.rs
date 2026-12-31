@@ -27,6 +27,9 @@ pub const WM_TRAY: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
 const CMD_STATUS: usize = 1;
 const CMD_EXIT: usize = 2;
+const CMD_CALIB: usize = 3;
+const CMD_DRIFT: usize = 4;
+const CMD_DRIFT_CLEAR: usize = 5;
 const TIP_LEN: usize = 128;
 
 static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -57,12 +60,45 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
+/// The calibrator sibling of the running host executable.
+pub fn calibrate_exe_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("optic-gaze-calibrate.exe"))
+}
+
+/// Spawn the fullscreen calibrator with the given mode flags (e.g. `--drift`).
+pub fn launch_calibrate(args: &[&str]) -> Result<(), String> {
+    let exe = calibrate_exe_path().ok_or_else(|| "cannot locate the host executable".to_string())?;
+    std::process::Command::new(&exe)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot start {}: {e}", exe.display()))
+}
+
+/// Calibrator arguments for a tray menu command id.
+fn calibrate_args_for(cmd: usize) -> Option<&'static [&'static str]> {
+    match cmd {
+        CMD_CALIB => Some(&[]),
+        CMD_DRIFT => Some(&["--drift"]),
+        CMD_DRIFT_CLEAR => Some(&["--drift-clear"]),
+        _ => None,
+    }
+}
+
 unsafe fn show_context_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
+    let calib: Vec<u16> = "重新标定（9 点）\0".encode_utf16().collect();
+    let drift: Vec<u16> = "漂移校正（5 点）\0".encode_utf16().collect();
+    let drift_clear: Vec<u16> = "清除漂移校正\0".encode_utf16().collect();
     let status: Vec<u16> = "显示状态\0".encode_utf16().collect();
     let exit: Vec<u16> = "退出 OpticBus\0".encode_utf16().collect();
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CALIB, PCWSTR(calib.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_DRIFT, PCWSTR(drift.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_DRIFT_CLEAR, PCWSTR(drift_clear.as_ptr()));
+    let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_STATUS, PCWSTR(status.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit.as_ptr()));
     let mut pt = POINT::default();
@@ -115,6 +151,10 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 CMD_STATUS => status_balloon(hwnd),
+                cmd if calibrate_args_for(cmd).is_some() => {
+                    let args = calibrate_args_for(cmd).unwrap_or(&[]);
+                    let _ = launch_calibrate(args);
+                }
                 CMD_EXIT => {
                     if let Some(stop) = STOP_FLAG.get() {
                         stop.store(true, Ordering::Relaxed);
@@ -293,6 +333,17 @@ mod tests {
         assert_eq!(b[TIP_LEN - 1], 0);
         let end = b.iter().position(|&w| w == 0).unwrap();
         assert!(String::from_utf16(&b[..end]).is_ok());
+    }
+
+    #[test]
+    fn tray_calibrate_commands_map_to_mode_flags() {
+        assert_eq!(calibrate_args_for(CMD_CALIB), Some(&[][..]));
+        assert_eq!(calibrate_args_for(CMD_DRIFT), Some(&["--drift"][..]));
+        assert_eq!(calibrate_args_for(CMD_DRIFT_CLEAR), Some(&["--drift-clear"][..]));
+        assert_eq!(calibrate_args_for(CMD_STATUS), None);
+        assert_eq!(calibrate_args_for(CMD_EXIT), None);
+        let exe = calibrate_exe_path().expect("host exe path");
+        assert_eq!(exe.file_name().and_then(|n| n.to_str()), Some("optic-gaze-calibrate.exe"));
     }
 
     #[test]

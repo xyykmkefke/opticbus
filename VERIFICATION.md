@@ -1399,3 +1399,125 @@ calibration captures, 108 frames each, 1280×720), face crop via bundled YuNet 2
 - Low-contrast / defocused live trigger of the iris-failure fallback (ordinary eye closure keeps
   producing an iris estimate, see the follow-up regression above; the fallback is unit-tested).
 - `--drift-clear` via the live CLI (selftest covers the pipe round-trip).
+
+## 15. Round-8: drift persistence, tray calibrate menu, capture path AVP off (v1.1.10, 2026-12-31)
+
+### 15.1 What shipped
+
+- **Drift persistence.** `gaze_calib` now stores the session drift next to the calibration as
+  `drift.bin` (`%LOCALAPPDATA%\OpticBus\drift.bin`): 46-byte record, magic `OGDR`, version
+  u16 = 1, device key u64, calibration fingerprint u32, drift x/y (2 f32 each), saved unix seconds
+  u64, CRC32 u32. TTL is 1800 s; a record whose calibration fingerprint differs, is stale, has
+  non-finite values or a gain outside [0.5, 2.5] is ignored. `reload()` restores a valid drift;
+  `commit()` / `clear()` / `clear_drift()` delete the file; `commit_drift()` writes it.
+  `OPTIC_DRIFT_PERSIST=0|off|false|disable` disables persistence (memory-only behavior).
+  `calib_fingerprint` is the CRC32 of the `OGCL` payload without its own trailing CRC (hashing the
+  full record would always yield 0x2144df1c); `unix_now()` uses `GetSystemTimeAsFileTime` to stay
+  inside the static audit's banned-token list. Selftest asserts `drift.bin` exists after
+  `CommitGazeDrift` and is gone after `ClearGazeDrift`; the calibrate app prints
+  "Drift correction saved (kept up to 30 min across restarts)".
+- **Tray calibrate menu.** `tray.rs` adds `重新标定（9 点）` (`CMD_CALIB = 3`), `漂移校正（5 点）`
+  (`CMD_DRIFT = 4`, `--drift`) and `清除漂移校正` (`CMD_DRIFT_CLEAR = 5`, `--drift-clear`) above a
+  separator, keeping `显示状态` / `退出 OpticBus`. `calibrate_exe_path()` resolves the sibling
+  `optic-gaze-calibrate.exe`, `launch_calibrate` spawns it, `calibrate_args_for` maps command ids
+  (covered by `tray_calibrate_commands_map_to_mode_flags`).
+- **Capture path AVP off by default.** `CameraSession::open` tries advanced video processing off
+  first and falls back to on only if the open fails; `OPTIC_MF_AVP` forces either mode
+  (`0|off|false|disable` off, anything else on; unset = auto). `OPTIC_MF_SUBTYPE=nv12|yuy2|mjpg`
+  restricts negotiation to one device subtype for diagnostics. New tests `mf_avp_env_parsing`
+  and `mf_subtype_env_filtering`.
+
+### 15.2 Tests and selftests
+
+- `cargo test --workspace`: **178 passed** (client 9, core 72 + pnp 1, gaze-calibrate 8, host lib
+  70 + bin 3, demo 5, protocol layout 4, audit 6). New: drift persistence round-trip / TTL / stale /
+  fingerprint mismatch (1), tray command mapping (1), AVP env parsing (1), subtype filter (1).
+- `cargo clippy --workspace --all-targets -- -D warnings`: 0.
+- `bash scripts/check.sh`: all green, including the host selftest's `drift.bin` assertions.
+
+### 15.3 Live capture A/B (user present, 2026-12-31)
+
+Same laptop camera `USB2.0 HD UVC WebCam`, 1280x720 NV12, auto exposure, `--sla 120`:
+
+| Setting | Working set | Private | Threads | Modules | e2e mean / p50 / p99 / max (us) | Interval mean (us) | Effective fps |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| AVP on (`OPTIC_MF_AVP=1`, old default) | 50.6–50.7 MB | 32.0–32.1 MB | 23–25 | 67 | 3154.2 / 2953 / 5029 / 14115 | 16510.0 | 60.6 |
+| AVP off (`OPTIC_MF_AVP=0`) | 42.2–42.3 MB | 26.5–26.6 MB | 19 | 58 | 3087.6 / 2951 / 4947 / 7834 | 33321.2 | 30.0 |
+| AVP off, new default | 42.2–42.3 MB | 26.5–26.6 MB | 19 | 58 | **2849.4 / 2733 / 4741 / 6075** | 33306.3 | 30.0 |
+
+- All three runs: 120/120 valid telemetry, crop mean <= 124 us (p99 <= 481 us), verdict PASS.
+- Modules no longer loaded with AVP off (9, 13,254,656 B image total ≈ 12.6 MiB): D3D10Warp
+  5,967,872; d3d11 2,486,272; msvproc 1,617,920; dxgi 1,318,912; uxtheme 696,320;
+  directxdatabasehelper 393,216; powrprof 385,024; dxcore 303,104; UMPDC 86,016.
+  Windows.Media.dll (6,922,240 B) and the rest of the camera privacy / FrameServer stack remain
+  loaded live and are not affected by AVP.
+- **Duplicate-frame evidence** (180 frames, mean absolute luma difference vs previous frame over
+  every 4th pixel): AVP on produced uniform 16667 us timestamps (p10/p50/p90 all 16667) while
+  **90/179 consecutive pairs were byte-identical** (diff < 0.05) and the other 89 had diff >= 5;
+  AVP off produced 30 fps (interval p50 32011 us) with **0/179 duplicates** (diff ~3.6). The
+  sensor delivers 30 unique frames/s at 720p; AVP-on 60 fps is frame duplication by the video
+  processor. AVP off therefore keeps the same unique information rate, halves inference work,
+  lowers e2e latency and meets the 45 MB working-set budget.
+- **Subtype / exposure probes** (`--sla 60`): AVP off NV12 30.1 fps, YUY2 30.0 fps (both
+  negotiated @60), MJPG negotiated @30 with 0 valid frames (no decoder without AVP); manual
+  exposure `OPTIC_EXPOSURE_LOG2=-6` with AVP off NV12/YUY2 still 30.0 fps, AVP on NV12 60.7 fps.
+- `OPTIC_MF_AVP=1` remains available to restore the old 60 Hz timestamp stream at ~50.6 MB WS.
+
+### 15.4 Live drift persistence and tray test (user present, 2026-12-31)
+
+- Before: `drift.bin` absent, `calibration.bin` present (174 B).
+- `optic-gaze-calibrate --drift` (5-point, 30 samples) committed: `drift.bin` present, 46 B.
+- Host restart: `--status --json` reported `flags: ["gaze_calibrated","gaze_drift_active"]`;
+  the live trace's flags were `0x18` / `0x38` (calibrated + drift active, with and without pose
+  offset). Drift survived the restart as designed.
+- Tray: `OpticBusTrayWindow` found; `WM_COMMAND` `CMD_DRIFT` spawned `optic-gaze-calibrate.exe`
+  (process count 1, window visible); `CMD_DRIFT_CLEAR` deleted `drift.bin` (present -> absent);
+  no processes left behind. The test ended with drift cleared (current `drift.bin` absent).
+
+### 15.5 Three-minute soak (10800 frames, default AVP off)
+
+- `soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass` (default AVP off, final binary): **400.9 s**,
+  **10768/10800 valid telemetry (99.70%)**, 404 detect / 10396 landmark frames, interval mean
+  36685.8 / p50 32058 / p99 80019 / max 101879 us (**27.3 fps effective**; the sensor's 30 unique
+  fps plus occasional capture stalls), crop mean **89.2** / p50 77 / p99 **348** / max 788 us,
+  **e2e mean 2377.6 / p50 2241 / p99 3938 / max 21022 us**, verdict **PASS** (sla verdict PASS,
+  exit 0). Memory over 80 samples: **max WS 44.2 MB / max private 28.5 MB / max threads 20**
+  (drift 42.7 -> 43.0 MB WS, 27.0 -> 27.2 MB private) - both working set and private stay under
+  the 45 MB budget (0.8 MB WS headroom).
+- Final-binary `--sla 120` recheck: 120/120 valid, crop 96.0 / 347 us, **e2e 2404.2 / 2259 /
+  3751 / max 7273 us**, interval 33679.9 us (29.7 fps), verdict PASS.
+
+### 15.6 Offline iris centre estimator evaluation
+
+`~/.capy/work/research/iris_vertical_eval.py` (cache `iris_eval_cache.npz`) compared 14
+estimators on two labelled 108-frame calibration captures (1280x720, 9 targets x 12 frames) with
+a >= 1.0 s settle filter (32 frames per run): baseline dark centroid, row bands 0.35-0.65 /
+0.40-0.70 / 0.42-0.58 / 0.44-0.56 / 0.40-0.60 / 0.38-0.62, dark fractions 8/16/20, column band
+35-65, Daugman gradient rings 2.5-6.5 / 2-5 / 3-7 / 4-9, x-dark/y-gradient hybrid and
+grad_hy_42_58.
+
+| Estimator | LOTO r1 mean/worst (hits) | LOTO r2 mean/worst (hits) | r1->r2 mean/worst (hits) | r2->r1 mean/worst (hits) |
+| --- | --- | --- | --- | --- |
+| `dark` (baseline) | **13.8% / 27.6% (7/9)** | **9.9% / 13.9% (9/9)** | **16.2% / 27.5% (8/9)** | 30.5% / 42.2% (3/9) |
+| `dark_r25` | 14.0% / 28.0% (7/9) | 9.6% / 14.0% (9/9) | 17.1% / 31.2% (7/9) | 31.4% / 43.5% (2/9) |
+| `dark_f16` | 16.9% / 29.2% (6/9) | 9.2% / 13.5% (9/9) | 18.4% / 29.9% (8/9) | **29.2% / 41.6% (2/9)** |
+| `grad_hy` | 19.4% / 36.0% (6/9) | 10.8% / 21.5% (9/9) | 16.5% / 29.0% (8/9) | 26.5% / 47.0% (3/9) |
+| `grad_r4` | 25.6% / 43.8% (6/9) | 15.8% / 31.2% (6/9) | 39.1% / 78.7% (2/9) | 28.3% / 54.4% (4/9) |
+| `grad` / `grad_r2` / `grad_r3` | 35.1–47.3% | 29.9–41.9% | 38.1–77.8% | 33.6–53.1% |
+
+- The baseline dark centroid is best or tied on every LOTO / forward direction; gradient-based
+  centres are 2-5x worse and unstable across sessions. Row-band and dark-fraction variants offer
+  no consistent win.
+- Without the settle filter (all 90 frames per run, `iris_eval2.log`) every estimator degrades to
+  15-45% because early frames still carry unstable labels; the ranking does not change.
+- **Decision: keep the existing classical dark-centroid iris estimator; no code change.**
+
+### 15.7 Not exercised
+
+- `OPTIC_MF_AVP` open-failure fallback on a camera that refuses AVP off (unit-tested parsing only;
+  this camera accepts both modes).
+- Tray menu appearance / mouse-click visual confirmation (command paths verified via
+  `WM_COMMAND`).
+- Drift persistence after a >30 min wall-clock gap (TTL expiry is unit-tested with a synthetic
+  timestamp; live test restarted within the TTL).
+

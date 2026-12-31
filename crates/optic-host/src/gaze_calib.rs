@@ -6,14 +6,16 @@
 //! `optic_core::geometry`, and persisted through `CalibrationStore` under
 //! `device_key(camera, edid_hash)`.
 
-use crate::calibration_store::{device_key, CalibrationMeta, CalibrationStore};
+use crate::calibration_store::{crc32, device_key, CalibrationMeta, CalibrationStore};
 use optic_core::geometry::{
     CalibError, CalibrationSample, DriftCorrection, DriftError, GazeCalibration, GazeMapping,
     CALIB_MIN_CONFIDENCE,
 };
 use optic_core::vision::blendshape_calib_features;
 use optic_protocol::VisionTelemetry;
+use std::fs;
 use std::path::PathBuf;
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
 /// Head-pose deviation thresholds (degrees) between live telemetry and the calibrated reference
 /// that raise `status_flags::GAZE_POSE_OFFSET`. Measured calibration-vs-verify drift was
@@ -27,6 +29,87 @@ pub const POSE_OFFSET_DISTANCE_REL: f32 = 0.12;
 /// Maximum number of sample slots in one session (`sample_index` is a `u8`, clamped to this).
 /// 128 slots fit a dense 15-point calibration (15 x 6 = 90 samples).
 pub const MAX_SAMPLES: usize = 128;
+
+/// Session drift correction is persisted next to the calibration store so a host restart does
+/// not lose a fresh correction, but only while it is young enough to describe the same sitting.
+pub const DRIFT_FILE_NAME: &str = "drift.bin";
+pub const DRIFT_TTL_SECS: u64 = 1800;
+const DRIFT_MAGIC: [u8; 4] = *b"OGDR";
+const DRIFT_VERSION: u16 = 1;
+const DRIFT_RECORD_LEN: usize = 4 + 2 + 8 + 4 + 16 + 8 + 4;
+
+/// Unix time in seconds from the Windows system clock (keeps the host free of wall-clock
+/// std APIs).
+fn unix_now() -> u64 {
+    let ft = unsafe { GetSystemTimeAsFileTime() };
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+    ticks.saturating_sub(116_444_736_000_000_000) / 10_000_000
+}
+
+/// `OPTIC_DRIFT_PERSIST=0|off|false|disable` keeps the drift correction in memory only.
+fn drift_persist_enabled() -> bool {
+    match std::env::var("OPTIC_DRIFT_PERSIST") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "disable" | "disabled"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Fingerprint of a calibration record over its payload (excluding the trailing CRC32, whose
+/// presence makes the CRC of the full record a constant).
+fn calib_fingerprint(calib: &GazeCalibration) -> u32 {
+    let bytes = calib.to_bytes();
+    crc32(&bytes[..bytes.len() - 4])
+}
+
+fn encode_drift(key: u64, calib_hash: u32, drift: DriftCorrection, now: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DRIFT_RECORD_LEN);
+    out.extend_from_slice(&DRIFT_MAGIC);
+    out.extend_from_slice(&DRIFT_VERSION.to_le_bytes());
+    out.extend_from_slice(&key.to_le_bytes());
+    out.extend_from_slice(&calib_hash.to_le_bytes());
+    for v in drift.x.iter().chain(drift.y.iter()) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&now.to_le_bytes());
+    let crc = crc32(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn decode_drift(bytes: &[u8]) -> Option<(u64, u32, DriftCorrection, u64)> {
+    if bytes.len() != DRIFT_RECORD_LEN || bytes[0..4] != DRIFT_MAGIC {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes(bytes[DRIFT_RECORD_LEN - 4..].try_into().ok()?);
+    if crc32(&bytes[..DRIFT_RECORD_LEN - 4]) != stored_crc {
+        return None;
+    }
+    if u16::from_le_bytes([bytes[4], bytes[5]]) != DRIFT_VERSION {
+        return None;
+    }
+    let key = u64::from_le_bytes(bytes[6..14].try_into().ok()?);
+    let calib_hash = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
+    let mut vals = [0.0f32; 4];
+    for (i, v) in vals.iter_mut().enumerate() {
+        let off = 18 + i * 4;
+        *v = f32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+        if !v.is_finite() {
+            return None;
+        }
+    }
+    let drift = DriftCorrection {
+        x: [vals[0], vals[1]],
+        y: [vals[2], vals[3]],
+    };
+    if drift.x[0] < 0.5 || drift.x[0] > 2.5 || drift.y[0] < 0.5 || drift.y[0] > 2.5 {
+        return None;
+    }
+    let saved = u64::from_le_bytes(bytes[34..42].try_into().ok()?);
+    Some((key, calib_hash, drift, saved))
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SubmitError {
@@ -107,6 +190,60 @@ impl GazeCalibrationSession {
             }
         }
         self.drift = DriftCorrection::identity();
+        self.load_drift_at(unix_now());
+    }
+
+    fn drift_path(&self) -> Option<PathBuf> {
+        let path = self.path.as_ref()?;
+        Some(path.parent()?.join(DRIFT_FILE_NAME))
+    }
+
+    /// Persist the active drift for this calibration, stamped with `now` (unix seconds).
+    fn save_drift_at(&self, now: u64) {
+        if !drift_persist_enabled() {
+            return;
+        }
+        let (Some(path), Some(calib)) = (self.drift_path(), self.active.as_ref()) else {
+            return;
+        };
+        if self.drift.is_identity() {
+            self.delete_drift_file();
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let bytes = encode_drift(self.key, calib_fingerprint(calib), self.drift, now);
+        let _ = fs::write(&path, &bytes);
+    }
+
+    /// Load a fresh drift record that matches the active calibration and device key.
+    fn load_drift_at(&mut self, now: u64) {
+        if !drift_persist_enabled() {
+            return;
+        }
+        let (Some(path), Some(calib)) = (self.drift_path(), self.active.as_ref()) else {
+            return;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            return;
+        };
+        let Some((key, calib_hash, drift, saved)) = decode_drift(&bytes) else {
+            return;
+        };
+        if key != self.key || calib_hash != calib_fingerprint(calib) {
+            return;
+        }
+        if now.saturating_sub(saved) > DRIFT_TTL_SECS {
+            return;
+        }
+        self.drift = drift;
+    }
+
+    fn delete_drift_file(&self) {
+        if let Some(path) = self.drift_path() {
+            let _ = fs::remove_file(path);
+        }
     }
 
     fn load_saved(&self) -> Option<(GazeCalibration, Option<CalibrationMeta>)> {
@@ -265,6 +402,7 @@ impl GazeCalibrationSession {
         self.active = Some(calib.clone());
         self.meta = meta;
         self.drift = DriftCorrection::identity();
+        self.delete_drift_file();
         Ok(calib)
     }
 
@@ -295,12 +433,14 @@ impl GazeCalibrationSession {
         let targets: Vec<[f32; 2]> = good.iter().map(|s| s.target_uv).collect();
         let drift = DriftCorrection::fit(&predicted, &targets)?;
         self.drift = drift;
+        self.save_drift_at(unix_now());
         Ok(drift)
     }
 
     /// Drop the session drift correction (the base calibration stays active).
     pub fn clear_drift(&mut self) {
         self.drift = DriftCorrection::identity();
+        self.delete_drift_file();
     }
 
     /// Drop the session and the active calibration, and remove the persisted entry.
@@ -311,6 +451,7 @@ impl GazeCalibrationSession {
         self.active = None;
         self.meta = None;
         self.drift = DriftCorrection::identity();
+        self.delete_drift_file();
         if let Some(path) = self.path.as_ref() {
             if let Ok(mut store) = CalibrationStore::load(path) {
                 if store.remove(self.key) {
@@ -599,11 +740,12 @@ mod tests {
             let uv = mapping.predict(f.faces[0].gaze_raw_rad, f.faces[0].head_euler_deg, [0.0; 5]);
             assert!((uv[0] - target[0]).abs() < 0.02 && (uv[1] - target[1]).abs() < 0.02, "{uv:?} vs {target:?}");
         }
-        // The stored calibration itself is untouched by a drift commit.
+        // The stored calibration itself is untouched by a drift commit; the fresh drift is
+        // persisted next to it and restored while it is within the TTL.
         let mut reload = GazeCalibrationSession::new();
         reload.configure(Some(path.clone()), key);
         assert_eq!(reload.active().unwrap().weights(), calib.weights());
-        assert!(reload.active_drift().is_identity());
+        assert_eq!(reload.active_drift(), drift);
 
         s.clear_drift();
         assert!(s.active_drift().is_identity());
@@ -627,6 +769,96 @@ mod tests {
         s.clear();
         assert!(s.active_drift().is_identity());
         assert!(s.active_meta().is_none());
+        assert!(!path.parent().unwrap().join(DRIFT_FILE_NAME).exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn drift_persists_across_reload_within_ttl_and_is_ignored_when_stale_or_mismatched() {
+        let path = temp_path("drift_persist");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let key = device_key("cam-dp", 5);
+        let mut s = GazeCalibrationSession::new();
+        fit_linear_calib(&mut s, &path, key);
+        let calib = s.active().unwrap().clone();
+        let drift = DriftCorrection {
+            x: [0.9, 0.05],
+            y: [1.3, -0.15],
+        };
+        s.drift = drift;
+        s.save_drift_at(unix_now());
+        let drift_file = path.parent().unwrap().join(DRIFT_FILE_NAME);
+        assert!(drift_file.is_file());
+
+        // A fresh session within the TTL restores the drift.
+        let mut a = GazeCalibrationSession::new();
+        a.configure(Some(path.clone()), key);
+        assert_eq!(a.active_drift(), drift);
+        // Expired records are ignored; the TTL boundary itself is still fresh.
+        let old = encode_drift(key, calib_fingerprint(&calib), drift, 1_000);
+        fs::write(&drift_file, &old).unwrap();
+        a.drift = DriftCorrection::identity();
+        a.load_drift_at(1_000 + DRIFT_TTL_SECS + 1);
+        assert!(a.active_drift().is_identity());
+        a.load_drift_at(1_000 + DRIFT_TTL_SECS);
+        assert_eq!(a.active_drift(), drift);
+        // Restore a current record for the remaining checks.
+        s.save_drift_at(unix_now());
+
+        // A different device key ignores the record.
+        let mut other_key = GazeCalibrationSession::new();
+        other_key.configure(Some(path.clone()), key ^ 1);
+        assert!(other_key.active_drift().is_identity());
+
+        // A different calibration under the same key ignores a record fitted for the old one.
+        let mut other_calib = GazeCalibrationSession::new();
+        other_calib.configure(Some(path.clone()), key);
+        other_calib.clear_drift();
+        other_calib.start();
+        for i in 0..7u8 {
+            let gx = i as f32 * 0.05 - 0.15;
+            let f = frame(500 + i as u64, [gx, 0.02], [0.0; 3], 1.0, 1);
+            other_calib.submit(i, &f, [0.5 + gx, 0.55]).unwrap();
+        }
+        other_calib.commit().expect("second calibration");
+        let bytes = encode_drift(key, calib_fingerprint(&calib), drift, unix_now());
+        fs::write(&drift_file, &bytes).unwrap();
+        let mut c = GazeCalibrationSession::new();
+        c.configure(Some(path.clone()), key);
+        assert!(c.active_drift().is_identity());
+
+        // Saving and clearing the drift of the current calibration adds and removes the file.
+        c.drift = drift;
+        c.save_drift_at(unix_now());
+        assert!(drift_file.is_file());
+        let mut d = GazeCalibrationSession::new();
+        d.configure(Some(path.clone()), key);
+        assert_eq!(d.active_drift(), drift);
+        d.clear_drift();
+        assert!(!drift_file.exists());
+
+        // Corrupted or truncated records are ignored.
+        for bad in [vec![0u8; DRIFT_RECORD_LEN], b"garbage".to_vec(), vec![0u8; DRIFT_RECORD_LEN - 1]] {
+            fs::write(&drift_file, &bad).unwrap();
+            let mut e = GazeCalibrationSession::new();
+            e.configure(Some(path.clone()), key);
+            assert!(e.active_drift().is_identity(), "corrupt drift record must be ignored");
+        }
+        // A record with out-of-range gains is ignored too.
+        let bad_gain = encode_drift(
+            key,
+            calib_fingerprint(c.active().unwrap()),
+            DriftCorrection {
+                x: [9.0, 0.0],
+                y: [1.0, 0.0],
+            },
+            unix_now(),
+        );
+        fs::write(&drift_file, &bad_gain).unwrap();
+        let mut f = GazeCalibrationSession::new();
+        f.configure(Some(path.clone()), key);
+        assert!(f.active_drift().is_identity());
+
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

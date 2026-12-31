@@ -9,7 +9,7 @@
 #
 # Notes:
 #   - Live mode opens the real camera: pause other camera apps and do not touch the mouse during the run
-#     (desktop load raises e2e latency; the default 10800-frame run is ~3 minutes at 60 fps).
+#     (desktop load raises e2e latency; the default 10800-frame run is ~3 minutes at 60 fps output or ~6 minutes at the camera's 30 unique fps).
 #   - Replay mode (-Replay) never opens the camera: the host runs the full pipeline (crop, models, geometry,
 #     calibration, publish) on the same raw NV12 frame `Frames` times and prints the `process:` summary.
 #   - Any running optic-host is stopped first in live mode unless -KeepHost is passed.

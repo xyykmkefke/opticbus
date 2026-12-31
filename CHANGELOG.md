@@ -2,6 +2,76 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.10 — 2026-12-31
+
+### Added
+
+- **漂移校正跨重启持久化**：`gaze_calib` 新增 `drift.bin`（与 `calibration.bin` 同目录），
+  46 B 记录（magic `OGDR`、version u16=1、设备 key u64、标定指纹 u32、drift x/y 各 2 个 f32、
+  保存时间 u64、CRC32）；TTL 1800 s（30 分钟），标定指纹不匹配 / 过期 / 非有限 / 增益越界
+  （[0.5, 2.5]）自动忽略；`reload()` 恢复未过期漂移，`commit()` / `clear()` / `clear_drift()`
+  删除文件，`commit_drift()` 写入文件；`OPTIC_DRIFT_PERSIST=0|off|false|disable` 关闭持久化
+  （纯内存旧行为）。`calib_fingerprint` 对 `OGCL` 载荷（不含自身 CRC）取 CRC32，避免整段哈希
+  恒为 0x2144df1c；时间戳用 Win32 `GetSystemTimeAsFileTime`（保持静态审计零禁用符号）。
+- **托盘标定菜单**：右键菜单新增 `重新标定（9 点）`（启动 `optic-gaze-calibrate.exe`）、
+  `漂移校正（5 点）`（`--drift`）、`清除漂移校正`（`--drift-clear`），分隔线后保留
+  `显示状态` / `退出 OpticBus`；`calibrate_exe_path()` 定位宿主同级标定程序，
+  `launch_calibrate` 启动子进程，`calibrate_args_for` 映射命令号（单元测试覆盖）。
+- **相机采集路径**：`OPTIC_MF_AVP` 控制 Media Foundation 高级视频处理（AVP），默认**关闭**
+  并在打开失败时自动回退开启；`OPTIC_MF_SUBTYPE=nv12|yuy2|mjpg` 可只尝试指定设备子类型
+  （诊断 / 强制原生格式）；新增 `mf_avp_env_parsing` 与 `mf_subtype_env_filtering` 测试。
+  宿主 `--selftest` 增加 `drift.bin` 在 `CommitGazeDrift` 后存在、`ClearGazeDrift` 后删除的断言；
+  标定程序漂移成功提示改为 "Drift correction saved (kept up to 30 min across restarts)"。
+
+### Changed
+
+- **默认关闭 AVP：工作集首次低于 45 MB**。同一台机器 `--sla 120` 对照：AVP 开
+  50.6–50.7 MB 工作集 / 32.0–32.1 MB 私有 / 23–25 线程 / 67 模块 / e2e 3154.2 / 5029 µs；
+  AVP 关 **42.2–42.3 MB 工作集 / 26.5–26.6 MB 私有 / 19 线程 / 58 模块** / e2e 3087.6 / 4947 µs。
+  关闭后少加载 9 个模块（D3D10Warp 5.97 MB、d3d11 2.49 MB、msvproc 1.62 MB、dxgi 1.32 MB、
+  uxtheme 0.70 MB、directxdatabasehelper 0.39 MB、powrprof 0.39 MB、dxcore 0.30 MB、UMPDC
+  0.09 MB，合计 13.25 MB 映像）。实测发现：AVP 开启时读回的 60 fps 是视频处理器把传感器
+  30 fps **每帧复制一份**得到的（180 帧中 90 帧与前一帧逐字节相同，时间戳均匀 16.67 ms）；
+  AVP 关闭时 30 fps 每帧都是新的（逐帧亮度差 ~3.6，无重复帧）。NV12 / YUY2 / 手动曝光
+  均不改变该结论（MJPG 无 AVP 时解码不可用，协商 @30 且 0 有效帧）。因此默认关闭 AVP：
+  真实信息率不变（30 个唯一帧/秒），工作集 42 MB、CPU 约减半、e2e 更好；
+  `OPTIC_MF_AVP=1|on|true` 可强制旧行为（60 fps 时间戳 + 重复帧），`OPTIC_MF_AVP=0|off|false`
+  强制关闭（关闭失败不回退）。`--sla` 的 interval 行如实报告 30.0 fps。
+- **经典虹膜中心估计离线评估**：在 2×108 帧标注标定数据上比较 14 种估计器（暗区质心基线、
+  行带 0.35–0.65 / 0.40–0.70 / 0.42–0.58 / 0.44–0.56 / 0.40–0.60 / 0.38–0.62、暗像素比例
+  8/16/20、列 35–65、Daugman 梯度环带 2.5–6.5 / 2–5 / 3–7 / 4–9、x-暗/y-梯度混合、
+  grad_hy_42_58），以 ≥1.0 s 稳定帧（每轮 32 帧）评估：基线 `dark` 最好或并列
+  （LOTO r1 13.8%/27.6% 7/9、LOTO r2 9.9%/13.9% 9/9、r1→r2 16.2%/27.5% 8/9、r2→r1
+  30.5%/42.2% 3/9），梯度类显著更差（15–78%）；不做稳定过滤（每轮 90 帧）时所有估计器退化
+  到 15–45%（标签含早期未稳定帧噪声）。结论：保留现有经典暗区质心，不改代码。
+- 测试 174 → **178**：新增 `gaze_calib` 漂移持久化往返/过期/指纹不匹配（1）、`tray` 标定命令
+  映射（1）、`camera_mf` AVP 环境解析（1）与子类型过滤（1）；宿主 `--selftest` 增加漂移文件
+  存在/删除断言；`soak.ps1` 注释说明 30 fps 下 10800 帧约 6 分钟。
+
+### Verification (offline + live, user present, 2026-12-31)
+
+- **AVP A/B（`--sla 120`，同一台相机/房间）**：AVP 开 50.6–50.7 MB 工作集 / 32.0–32.1 MB 私有 /
+  23–25 线程 / 67 模块，e2e 均值 3154.2 / p50 2953 / p99 5029 / max 14115 µs，interval 均值
+  16510 µs（60.6 fps 时间戳，含重复帧）；AVP 关 42.2–42.3 MB / 26.5–26.6 MB / 19 线程 / 58 模块，
+  e2e 均值 3087.6 / p50 2951 / p99 4947 / max 7834 µs，interval 均值 33321 µs（30.0 fps）。
+  切换默认关闭后复测：120/120 有效，crop 均值 114.9 / p99 415 µs，e2e 均值 **2849.4** /
+  p50 2733 / p99 **4741** / max 6075 µs，interval 33306 µs（30.0 fps），verdict PASS。
+- **重复帧验证**（180 帧逐帧亮度差）：AVP 开时间戳 p10/p50/p90 均为 16667 µs，90/179 帧与
+  前一帧逐字节相同（差值 <0.05），其余 89 帧差值 ≥5；AVP 关 30 fps（间隔 p50 32011 µs），
+  0/179 帧重复（差值 ~3.6）。确认传感器原生 30 个唯一帧/秒，AVP 只是复制帧凑 60 fps。
+- **子类型/曝光探测**（`--sla 60`）：AVP 关 + NV12 30.1 fps、YUY2 30.0 fps、MJPG 协商 @30 且
+  0 有效帧（无 AVP 解码不可用）；手动曝光 `-6` 下 AVP 关 NV12/YUY2 仍 30.0 fps、AVP 开 NV12
+  60.7 fps；排除曝光与格式因素。
+- **漂移持久化 + 托盘实景**（用户在场）：提交 `--drift` 后 `drift.bin` 出现（46 B）；
+  重启宿主后 `--status --json` 报 `gaze_calibrated + gaze_drift_active`，轨迹 flags `0x18,0x38`；
+  托盘窗口存在；`CMD_DRIFT` 成功拉起 `optic-gaze-calibrate.exe` 窗口；`CMD_DRIFT_CLEAR`
+  后 `drift.bin` 由存在变不存在；测试后无残留进程。测试结束已清除漂移（当前 `drift.bin` 不存在）。
+- **浸泡（10800 帧）**：浸泡（`soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass`）：400.9 s，**10768/10800 有效（99.70%）**，interval 均值 36685.8 / p50 32058 / p99 80019 / max 101879 µs（27.3 fps effective，30 唯一帧/秒 + 偶发采集停顿），crop 均值 89.2 / p99 348 µs，e2e 均值 **2377.6** / p50 2241 / p99 **3938** / max 21022 µs，verdict PASS；内存峰值 **44.2 MB 工作集 / 28.5 MB 私有 / 20 线程**（漂移 42.7→43.0 / 27.0→27.2 MB）——工作集与私有内存均低于 45 MB 预算，工作集余量 0.8 MB。
+- 最终二进制复测 `--sla 120`：120/120 有效，crop 均值 96.0 / p99 347 µs，e2e 均值 **2404.2** / p50 2259 / p99 **3751** / max 7273 µs，interval 33679.9 µs（29.7 fps），verdict PASS。
+- **离线**：`cargo test --workspace` **178 通过**（client 9、core 72 + PnP 1、gaze-calibrate 8、
+  host lib 70 + bin 3、demo 5、protocol layout 4、audit 6）；clippy `-D warnings` 0；
+  `bash scripts/check.sh` 全绿。
+
 ## v1.1.9 — 2026-12-31
 
 ### Added

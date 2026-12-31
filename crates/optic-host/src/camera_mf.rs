@@ -174,7 +174,23 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, CameraError> {
 
 impl CameraSession {
     /// Open a capture device and negotiate an NV12 1280x720 stream.
+    ///
+    /// Advanced video processing is off by default. Measured on the reference UVC camera:
+    /// with AVP on, Media Foundation's video processor reports 60 fps timestamps but every
+    /// second frame is a byte-identical duplicate of the previous one (the sensor delivers 30
+    /// unique frames per second), and the video-processor path loads D3D10Warp / d3d11 / dxgi /
+    /// msvproc for ~8 MB of extra working set. With AVP off the sensor's real 30 fps stream
+    /// arrives without duplicates, working set drops to ~42 MB, and e2e latency improves.
+    /// If opening with it off fails, the host retries with it on.
     pub fn open(device_index: usize) -> Result<Self, CameraError> {
+        match mf_avp_mode(std::env::var("OPTIC_MF_AVP").ok().as_deref()) {
+            Some(avp) => Self::open_with_avp(device_index, avp),
+            None => Self::open_with_avp(device_index, false)
+                .or_else(|_| Self::open_with_avp(device_index, true)),
+        }
+    }
+
+    fn open_with_avp(device_index: usize, avp: bool) -> Result<Self, CameraError> {
         let activates = enumerate_activates()?;
         let activate = activates.get(device_index).ok_or(CameraError::NoDevice)?;
         let source: windows::Win32::Media::MediaFoundation::IMFMediaSource =
@@ -184,7 +200,9 @@ impl CameraSession {
         unsafe { MFCreateAttributes(&mut attrs, 2)? };
         let attrs = attrs.ok_or(CameraError::NoDevice)?;
         unsafe {
-            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            if avp {
+                attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            }
             attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
         }
         let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, &attrs)? };
@@ -235,12 +253,16 @@ impl CameraSession {
         height: usize,
         fps: u32,
     ) -> Result<CameraFormat, CameraError> {
+        let filter = std::env::var("OPTIC_MF_SUBTYPE").ok();
         let attempts: [(&str, GUID, FrameFormat); 3] = [
             ("NV12", MFVideoFormat_NV12, FrameFormat::Nv12),
             ("YUY2", MFVideoFormat_YUY2, FrameFormat::Yuy2),
             ("MJPG", MFVideoFormat_MJPG, FrameFormat::Nv12),
         ];
         for (name, subtype, output_format) in attempts {
+            if !subtype_selected(filter.as_deref(), name) {
+                continue;
+            }
             for candidate_fps in [fps, 30] {
                 let Ok(media_type) = (unsafe { MFCreateMediaType() }) else {
                     continue;
@@ -443,6 +465,26 @@ impl CameraSession {
     }
 }
 
+/// `OPTIC_MF_AVP`: unset = auto (off first, retry with it on if the camera refuses),
+/// `1|on|true` = force advanced video processing, `0|off|false` = force it off.
+fn mf_avp_mode(value: Option<&str>) -> Option<bool> {
+    let v = value?.trim().to_ascii_lowercase();
+    if matches!(v.as_str(), "0" | "off" | "false" | "disable" | "disabled") {
+        Some(false)
+    } else {
+        Some(true)
+    }
+}
+
+/// OPTIC_MF_SUBTYPE: empty or unset = try NV12, YUY2, then MJPG; otherwise only the named
+/// device subtype is attempted (diagnostics / forcing a native 60 fps format).
+fn subtype_selected(filter: Option<&str>, name: &str) -> bool {
+    match filter.map(|v| v.trim()) {
+        None | Some("") => true,
+        Some(want) => want.eq_ignore_ascii_case(name),
+    }
+}
+
 /// Small helper used by the host scheduler to decide whether capture should be running.
 pub fn modality_needs_camera(modality: Modality) -> bool {
     modality != Modality::Idle
@@ -451,6 +493,26 @@ pub fn modality_needs_camera(modality: Modality) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mf_avp_env_parsing() {
+        assert_eq!(mf_avp_mode(None), None);
+        assert_eq!(mf_avp_mode(Some("0")), Some(false));
+        assert_eq!(mf_avp_mode(Some(" off ")), Some(false));
+        assert_eq!(mf_avp_mode(Some("false")), Some(false));
+        assert_eq!(mf_avp_mode(Some("1")), Some(true));
+        assert_eq!(mf_avp_mode(Some("on")), Some(true));
+        assert_eq!(mf_avp_mode(Some("")), Some(true));
+    }
+
+    #[test]
+    fn mf_subtype_env_filtering() {
+        assert!(subtype_selected(None, "NV12"));
+        assert!(subtype_selected(Some(""), "NV12"));
+        assert!(subtype_selected(Some(" mjpg "), "MJPG"));
+        assert!(!subtype_selected(Some("MJPG"), "NV12"));
+        assert!(!subtype_selected(Some("yuy2"), "NV12"));
+    }
 
     #[test]
     fn modality_camera_requirement() {

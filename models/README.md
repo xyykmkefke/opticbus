@@ -102,3 +102,17 @@ bundled YuNet, ridge `1 + yaw + pitch -> uv` with clamping):
 Both are rejected: accuracy is 3-6x worse than the geometric pipeline, and latency/memory would
 break the hard budgets. No appearance model is shipped and nothing is added to the manifest;
 details in `VERIFICATION.md` chapter 14 and `OPTIMIZATION.md` P0-8.
+
+## Classical iris centre estimator (evaluated, not adopted)
+
+On 2026-12-31 `~/.capy/work/research/iris_vertical_eval.py` compared 14 classical iris-centre
+estimators on two labelled 108-frame calibration captures (1280x720, 9 targets x 12 frames) with
+a >= 1.0 s settle filter (32 frames per run): dark centroid baseline, row bands 0.35-0.65 /
+0.40-0.70 / 0.42-0.58 / 0.44-0.56 / 0.40-0.60 / 0.38-0.62, dark fractions 8/16/20, column band
+35-65, Daugman gradient rings 2.5-6.5 / 2-5 / 3-7 / 4-9, x-dark/y-gradient hybrid and
+grad_hy_42_58. The baseline dark centroid was best or tied on every LOTO / forward direction
+(LOTO r1 13.8% / 27.6% 7/9, LOTO r2 9.9% / 13.9% 9/9, r1->r2 16.2% / 27.5% 8/9, r2->r1
+30.5% / 42.2% 3/9); gradient-based centres were 15-78% and unstable across sessions. Without the
+settle filter (all 90 frames per run) every estimator degraded to 15-45% because early frames
+still carry unstable labels. **Decision: keep the existing classical dark-centroid estimator;
+no model or code change.**

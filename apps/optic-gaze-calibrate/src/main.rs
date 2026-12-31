@@ -653,7 +653,7 @@ impl AppState {
             (
                 lease.commit_gaze_drift(),
                 "DRIFT COMMIT",
-                "Drift correction saved for this session - the crosshair now follows your current posture. ESC closes.",
+                "Drift correction saved (kept up to 30 min across restarts) - the crosshair now follows your current posture. ESC closes.",
             )
         } else {
             (

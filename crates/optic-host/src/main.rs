@@ -504,6 +504,10 @@ fn run_selftest() -> Result<(), String> {
     if state.active_calibration().is_none() {
         return Err("drift commit dropped the base calibration".into());
     }
+    let drift_file = calib_dir.join("drift.bin");
+    if !drift_file.is_file() {
+        return Err("drift commit did not persist the session drift".into());
+    }
     let cleared_drift: ControlResponse = client
         .call(&request(
             ControlOp::ClearGazeDrift,
@@ -513,6 +517,9 @@ fn run_selftest() -> Result<(), String> {
         .map_err(|e| format!("drift clear: {e}"))?;
     if cleared_drift.status != control_status::OK || !state.active_drift().is_identity() {
         return Err(format!("drift clear rejected: status {}", cleared_drift.status));
+    }
+    if drift_file.exists() {
+        return Err("drift clear left the persisted drift behind".into());
     }
     let cleared: ControlResponse = client
         .call(&request(

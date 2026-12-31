@@ -20,14 +20,14 @@
 | 项目 | 内容 |
 | --- | --- |
 | 项目名 | OpticBus |
-| 版本 | v0.1.1（发布标签 `v0.1.1`；基线 `v0.1.0`） |
-| 仓库位置 | 本目录即仓库根目录（Cargo workspace 根） |
+| 版本 | v1.1.5（发布标签 `v1.1.5`；基线 `v1.0.0`） |
+| 仓库位置 | 工作区根目录下的 `opticbus/`（Cargo workspace 根）；计划/总结/交接/验收/复查文档与 `screenshots/` 在工作区根 |
 | 远端 | `origin` → `https://github.com/xyykmkefke/opticbus.git`（public） |
 | 状态 | M1 纯算力内核、M2 宿主 IPC 与采集、M4 客户端 SDK 与视差演示、ORT 推理全链路已完成并实测（模型与 `onnxruntime.dll` 1.20.x 需自备，不入库） |
 | 交付形态 | Rust workspace（`optic-protocol` / `optic-core` / `optic-host` / `optic-client` / `optic-parallax-demo`）；纯本地运行，零网络符号 |
 | 平台 | Windows x86_64（`windows` 0.58）；`optic-protocol` / `optic-core` / 静态门禁可跨平台检查 |
 | 许可证 | MIT（见 `LICENSE`） |
-| 工作区文档 | `AGENT_KICKOFF.md`（15 小时自主计划）、`AGENT_GUARDRAILS.md`（红线与坐标系）、`VERIFICATION.md`（实测证据）、`OPTIMIZATION.md`（优化方案） |
+| 工作区文档 | 仓库内：`AGENT_KICKOFF.md`（第一轮计划与各轮状态）、`AGENT_GUARDRAILS.md`（红线与坐标系）、`VERIFICATION.md`（实测证据）、`OPTIMIZATION.md`（优化方案）；工作区根（仓库外）：`OpticBus-15小时自主工作计划.md` / `OpticBus-下一个15小时自主工作计划.md` / `OpticBus-第三个15小时自主工作计划.md` 及对应 `工作总结`、`OpticBus-交接全案-v1.1.5.md`、`OpticBus-构建验收报告.md`、`OpticBus-复查评估.md`、`screenshots/` |
 
 ## 交付物
 
@@ -54,7 +54,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `AGENT_KICKOFF.md` | 15 小时自主工作计划、里程碑状态与剩余动作 |
+| `AGENT_KICKOFF.md` | 第一轮 15 小时自主工作计划、里程碑状态与剩余动作（各轮计划归档在工作区根 `OpticBus-*15小时自主工作计划.md`） |
 | `AGENT_GUARDRAILS.md` | 禁用依赖/API、协议冻结规则、坐标系约定、已核实的模型与运行时事实 |
 | `VERIFICATION.md` | 测试、基准、真实摄像头采集与演示自检的实测输出 |
 | `OPTIMIZATION.md` | 基于实测基线的性能与功能优化方案 |
@@ -292,7 +292,6 @@ YUY2 内核（`crop_affine_yuy2_avx2`）比标量回退快 2.8–3.3×，与 NV1
 opticbus/
 ├── Cargo.toml / Cargo.lock          # workspace + opticbus-audit 根包
 ├── LICENSE / README.md / CHANGELOG.md / RELEASE_NOTES.md
-├── PLAN_15H.md / PLAN_15H_R3.md     # 第一/二轮与第三轮自主工作计划与状态日志
 ├── AGENT_KICKOFF.md / AGENT_GUARDRAILS.md
 ├── VERIFICATION.md / OPTIMIZATION.md
 ├── .github/workflows/ci.yml

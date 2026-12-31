@@ -122,7 +122,7 @@
   `bash scripts/check.sh` 全部通过；`cargo bench -p optic-core` 两个基准通过（含几何预算断言）。
 - `scripts/package.ps1` 生成 `dist/OpticBus-v1.1.0.zip` 与 `.sha256`。
 - 等用户在场的 `[live]` 项（3 分钟浸泡、带区域统计的 `--verify`、运行中宿主的 `--status --json`、
-  YUY2-only 实景相机）见 `PLAN_15H_R3.md` 轨道 7。
+  YUY2-only 实景相机）见工作区 `OpticBus-第三个15小时自主工作计划.md` 轨道 7。
 
 ## v0.1.34 — 2026-12-31
 

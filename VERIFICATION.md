@@ -547,7 +547,7 @@ python scripts/eval_gaze.py --calib calib_lm11.txt calib_trace11.log --verify ve
 | 9 | 10.1% / 8.4% / 22.0% | 11.7% / 10.3% / 19.7% (`verify_lm4`) |
 | 11 | 14.9% / 14.2% / 21.1% | 11.5% / 9.8% / 24.8% (`verify_lm6`) |
 
-Candidate experiments (decision rule from `PLAN_15H.md`: adopt only if consistently better on
+Candidate experiments (decision rule from the round-2 plan, workspace `OpticBus-下一个15小时自主工作计划.md`: adopt only if consistently better on
 >= 2 runs and never worse). The cross-session column fits each of the four calibration dumps and
 predicts both verify dumps (8 pairs: calib 7/8/9/11 -> verify 4/6).
 
@@ -639,7 +639,7 @@ Observed:
 ## 8. Round 3 (v1.1.0, 2026-12-31)
 
 Round-3 changes (v0.1.30 - v0.1.34) and how they were verified. Everything here was measured on
-the same laptop without the live camera; the `[live]` items wait for the user (PLAN_15H_R3 track 7).
+the same laptop without the live camera; the `[live]` items wait for the user (round-3 plan track 7, workspace `OpticBus-第三个15小时自主工作计划.md`).
 
 ### 8.1 Lint and tests
 

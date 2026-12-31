@@ -1,5 +1,9 @@
 # OpticBus Autonomous Work Plan — 15 Hours
 
+> Round plans are archived at the workspace root (outside the repo): `OpticBus-15小时自主工作计划.md`
+> (round 1, this document), `OpticBus-下一个15小时自主工作计划.md` (round 2),
+> `OpticBus-第三个15小时自主工作计划.md` (round 3).
+
 Goal: take OpticBus v1.0 from "documents only" to the largest verifiable slice of M1–M4 that can be
 built without the offline model weights, `onnxruntime.dll`, and a physical camera session.
 Everything listed as *verified* must pass `cargo test --workspace` on this machine.
@@ -39,9 +43,9 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 | F. Calibration store | done (synthetic telemetry; real gaze angles now published) | `gaze_calib.rs` session + 4 pipe ops (pair by timestamp, index slots, ridge fit, `OGST` persistence, clear); keyed by camera name (EDID hash deferred); host publishes real `gaze_raw_rad` / `head_euler_deg` for the fit |
 | G. Client SDK + demo | done | RAII lease + telemetry reader + calibration helpers tested; demo verified on a real desktop by screen capture (layered transparency, 3-layer card, live `frames`/`e2e` from the host); host now publishes real `eye_center_filtered_mm` when a face is in view |
 | H. Audit hardening | done | PE import scan on the real release binary; source + manifest + lock gates; SLA gate verdicts in `--sla` |
-| I. Docs | done | `AGENT_GUARDRAILS.md`, `VERIFICATION.md`, `OPTIMIZATION.md`, `models/README.md`, `CHANGELOG.md` up to v0.1.29, `README.md` with the mermaid data-flow diagram + client SDK API table, `PLAN_15H.md` (second 15 h round) |
+| I. Docs | done | `AGENT_GUARDRAILS.md`, `VERIFICATION.md`, `OPTIMIZATION.md`, `models/README.md`, `CHANGELOG.md` up to v0.1.29, `README.md` with the mermaid data-flow diagram + client SDK API table; round-2 plan `OpticBus-下一个15小时自主工作计划.md` (workspace root) |
 
-## Second round (PLAN_15H.md, 2026-12-30)
+## Second round (2026-12-30)
 
 | Track | State | Evidence |
 | --- | --- | --- |
@@ -111,12 +115,12 @@ Everything listed as *verified* must pass `cargo test --workspace` on this machi
 
 ## Round 3 state (v1.1.3, 2026-12-31)
 
-Round 3 (`PLAN_15H_R3.md`) is complete except for the `[live]` items that need the user in front of
+Round 3 is complete except for the `[live]` items that need the user in front of
 the camera. Where things live:
 
-- `PLAN_15H_R3.md` — round-3 tracks 1–6 and the follow-up track 8, each with the commands and
-  numbers; track 7 lists the live items (3-minute soak, `--verify` with the region summary, a
-  YUY2-only live camera).
+- Workspace `OpticBus-第三个15小时自主工作计划.md` (round-3 plan, outside the repo) — round-3 tracks 1–6
+  and the follow-up track 8, each with the commands and numbers; track 7 lists the live items
+  (3-minute soak, `--verify` with the region summary, a YUY2-only live camera).
 - `AGENT_GUARDRAILS.md` section 8 — the round-3 rules (YUY2 as a first-class capture format with a
   2.666x AVX2 downscale cap and 32 B frame slack, non-finite values never crossing a module
   boundary, raw-byte pipe decoding, model-adoption rule, verify region reporting, geometry budget,

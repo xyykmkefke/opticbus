@@ -43,3 +43,36 @@ fn status_word_packs_version_modality_and_flags() {
     assert!(Modality::HeadEye.priority() > Modality::Guard.priority());
     assert!(Modality::Guard.priority() > Modality::Idle.priority());
 }
+
+#[test]
+fn drift_control_ops_decode_and_gaze_flags_are_distinct() {
+    for op in [
+        ControlOp::AcquireLease,
+        ControlOp::ReleaseLease,
+        ControlOp::Heartbeat,
+        ControlOp::StartGazeCalibration,
+        ControlOp::SubmitGazeSample,
+        ControlOp::CommitGazeCalibration,
+        ControlOp::ClearGazeCalibration,
+        ControlOp::QueryStatus,
+        ControlOp::CommitGazeDrift,
+        ControlOp::ClearGazeDrift,
+    ] {
+        assert_eq!(ControlOp::from_u8(op as u8), Some(op));
+    }
+    assert_eq!(ControlOp::CommitGazeDrift as u8, 9);
+    assert_eq!(ControlOp::ClearGazeDrift as u8, 10);
+    assert_eq!(ControlOp::from_u8(0), None);
+    assert_eq!(ControlOp::from_u8(11), None);
+    assert_eq!(ControlOp::from_u8(255), None);
+    let gaze = status_flags::GAZE_CALIBRATED
+        | status_flags::GAZE_DRIFT_ACTIVE
+        | status_flags::GAZE_POSE_OFFSET;
+    assert_eq!(status_flags::GAZE_DRIFT_ACTIVE, 1 << 4);
+    assert_eq!(status_flags::GAZE_POSE_OFFSET, 1 << 5);
+    let word = TelemetryMailbox::pack_status(PROTOCOL_VERSION, Modality::HeadEye, gaze);
+    assert_eq!(
+        TelemetryMailbox::unpack_status(word),
+        (PROTOCOL_VERSION, Modality::HeadEye as u8, gaze)
+    );
+}

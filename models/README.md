@@ -84,3 +84,21 @@ Runtime 1.32 CPU (4 threads, 256x256x3 NHWC input) fp32 runs in 3.73 ms while dy
 9.2-23.4 ms and static QDQ 10.5-13.1 ms: most operators in this graph have no int8 kernels, so the
 quantize/dequantize pairs cost more than they save. The int8 artifacts are not shipped and
 `models/` stays fp32; measurements are in `OPTIMIZATION.md` (section "P0-2b").
+
+## Appearance gaze models (evaluated, not adopted)
+
+On 2026-12-31 two end-to-end appearance gaze models were evaluated offline on the labelled
+calibration captures (`calib_frames1/2`, 9 targets x 12 frames each, 1280x720, face crop via the
+bundled YuNet, ridge `1 + yaw + pitch -> uv` with clamping):
+
+- **MobileGaze MobileOne S0 ONNX** (yakhyo/uniface-weights `gaze_mobileone_s0.onnx`, 4.97 MB,
+  opset 20, input `[1,3,448,448]` RGB /255 mean-std, 90-bin yaw+pitch logits decoded as
+  `sum(softmax * idx) * 4 - 180` degrees): crop scales 1.0-2.5 gave target-mean error 31.8-50.8%
+  and 0-3 of 9 regions (geometric pipeline: 8-14%, 8-9 hits), 6.3-6.5 ms per crop on ORT CPU
+  (4 intra threads) and +13.8 MB working set after session creation (+36.7 MB after 30 runs).
+- **L2CS-Net**: available ONNX is 95.5 MB fp16 (ResNet-50), above the whole 45 MB memory budget
+  and far above the 4 ms HeadEye budget; not run.
+
+Both are rejected: accuracy is 3-6x worse than the geometric pipeline, and latency/memory would
+break the hard budgets. No appearance model is shipped and nothing is added to the manifest;
+details in `VERIFICATION.md` chapter 14 and `OPTIMIZATION.md` P0-8.

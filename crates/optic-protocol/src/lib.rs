@@ -51,6 +51,10 @@ pub mod status_flags {
     pub const LID_CLOSED: u8 = 1 << 1;
     pub const CAMERA_RECOVERING: u8 = 1 << 2;
     pub const GAZE_CALIBRATED: u8 = 1 << 3;
+    /// A session drift correction (stretch + translate) is applied on top of the calibration.
+    pub const GAZE_DRIFT_ACTIVE: u8 = 1 << 4;
+    /// The live head pose / eye distance drifted away from the calibrated reference posture.
+    pub const GAZE_POSE_OFFSET: u8 = 1 << 5;
 }
 
 pub mod control_status {
@@ -162,6 +166,11 @@ pub enum ControlOp {
     CommitGazeCalibration = 6,
     ClearGazeCalibration = 7,
     QueryStatus = 8,
+    /// Fit a session drift correction (stretch + translate) from the samples submitted since
+    /// `StartGazeCalibration` against the active calibration; the calibration itself is kept.
+    CommitGazeDrift = 9,
+    /// Drop the session drift correction (the calibration stays active).
+    ClearGazeDrift = 10,
 }
 
 impl ControlOp {
@@ -177,6 +186,8 @@ impl ControlOp {
             6 => Some(ControlOp::CommitGazeCalibration),
             7 => Some(ControlOp::ClearGazeCalibration),
             8 => Some(ControlOp::QueryStatus),
+            9 => Some(ControlOp::CommitGazeDrift),
+            10 => Some(ControlOp::ClearGazeDrift),
             _ => None,
         }
     }

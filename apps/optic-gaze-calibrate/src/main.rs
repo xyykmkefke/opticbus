@@ -1,19 +1,25 @@
-//! OpticGazeCalibrate: fullscreen 5-point gaze calibration helper for OpticBus.
+//! OpticGazeCalibrate: fullscreen gaze calibration helper for OpticBus.
 //!
-//! Drives the host's gaze-calibration session through the client SDK: for each of five
-//! screen-normalised targets it shows a dot, waits for the eyes to settle, submits several
+//! Drives the host's gaze-calibration session through the client SDK: for each
+//! screen-normalised target it shows a dot, waits for the eyes to settle, submits several
 //! confident HeadEye telemetry frames as samples, then commits the fit and draws the live
-//! calibrated gaze point so the result can be checked on the spot.
+//! calibrated gaze point so the result can be checked on the spot. Live distance and
+//! head-pose guidance helps the user stay in a posture that matches the calibration.
 //!
 //! Modes:
-//!   optic-gaze-calibrate              run the fullscreen calibration window
+//!   optic-gaze-calibrate              run the 9-point fullscreen calibration window
+//!   optic-gaze-calibrate --dense      run the 15-point (5x3) calibration window
+//!   optic-gaze-calibrate --drift      run the 5-point session drift correction (keeps calibration)
+//!   optic-gaze-calibrate --drift-clear  drop the session drift correction (headless)
+//!   optic-gaze-calibrate --verify     measure the active calibration on the 9-point grid
+//!   optic-gaze-calibrate --check      show the live crosshair without changing calibration
 //!   optic-gaze-calibrate --selftest   run the flow state machine on a synthetic clock
 //!
 //! Diagnostics: `OPTIC_CALIB_LOG=<path>` writes a timestamped trace of the raw gaze, head
 //! pose and every submitted sample.
 
 use optic_client::{LeaseGuard, OpticClient, TelemetryReader};
-use optic_protocol::{FaceTelemetry, Modality};
+use optic_protocol::{status_flags, FaceTelemetry, Modality};
 
 use std::fs::File;
 use std::io::Write;
@@ -46,6 +52,39 @@ pub const TARGETS: [[f32; 2]; 9] = [
     [0.5, 0.9],
     [0.9, 0.9],
 ];
+/// Five-point grid (four corners and the centre) for session drift correction: it only fits a
+/// per-axis stretch and offset over the active calibration, so a sparse grid is enough.
+pub const DRIFT_TARGETS: [[f32; 2]; 5] = [
+    [0.1, 0.1],
+    [0.9, 0.1],
+    [0.5, 0.5],
+    [0.1, 0.9],
+    [0.9, 0.9],
+];
+/// Fifteen-point (5x3) grid for the denser optional calibration: 90 samples stay inside the
+/// host's 128 sample slots.
+pub const DENSE_TARGETS: [[f32; 2]; 15] = [
+    [0.1, 0.1],
+    [0.3, 0.1],
+    [0.5, 0.1],
+    [0.7, 0.1],
+    [0.9, 0.1],
+    [0.1, 0.5],
+    [0.3, 0.5],
+    [0.5, 0.5],
+    [0.7, 0.5],
+    [0.9, 0.5],
+    [0.1, 0.9],
+    [0.3, 0.9],
+    [0.5, 0.9],
+    [0.7, 0.9],
+    [0.9, 0.9],
+];
+/// Face width (landmark 234 to 454, pixels at 1280x720) that keeps the eye distance near the
+/// calibration posture; outside the warn band the guidance line turns red.
+pub const FACE_WIDTH_OK_PX: (f32, f32) = (240.0, 310.0);
+/// Max absolute head yaw / pitch / roll (degrees) that still counts as a level, forward pose.
+pub const HEAD_GUIDE_DEG: f32 = 8.0;
 /// Time a dot is shown before sampling starts so the eyes can saccade and settle.
 pub const SETTLE_MS: u64 = 1300;
 /// Longer settle for the first target so the user can notice the window and look at it.
@@ -94,8 +133,11 @@ pub enum Action {
     Done,
 }
 
-/// Sample-and-advance state machine for the five targets, independent of Win32 and the host.
+/// Sample-and-advance state machine over an ordered list of targets, independent of Win32
+/// and the host.
 pub struct Flow {
+    pub targets: Vec<[f32; 2]>,
+    pub samples_per_target: u32,
     pub target: usize,
     pub phase: Phase,
     pub samples_done: u32,
@@ -108,8 +150,17 @@ pub struct Flow {
 }
 
 impl Flow {
+    /// The default 9-point grid with 6 samples per target.
     pub fn new() -> Self {
+        Self::with_targets(TARGETS.to_vec(), SAMPLES_PER_TARGET)
+    }
+
+    pub fn with_targets(targets: Vec<[f32; 2]>, samples_per_target: u32) -> Self {
+        assert!(!targets.is_empty(), "calibration needs at least one target");
+        assert!(samples_per_target > 0, "calibration needs at least one sample per target");
         Self {
+            targets,
+            samples_per_target,
             target: 0,
             phase: Phase::Settle,
             samples_done: 0,
@@ -143,7 +194,7 @@ impl Flow {
                 Action::Idle
             }
             Phase::Collect => {
-                if self.samples_done >= SAMPLES_PER_TARGET || self.elapsed_ms >= COLLECT_MS {
+                if self.samples_done >= self.samples_per_target || self.elapsed_ms >= COLLECT_MS {
                     self.finish_target();
                     return Action::Idle;
                 }
@@ -151,8 +202,9 @@ impl Flow {
                 if ready && self.since_submit_ms >= SAMPLE_INTERVAL_MS {
                     self.since_submit_ms = 0;
                     Action::Submit {
-                        index: (self.target as u32 * SAMPLES_PER_TARGET + self.samples_done) as u8,
-                        target_uv: TARGETS[self.target],
+                        index: (self.target as u32 * self.samples_per_target + self.samples_done)
+                            as u8,
+                        target_uv: self.targets[self.target],
                     }
                 } else {
                     Action::Idle
@@ -175,7 +227,7 @@ impl Flow {
             return;
         }
         self.message.clear();
-        if self.target + 1 < TARGETS.len() {
+        if self.target + 1 < self.targets.len() {
             self.target += 1;
             self.phase = Phase::Settle;
         } else {
@@ -199,7 +251,7 @@ impl Flow {
     }
 
     pub fn status_line(&self) -> String {
-        let n = TARGETS.len();
+        let n = self.targets.len();
         match self.phase {
             Phase::Settle => format!(
                 "Target {}/{} - look at the bright dot and hold still",
@@ -216,7 +268,7 @@ impl Flow {
                 self.target + 1,
                 n,
                 self.samples_done,
-                SAMPLES_PER_TARGET
+                self.samples_per_target
             ),
             Phase::Commit => "Fitting and saving calibration...".to_string(),
             Phase::Finished => self.message.clone(),
@@ -345,7 +397,12 @@ struct AppState {
     started: Instant,
     pose_buf: Vec<(Instant, [f32; 2])>,
     verify: bool,
+    drift: bool,
     verify_samples: Vec<(u8, [f32; 2], [f32; 2])>,
+    head_deg: [f32; 3],
+    eye_z_mm: f32,
+    face_width_px: f32,
+    status_flags: u8,
 }
 
 impl AppState {
@@ -444,14 +501,26 @@ impl AppState {
         }
 
         if let Some(reader) = self.reader.as_ref() {
+            self.status_flags = reader.status().2;
             if let Some(t) = reader.latest() {
                 let face = &t.faces[0];
                 if face.valid == 1 {
                     self.gaze_uv = Some(face.gaze_screen_uv);
                     self.conf = face_confidence(face);
+                    self.head_deg = face.head_euler_deg;
+                    self.eye_z_mm = face.eye_center_raw_mm[2];
+                    let a = t.raw_face_landmarks[234];
+                    let b = t.raw_face_landmarks[454];
+                    let width = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+                    if width.is_finite() && width > 1.0 {
+                        self.face_width_px = width;
+                    }
                 } else {
                     self.gaze_uv = None;
                     self.conf = 0.0;
+                    self.head_deg = [0.0; 3];
+                    self.eye_z_mm = 0.0;
+                    self.face_width_px = 0.0;
                 }
             }
         }
@@ -463,7 +532,7 @@ impl AppState {
                 Some(t) => {
                     let f = &t.faces[0];
                     format!(
-                        "{ms} {:?} target={} n={} valid={} conf={:.3} raw=({:+.4},{:+.4}) head=({:+.2},{:+.2},{:+.2}) uv=({:.4},{:.4})",
+                        "{ms} {:?} target={} n={} valid={} conf={:.3} raw=({:+.4},{:+.4}) head=({:+.2},{:+.2},{:+.2}) uv=({:.4},{:.4}) face_px={:.0} eye_z={:.0} flags={:#04x}",
                         self.flow.phase,
                         self.flow.target,
                         self.flow.samples_done,
@@ -475,7 +544,10 @@ impl AppState {
                         f.head_euler_deg[1],
                         f.head_euler_deg[2],
                         f.gaze_screen_uv[0],
-                        f.gaze_screen_uv[1]
+                        f.gaze_screen_uv[1],
+                        self.face_width_px,
+                        self.eye_z_mm,
+                        self.status_flags
                     )
                 }
                 None => format!(
@@ -577,20 +649,28 @@ impl AppState {
                 .finish(false, "No host connection - start optic-host first".to_string());
             return;
         };
-        let result = lease.commit_gaze_calibration();
+        let (result, tag, ok_message) = if self.drift {
+            (
+                lease.commit_gaze_drift(),
+                "DRIFT COMMIT",
+                "Drift correction saved for this session - the crosshair now follows your current posture. ESC closes.",
+            )
+        } else {
+            (
+                lease.commit_gaze_calibration(),
+                "COMMIT",
+                "Calibration saved - the crosshair now shows your calibrated gaze. ESC closes.",
+            )
+        };
         self.log_line(&format!(
-            "COMMIT {}",
+            "{tag} {}",
             match &result {
                 Ok(()) => "ok".to_string(),
                 Err(e) => e.to_string(),
             }
         ));
         match result {
-            Ok(()) => self.flow.finish(
-                true,
-                "Calibration saved - the crosshair now shows your calibrated gaze. ESC closes."
-                    .to_string(),
-            ),
+            Ok(()) => self.flow.finish(true, ok_message.to_string()),
             Err(e) => self.flow.finish(
                 false,
                 format!("Commit failed: {e} - press R to retry, ESC quits"),
@@ -604,7 +684,10 @@ impl AppState {
         }
         if let Some(lease) = self.lease.as_ref() {
             if lease.start_gaze_calibration().is_ok() {
-                self.flow = Flow::new();
+                let targets = self.flow.targets.clone();
+                let samples = self.flow.samples_per_target;
+                self.flow = Flow::with_targets(targets, samples);
+                self.verify_samples.clear();
                 self.log_line("RESTART");
             }
         }
@@ -649,7 +732,7 @@ fn paint(hdc: HDC, state: &AppState) {
     let finished = flow.phase == Phase::Finished;
     let ok = flow.ok == Some(true);
 
-    for (i, uv) in TARGETS.iter().enumerate() {
+    for (i, uv) in flow.targets.iter().enumerate() {
         let cx = (uv[0] * w as f32).round() as i32;
         let cy = (uv[1] * h as f32).round() as i32;
         let current = i == flow.target && !finished;
@@ -664,13 +747,14 @@ fn paint(hdc: HDC, state: &AppState) {
         }
     }
 
-    draw_text(
-        hdc,
-        24,
-        20,
-        COLOR_TEXT,
-        "OpticGazeCalibrate - keep your face in view and look at the bright dot (ESC to cancel)",
-    );
+    let header = if state.verify {
+        "OpticGazeCalibrate verify - look at the bright dot without touching the mouse (ESC to cancel)"
+    } else if state.drift {
+        "OpticGazeCalibrate drift - keep your current posture and look at the bright dot (ESC to cancel)"
+    } else {
+        "OpticGazeCalibrate - keep your face in view and look at the bright dot (ESC to cancel)"
+    };
+    draw_text(hdc, 24, 20, COLOR_TEXT, header);
     let status_color = match flow.ok {
         Some(false) => COLOR_BAD,
         _ => COLOR_TEXT,
@@ -687,6 +771,75 @@ fn paint(hdc: HDC, state: &AppState) {
                 flow.retries
             ),
         );
+    }
+
+    if state.gaze_uv.is_some() {
+        let width = state.face_width_px;
+        let (dist_color, dist_text) = if width <= 0.0 {
+            (COLOR_DIM, "distance: detecting face...".to_string())
+        } else if width < FACE_WIDTH_OK_PX.0 {
+            (
+                COLOR_BAD,
+                format!(
+                    "too far: face {width:.0} px - move closer (target {:.0}-{:.0} px)",
+                    FACE_WIDTH_OK_PX.0, FACE_WIDTH_OK_PX.1
+                ),
+            )
+        } else if width > FACE_WIDTH_OK_PX.1 {
+            (
+                COLOR_BAD,
+                format!(
+                    "too close: face {width:.0} px - move back (target {:.0}-{:.0} px)",
+                    FACE_WIDTH_OK_PX.0, FACE_WIDTH_OK_PX.1
+                ),
+            )
+        } else {
+            (COLOR_DONE, format!("distance ok: face {width:.0} px"))
+        };
+        draw_text(hdc, 24, 92, dist_color, &dist_text);
+        let head = state.head_deg;
+        let head_ok = head.iter().all(|d| d.abs() <= HEAD_GUIDE_DEG);
+        let head_text = if head_ok {
+            format!(
+                "head ok: yaw {:+.1} pitch {:+.1} roll {:+.1} deg",
+                head[0], head[1], head[2]
+            )
+        } else {
+            format!(
+                "head moved: yaw {:+.1} pitch {:+.1} roll {:+.1} deg - face the screen, keep level",
+                head[0], head[1], head[2]
+            )
+        };
+        draw_text(hdc, 24, 112, if head_ok { COLOR_DONE } else { COLOR_BAD }, &head_text);
+        if state.eye_z_mm > 0.0 {
+            draw_text(
+                hdc,
+                24,
+                132,
+                COLOR_DIM,
+                &format!("eye distance {:.0} mm", state.eye_z_mm),
+            );
+        }
+        let mut note_y = 152;
+        if state.status_flags & status_flags::GAZE_DRIFT_ACTIVE != 0 {
+            draw_text(
+                hdc,
+                24,
+                note_y,
+                COLOR_GAZE,
+                "session drift correction active",
+            );
+            note_y += 20;
+        }
+        if state.status_flags & status_flags::GAZE_POSE_OFFSET != 0 && !state.drift {
+            draw_text(
+                hdc,
+                24,
+                note_y,
+                COLOR_BAD,
+                "posture differs from the calibration reference - run --drift or recalibrate",
+            );
+        }
     }
 
     if let Some(uv) = state.gaze_uv {
@@ -757,7 +910,7 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn run_window(check_only: bool, verify: bool) -> Result<(), String> {
+fn run_window(check_only: bool, verify: bool, drift: bool, dense: bool) -> Result<(), String> {
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
         .map_err(|e| format!("GetModuleHandleW: {e}"))?
         .into();
@@ -797,7 +950,13 @@ fn run_window(check_only: bool, verify: bool) -> Result<(), String> {
     }
 
     // Hold a HeadEye lease so the host keeps the camera running and publishes telemetry.
-    let mut flow = Flow::new();
+    let mut flow = if drift {
+        Flow::with_targets(DRIFT_TARGETS.to_vec(), SAMPLES_PER_TARGET)
+    } else if dense {
+        Flow::with_targets(DENSE_TARGETS.to_vec(), SAMPLES_PER_TARGET)
+    } else {
+        Flow::new()
+    };
     let mut lease = None;
     let reader = TelemetryReader::open().ok();
     match OpticClient::connect() {
@@ -847,7 +1006,12 @@ fn run_window(check_only: bool, verify: bool) -> Result<(), String> {
         started: now,
         pose_buf: Vec::new(),
         verify,
+        drift,
         verify_samples: Vec::new(),
+        head_deg: [0.0; 3],
+        eye_z_mm: 0.0,
+        face_width_px: 0.0,
+        status_flags: 0,
     });
     state.log_line("# OpticGazeCalibrate trace (OPTIC_CALIB_LOG)");
     unsafe {
@@ -876,6 +1040,44 @@ fn run_window(check_only: bool, verify: bool) -> Result<(), String> {
     } else {
         Err("calibration did not complete".into())
     }
+}
+
+/// Headless --drift-clear: drop the session drift correction while keeping the calibration.
+fn run_drift_clear() -> Result<(), String> {
+    let client = OpticClient::connect().map_err(|e| format!("cannot reach optic-host: {e}"))?;
+    let guard = client
+        .acquire(Modality::HeadEye)
+        .map_err(|e| format!("HeadEye lease denied: {e}"))?;
+    let result = guard.clear_gaze_drift();
+    guard.release();
+    result.map_err(|e| format!("clear drift: {e}"))?;
+    println!("gaze drift cleared");
+    Ok(())
+}
+
+/// Run a flow over `targets` with a steady pose and return the submitted slot indices.
+fn selftest_run(targets: Vec<[f32; 2]>, samples_per_target: u32) -> Vec<u8> {
+    let mut flow = Flow::with_targets(targets, samples_per_target);
+    flow.set_stable(true);
+    let mut indices = Vec::new();
+    let mut committed = false;
+    for _ in 0..8000u64 {
+        match flow.tick(20) {
+            Action::Submit { index, target_uv } => {
+                assert_eq!(target_uv, flow.targets[flow.target]);
+                indices.push(index);
+                flow.sample_accepted(true);
+            }
+            Action::Commit => {
+                committed = true;
+                flow.finish(true, "ok".into());
+            }
+            Action::Done => break,
+            Action::Idle => {}
+        }
+    }
+    assert!(committed, "flow must request a commit");
+    indices
 }
 
 fn run_selftest() {
@@ -945,6 +1147,19 @@ fn run_selftest() {
     assert_eq!(summary.hits, TARGETS.len());
     assert!(summary.max_err < 1e-6, "selftest verify error {}", summary.max_err);
 
+    // Drift grid: 5 corner/centre targets, contiguous slots 0..30.
+    let drift = selftest_run(DRIFT_TARGETS.to_vec(), SAMPLES_PER_TARGET);
+    assert_eq!(
+        drift,
+        (0..DRIFT_TARGETS.len() as u8 * SAMPLES_PER_TARGET as u8).collect::<Vec<_>>()
+    );
+    // Dense grid: 15 targets, contiguous slots 0..90.
+    let dense = selftest_run(DENSE_TARGETS.to_vec(), SAMPLES_PER_TARGET);
+    assert_eq!(
+        dense,
+        (0..DENSE_TARGETS.len() as u8 * SAMPLES_PER_TARGET as u8).collect::<Vec<_>>()
+    );
+
     println!(
         "gaze-calibrate selftest ok: targets={} samples_per_target={} total_samples={} retries_on_miss={} region_hits={}/{}",
         TARGETS.len(),
@@ -957,13 +1172,34 @@ fn run_selftest() {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--selftest") {
+    let args: Vec<String> = std::env::args().collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    if has("--selftest") {
         run_selftest();
         return;
     }
-    let check_only = std::env::args().any(|a| a == "--check");
-    let verify = std::env::args().any(|a| a == "--verify");
-    if let Err(e) = run_window(check_only, verify) {
+    if has("--drift-clear") {
+        if let Err(e) = run_drift_clear() {
+            eprintln!("gaze-calibrate: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let check_only = has("--check");
+    let verify = has("--verify");
+    let drift = has("--drift");
+    let dense = has("--dense");
+    if verify && (drift || dense) {
+        eprintln!(
+            "gaze-calibrate: --verify measures the 9-point grid and cannot be combined with --drift/--dense"
+        );
+        std::process::exit(1);
+    }
+    if drift && dense {
+        eprintln!("gaze-calibrate: --drift and --dense are separate modes");
+        std::process::exit(1);
+    }
+    if let Err(e) = run_window(check_only, verify, drift, dense) {
         eprintln!("gaze-calibrate: {e}");
         std::process::exit(1);
     }
@@ -1118,6 +1354,51 @@ mod tests {
         assert!(p.max_err < 1e-6, "perfect run max error {}", p.max_err);
         let empty = summarize_verify(&[]);
         assert_eq!((empty.points.len(), empty.hits, empty.mean_err, empty.max_err), (0, 0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn drift_and_dense_flows_use_their_own_grids() {
+        let drift = selftest_run(DRIFT_TARGETS.to_vec(), SAMPLES_PER_TARGET);
+        assert_eq!(drift.len(), 5 * SAMPLES_PER_TARGET as usize);
+        assert_eq!(
+            drift,
+            (0..5u8 * SAMPLES_PER_TARGET as u8).collect::<Vec<_>>(),
+            "drift slots must be contiguous"
+        );
+        let dense = selftest_run(DENSE_TARGETS.to_vec(), SAMPLES_PER_TARGET);
+        assert_eq!(dense.len(), 15 * SAMPLES_PER_TARGET as usize);
+        assert_eq!(
+            dense,
+            (0..15u8 * SAMPLES_PER_TARGET as u8).collect::<Vec<_>>(),
+            "dense slots must be contiguous"
+        );
+        // Every drift point keeps its 3x3 cell, and the dense grid is a 5x3 row-major layout.
+        for (i, uv) in DRIFT_TARGETS.iter().enumerate() {
+            assert_eq!(region_of(*uv) as usize, [0usize, 2, 4, 6, 8][i], "drift cell {i}");
+        }
+        for (i, uv) in DENSE_TARGETS.iter().enumerate() {
+            assert_eq!(i / 5, (uv[1] * 3.0).floor() as usize, "dense row of {uv:?}");
+            assert_eq!(i % 5, ((uv[0] - 0.1) / 0.2).round() as usize, "dense col of {uv:?}");
+        }
+        // A 3-target flow honours its own samples-per-target count and target list.
+        let custom = vec![[0.2, 0.2], [0.8, 0.2], [0.5, 0.8]];
+        let mut flow = Flow::with_targets(custom.clone(), 2);
+        flow.set_stable(true);
+        let mut seen = Vec::new();
+        for _ in 0..2000 {
+            match flow.tick(20) {
+                Action::Submit { index, target_uv } => {
+                    assert_eq!(target_uv, custom[flow.target]);
+                    seen.push(index);
+                    flow.sample_accepted(true);
+                }
+                Action::Commit => flow.finish(true, "ok".into()),
+                Action::Done => break,
+                Action::Idle => {}
+            }
+        }
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(flow.ok, Some(true));
     }
 
     #[test]

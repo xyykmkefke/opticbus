@@ -267,6 +267,48 @@ Goal: close the 45 MB memory budget after P0-6 (live peak 68.3 MB WS / 54.6 MB p
   (`MF_READWRITE_DISABLE_CONVERTERS` breaks camera open with 0x80070057, `MF_SOURCE_READER_DISABLE_DXVA`
   no change) did not help. Next lever would be replacing the MF conversion/capture path itself.
 
+### P0-8. Gaze accuracy: session drift correction + capture upgrades + offline model checks (v1.1.9)
+
+Goal: make screen-region gaze reliable across sessions/postures after the v1.1.8 verify dropped to
+6/9 / 22.2% purely from posture/calibration drift (offline replay was bit-identical).
+
+- **A — session drift correction (shipped, default-on when fitted).** `DriftCorrection` fits a
+  per-axis stretch + offset (4 parameters) over the base calibration's unclamped predictions:
+  `x' = gx * x + ox`, `y' = gy * y + oy` (least squares, needs >= 5 confident finite samples,
+  >= 0.25 predicted span per axis, gain in [0.5, 2.5]; clamped to [0, 1] after the correction).
+  `GazeMapping` = base calibration (`predict_unclamped`) -> drift -> clamp. Memory-only in the host
+  (not persisted); reset on commit / clear calibration, clear drift, or device-key change; the
+  stored `OGCL` calibration is never rewritten. Protocol `CommitGazeDrift = 9` /
+  `ClearGazeDrift = 10` (frozen layouts unchanged), flags `GAZE_DRIFT_ACTIVE = 1<<4`,
+  `GAZE_POSE_OFFSET = 1<<5` (live vs stored reference posture: yaw 3 deg / pitch 2.5 deg /
+  roll 4 deg / eye distance 12%). `optic-gaze-calibrate --drift` = 5-point corners+centre x6
+  samples; `--drift-clear` headless clear.
+- **B — calibration capture upgrades.** Store v3 records the reference posture + eye distance
+  (16 B meta before each `OGCL` record; v2 files still load). `Flow` parameterised by grid and
+  samples/target: `--dense` 15-point 5x3 x6 = 90 samples (MAX_SAMPLES 64 -> 128), default 9-point
+  unchanged. Live window shows distance guidance (face width px target 240-310, eye distance mm),
+  head pose guidance (+-8 deg) and drift/pose-offset flags; trace appends face_px / eye_z / flags.
+- **Offline evidence (C, existing dumps).** `eval_gaze.py --matrix-calib ... --adopt-check` over
+  4 calibration x 6 verify dumps: baseline `base8` is the only candidate with zero worse pairs;
+  quadratic/interaction terms, gaze-only, gaze+look, gaze+lids, explicit yaw/pitch, per-axis sets
+  and k=0 are rejected (worst deltas +4.1%..+23.8%). k sweep 0-1 and lambda sweep 1e-6-1 show no
+  consistent winner; log-level 3D rotation / roll / head-term variants also do not dominate
+  (lower gain helps drifted runs but loses same-posture hits). Keep `base8` (OGCL v6, k=0.5,
+  lambda=1e-3); posture drift is handled by A instead of a global feature change.
+- **Offline evidence (D, appearance models).** MobileGaze MobileOne S0 ONNX (4.97 MB) on two
+  labelled 108-frame calibration captures (crop scales 1.0-2.5, YuNet crop, ridge yaw/pitch->uv):
+  target-mean error 31.8-50.8%, region hits 0-3/9 (vs geometric 8-14% / 8-9 hits), latency
+  6.3-6.5 ms per 448x448 crop, +13.8 MB WS after session (+36.7 MB after 30 runs). L2CS-Net ONNX
+  weights are 95.5 MB fp16 (ResNet-50) - above the whole 45 MB budget. Both rejected; nothing
+  added to `models/`.
+- **Live (user present, 2026-12-31):** fresh 9-point calibration (54 samples) -> `--drift` (30
+  samples, `DRIFT COMMIT ok`, flags calibrated + drift_active + pose_offset, e2e 2.86 ms) ->
+  `--verify` **9/9, mean 14.0% / max 19.8%**. `--dense` 15-point calibration (90 samples) alone
+  verified **4/9, 22.3%** (weak bottom-row horizontal signal + pitch drifting +4.8 -> +7.4 deg
+  during the 65 s capture); the same session's 5-point `--drift` then restored **9/9, 8.5% /
+  23.9%** - the key proof that A rescues a misaligned calibration. `--dense` stays an optional
+  experimental mode; default remains 9-point. Tests 166 -> 174; clippy 0; `check.sh` green.
+
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 
 | Item | State | Notes |

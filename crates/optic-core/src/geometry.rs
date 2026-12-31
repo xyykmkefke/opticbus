@@ -858,6 +858,176 @@ impl GazeCalibration {
     }
 }
 
+// ================= session drift correction (stretch + translate) =================
+
+/// Stretch-translate correction layered on top of a stored calibration:
+/// `target = gain * predicted + offset` per screen axis. Fit from a handful of fixation
+/// samples to cancel the posture / illumination / pupil-size drift that builds up after
+/// calibration; the literature reports such linear corrections stay valid for roughly
+/// 10-15 minutes and then need to be re-estimated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DriftCorrection {
+    /// `[gain, offset]` for the horizontal screen coordinate.
+    pub x: [f32; 2],
+    /// `[gain, offset]` for the vertical screen coordinate.
+    pub y: [f32; 2],
+}
+
+pub const DRIFT_MIN_SAMPLES: usize = 5;
+/// Each axis needs this much spread in the predictions, otherwise the gain is unidentifiable.
+pub const DRIFT_MIN_SPAN: f32 = 0.25;
+pub const DRIFT_MIN_GAIN: f32 = 0.5;
+pub const DRIFT_MAX_GAIN: f32 = 2.5;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DriftError {
+    TooFewSamples { got: usize, need: usize },
+    Degenerate(&'static str),
+    GainOutOfRange { axis: &'static str, gain: f32 },
+    NoCalibration,
+}
+
+impl core::fmt::Display for DriftError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            DriftError::TooFewSamples { got, need } => {
+                write!(f, "need at least {need} confident drift samples, got {got}")
+            }
+            DriftError::Degenerate(axis) => {
+                write!(f, "drift samples do not span the {axis} axis - look at every corner and the centre")
+            }
+            DriftError::GainOutOfRange { axis, gain } => write!(
+                f,
+                "drift {axis} gain {gain:.2} is outside [{DRIFT_MIN_GAIN}, {DRIFT_MAX_GAIN}] - keep the head still and look at each dot"
+            ),
+            DriftError::NoCalibration => write!(f, "no active calibration to correct"),
+        }
+    }
+}
+
+impl std::error::Error for DriftError {}
+
+impl DriftCorrection {
+    pub const fn identity() -> Self {
+        Self {
+            x: [1.0, 0.0],
+            y: [1.0, 0.0],
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        (self.x[0] - 1.0).abs() < 1e-6
+            && self.x[1].abs() < 1e-6
+            && (self.y[0] - 1.0).abs() < 1e-6
+            && self.y[1].abs() < 1e-6
+    }
+
+    /// Apply the correction and clamp to the screen.
+    pub fn apply(&self, uv: [f32; 2]) -> [f32; 2] {
+        [
+            (self.x[0] * uv[0] + self.x[1]).clamp(0.0, 1.0),
+            (self.y[0] * uv[1] + self.y[1]).clamp(0.0, 1.0),
+        ]
+    }
+
+    /// Least-squares stretch-translate per axis from `(predicted, target)` screen pairs.
+    pub fn fit(predicted: &[[f32; 2]], target: &[[f32; 2]]) -> Result<Self, DriftError> {
+        let pairs: Vec<([f32; 2], [f32; 2])> = predicted
+            .iter()
+            .zip(target.iter())
+            .filter(|(p, t)| {
+                p.iter().chain(t.iter()).all(|v| v.is_finite())
+            })
+            .map(|(p, t)| (*p, *t))
+            .collect();
+        if pairs.len() < DRIFT_MIN_SAMPLES {
+            return Err(DriftError::TooFewSamples {
+                got: pairs.len(),
+                need: DRIFT_MIN_SAMPLES,
+            });
+        }
+        let px: Vec<f32> = pairs.iter().map(|(p, _)| p[0]).collect();
+        let py: Vec<f32> = pairs.iter().map(|(p, _)| p[1]).collect();
+        let tx: Vec<f32> = pairs.iter().map(|(_, t)| t[0]).collect();
+        let ty: Vec<f32> = pairs.iter().map(|(_, t)| t[1]).collect();
+        Ok(Self {
+            x: fit_drift_axis(&px, &tx, "horizontal")?,
+            y: fit_drift_axis(&py, &ty, "vertical")?,
+        })
+    }
+}
+
+fn fit_drift_axis(pred: &[f32], target: &[f32], axis: &'static str) -> Result<[f32; 2], DriftError> {
+    let n = pred.len() as f64;
+    let mut mean_p = 0.0f64;
+    let mut mean_t = 0.0f64;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for (p, t) in pred.iter().zip(target.iter()) {
+        mean_p += *p as f64;
+        mean_t += *t as f64;
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    mean_p /= n;
+    mean_t /= n;
+    if (hi - lo) < DRIFT_MIN_SPAN {
+        return Err(DriftError::Degenerate(axis));
+    }
+    let mut var = 0.0f64;
+    let mut cov = 0.0f64;
+    for (p, t) in pred.iter().zip(target.iter()) {
+        let dp = *p as f64 - mean_p;
+        var += dp * dp;
+        cov += dp * (*t as f64 - mean_t);
+    }
+    if var < 1e-9 {
+        return Err(DriftError::Degenerate(axis));
+    }
+    let gain = (cov / var) as f32;
+    let offset = (mean_t - (cov / var) * mean_p) as f32;
+    if !gain.is_finite() || !offset.is_finite() {
+        return Err(DriftError::Degenerate(axis));
+    }
+    if !(DRIFT_MIN_GAIN..=DRIFT_MAX_GAIN).contains(&gain) {
+        return Err(DriftError::GainOutOfRange { axis, gain });
+    }
+    Ok([gain, offset])
+}
+
+/// Base calibration plus the current session drift correction: the mapping the pipeline uses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GazeMapping {
+    pub calibration: GazeCalibration,
+    pub drift: DriftCorrection,
+}
+
+impl GazeMapping {
+    pub fn new(calibration: GazeCalibration) -> Self {
+        Self {
+            calibration,
+            drift: DriftCorrection::identity(),
+        }
+    }
+
+    pub fn with_drift(calibration: GazeCalibration, drift: DriftCorrection) -> Self {
+        Self { calibration, drift }
+    }
+
+    /// Calibrated screen UV with the drift correction applied, clamped to `[0.0, 1.0]`.
+    pub fn predict(
+        &self,
+        gaze_raw_rad: [f32; 2],
+        head_euler_deg: [f32; 3],
+        blend_gaze: [f32; 5],
+    ) -> [f32; 2] {
+        let uv = self
+            .calibration
+            .predict_unclamped(gaze_raw_rad, head_euler_deg, blend_gaze);
+        self.drift.apply(uv)
+    }
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -1417,5 +1587,95 @@ mod tests {
         let mut nan_obs = neutral_landmarks();
         nan_obs[LM_NOSE_TIP] = [f32::NAN, f32::NAN, 0.0];
         assert!(solve_head_pose(&nan_obs, &cam, 500.0).is_none());
+    }
+
+    fn drift_grid() -> [[f32; 2]; 5] {
+        [[0.1, 0.1], [0.9, 0.1], [0.5, 0.5], [0.1, 0.9], [0.9, 0.9]]
+    }
+
+    #[test]
+    fn drift_correction_fit_recovers_stretch_and_translate() {
+        let pred = drift_grid();
+        // Stretch + translate on both axes, all targets inside the screen.
+        let target: Vec<[f32; 2]> = pred
+            .iter()
+            .map(|p| [p[0] * 0.95 + 0.04, p[1] * 1.1 - 0.02])
+            .collect();
+        let d = DriftCorrection::fit(&pred, &target).expect("fit");
+        assert!((d.x[0] - 0.95).abs() < 1e-4, "{:?}", d);
+        assert!((d.x[1] - 0.04).abs() < 1e-4, "{:?}", d);
+        assert!((d.y[0] - 1.1).abs() < 1e-4, "{:?}", d);
+        assert!((d.y[1] + 0.02).abs() < 1e-4, "{:?}", d);
+        for (p, t) in pred.iter().zip(target.iter()) {
+            let got = d.apply(*p);
+            assert!((got[0] - t[0]).abs() < 1e-4 && (got[1] - t[1]).abs() < 1e-4);
+        }
+        assert!(!d.is_identity());
+        assert!(DriftCorrection::identity().is_identity());
+        // Clamps to the screen.
+        assert_eq!(d.apply([-1.0, 2.0]), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn drift_correction_rejects_bad_samples() {
+        let pred = drift_grid();
+        let target = pred;
+        assert!(matches!(
+            DriftCorrection::fit(&pred[..4], &target[..4]),
+            Err(DriftError::TooFewSamples { got: 4, need: 5 })
+        ));
+        // All samples on one point: no spread.
+        let flat = [[0.5, 0.5]; 6];
+        assert!(matches!(
+            DriftCorrection::fit(&flat, &flat),
+            Err(DriftError::Degenerate(_))
+        ));
+        // A vertical-only set leaves the horizontal gain unidentifiable.
+        let vpred = [[0.5, 0.1], [0.5, 0.3], [0.5, 0.5], [0.5, 0.7], [0.5, 0.9]];
+        assert!(matches!(
+            DriftCorrection::fit(&vpred, &vpred),
+            Err(DriftError::Degenerate("horizontal"))
+        ));
+        // Target moving opposite to prediction -> negative gain rejected.
+        let flipped: Vec<[f32; 2]> = pred.iter().map(|p| [1.0 - p[0], p[1]]).collect();
+        assert!(matches!(
+            DriftCorrection::fit(&pred, &flipped),
+            Err(DriftError::GainOutOfRange { axis: "horizontal", .. })
+        ));
+        // Non-finite pairs are ignored; a single NaN row still leaves 5 good samples.
+        let mut pred_nan = pred.to_vec();
+        pred_nan.push([f32::NAN, 0.5]);
+        let mut target_nan = target.to_vec();
+        target_nan.push([0.5, 0.5]);
+        assert!(DriftCorrection::fit(&pred_nan, &target_nan).is_ok());
+    }
+
+    #[test]
+    fn gaze_mapping_applies_drift_after_the_base_calibration() {
+        let mut samples = Vec::new();
+        for i in 0..12u8 {
+            let gx = (i as f32 - 5.5) * 0.04;
+            let gy = (i as f32 % 3.0 - 1.0) * 0.04;
+            samples.push(CalibrationSample {
+                gaze_raw_rad: [gx, gy],
+                head_euler_deg: [0.0; 3],
+                blend_gaze: [0.0; 5],
+                target_uv: [0.5 + gx, 0.5 - gy],
+                confidence: 1.0,
+            });
+        }
+        let calib = GazeCalibration::fit(&samples).expect("calib");
+        let base = calib.predict([0.0, 0.0], [0.0; 3], [0.0; 5]);
+        let drift = DriftCorrection {
+            x: [1.0, 0.1],
+            y: [1.0, -0.05],
+        };
+        let mapping = GazeMapping::with_drift(calib.clone(), drift);
+        let mapped = mapping.predict([0.0, 0.0], [0.0; 3], [0.0; 5]);
+        assert!((mapped[0] - (base[0] + 0.1)).abs() < 1e-5);
+        assert!((mapped[1] - (base[1] - 0.05)).abs() < 1e-5);
+        // Identity mapping matches the raw calibration prediction.
+        let plain = GazeMapping::new(calib);
+        assert_eq!(plain.predict([0.0, 0.0], [0.0; 3], [0.0; 5]), base);
     }
 }

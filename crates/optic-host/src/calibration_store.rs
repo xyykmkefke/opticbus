@@ -1,16 +1,32 @@
 //! On-disk calibration store: `%LOCALAPPDATA%\OpticBus\calibration.bin`.
 //!
 //! Container layout (little-endian):
-//! magic "OGST" | version u16 | count u32 | { key u64, OGCL record (136 B) } * count | crc32 u32
+//! magic "OGST" | version u16 | count u32 | { key u64, meta (16 B), OGCL record (136 B) } * count | crc32 u32
+//!
+//! Version 3 adds the 16-byte reference block (mean head pose during calibration + mean eye
+//! distance) used to warn when the live posture drifts away from the calibrated one. Version 2
+//! files (key + OGCL only) still load and simply carry no reference metadata.
 
 use optic_core::geometry::{CalibError, GazeCalibration, CALIB_BYTES};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const STORE_MAGIC: [u8; 4] = *b"OGST";
-pub const STORE_VERSION: u16 = 2;
+pub const STORE_VERSION: u16 = 3;
+pub const STORE_VERSION_LEGACY: u16 = 2;
 const HEADER_LEN: usize = 4 + 2 + 4;
-const ENTRY_LEN: usize = 8 + CALIB_BYTES;
+const META_LEN: usize = 16;
+const ENTRY_LEN: usize = 8 + META_LEN + CALIB_BYTES;
+const ENTRY_LEN_LEGACY: usize = 8 + CALIB_BYTES;
+
+/// Reference posture captured while calibrating; live telemetry is compared against it.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct CalibrationMeta {
+    /// Mean PnP head pose `[yaw, pitch, roll]` in degrees over the accepted calibration samples.
+    pub head_euler_deg: [f32; 3],
+    /// Mean eye distance in millimetres (`eye_center_raw_mm[2]`); `0` when unavailable.
+    pub eye_distance_mm: f32,
+}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -53,9 +69,16 @@ pub fn device_key(camera_id: &str, edid_hash: u64) -> u64 {
     hash ^ edid_hash
 }
 
+#[derive(Clone, Debug)]
+struct StoreEntry {
+    key: u64,
+    calib: GazeCalibration,
+    meta: Option<CalibrationMeta>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CalibrationStore {
-    entries: Vec<(u64, GazeCalibration)>,
+    entries: Vec<StoreEntry>,
 }
 
 impl CalibrationStore {
@@ -72,19 +95,36 @@ impl CalibrationStore {
     }
 
     pub fn get(&self, key: u64) -> Option<&GazeCalibration> {
-        self.entries.iter().find(|(k, _)| *k == key).map(|(_, c)| c)
+        self.entries.iter().find(|e| e.key == key).map(|e| &e.calib)
+    }
+
+    pub fn get_meta(&self, key: u64) -> Option<&CalibrationMeta> {
+        self.entries
+            .iter()
+            .find(|e| e.key == key)
+            .and_then(|e| e.meta.as_ref())
     }
 
     pub fn insert(&mut self, key: u64, calib: GazeCalibration) {
-        match self.entries.iter_mut().find(|(k, _)| *k == key) {
-            Some(slot) => slot.1 = calib,
-            None => self.entries.push((key, calib)),
+        match self.entries.iter_mut().find(|e| e.key == key) {
+            Some(slot) => slot.calib = calib,
+            None => self.entries.push(StoreEntry {
+                key,
+                calib,
+                meta: None,
+            }),
+        }
+    }
+
+    pub fn set_meta(&mut self, key: u64, meta: CalibrationMeta) {
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.key == key) {
+            slot.meta = Some(meta);
         }
     }
 
     pub fn remove(&mut self, key: u64) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|(k, _)| *k != key);
+        self.entries.retain(|e| e.key != key);
         self.entries.len() != before
     }
 
@@ -119,9 +159,13 @@ impl CalibrationStore {
         out.extend_from_slice(&STORE_MAGIC);
         out.extend_from_slice(&STORE_VERSION.to_le_bytes());
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        for (key, calib) in &self.entries {
-            out.extend_from_slice(&key.to_le_bytes());
-            out.extend_from_slice(&calib.to_bytes());
+        for entry in &self.entries {
+            out.extend_from_slice(&entry.key.to_le_bytes());
+            let meta = entry.meta.unwrap_or_default();
+            for v in meta.head_euler_deg.iter().chain([&meta.eye_distance_mm]) {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&entry.calib.to_bytes());
         }
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -136,12 +180,15 @@ impl CalibrationStore {
             return Err(StoreError::Corrupt("magic"));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != STORE_VERSION {
-            return Err(StoreError::Corrupt("version"));
-        }
+        let entry_len = match version {
+            STORE_VERSION => ENTRY_LEN,
+            STORE_VERSION_LEGACY => ENTRY_LEN_LEGACY,
+            _ => return Err(StoreError::Corrupt("version")),
+        };
+        let has_meta = version == STORE_VERSION;
         let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
         let expected = count
-            .checked_mul(ENTRY_LEN)
+            .checked_mul(entry_len)
             .and_then(|n| n.checked_add(HEADER_LEN + 4))
             .ok_or(StoreError::Corrupt("length"))?;
         if bytes.len() != expected {
@@ -162,9 +209,30 @@ impl CalibrationStore {
         for _ in 0..count {
             let key = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
             off += 8;
+            let mut meta = None;
+            if has_meta {
+                let mut vals = [0.0f32; 4];
+                for v in vals.iter_mut() {
+                    *v = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                    off += 4;
+                    if !v.is_finite() {
+                        return Err(StoreError::Corrupt("non-finite meta"));
+                    }
+                }
+                if vals[3] < 0.0 {
+                    return Err(StoreError::Corrupt("negative distance"));
+                }
+                meta = Some(CalibrationMeta {
+                    head_euler_deg: [vals[0], vals[1], vals[2]],
+                    eye_distance_mm: vals[3],
+                });
+            }
             let calib = GazeCalibration::from_bytes(&bytes[off..off + CALIB_BYTES])?;
             off += CALIB_BYTES;
             store.insert(key, calib);
+            if let Some(m) = meta {
+                store.set_meta(key, m);
+            }
         }
         Ok(store)
     }
@@ -314,7 +382,7 @@ mod tests {
             Err(StoreError::Corrupt("magic"))
         ));
 
-        for version in [0u16, 1, STORE_VERSION - 1, STORE_VERSION + 1, u16::MAX] {
+        for version in [0u16, 1, STORE_VERSION + 1, u16::MAX] {
             let mut bad_version = bytes.clone();
             bad_version[4..6].copy_from_slice(&version.to_le_bytes());
             assert!(
@@ -353,26 +421,73 @@ mod tests {
     #[test]
     fn corrupt_inner_record_reports_calib_error() {
         let (store, _, _) = two_entry_store();
+        let record = HEADER_LEN + 8 + META_LEN;
         let mut bytes = store.to_bytes();
-        // Entry 0 starts at HEADER_LEN: 8-byte key then the OGCL record.
-        bytes[HEADER_LEN + 8] = b'Z'; // inner magic
+        // Entry 0 starts at HEADER_LEN: key (8 B), meta (16 B), then the OGCL record.
+        bytes[record] = b'Z'; // inner magic
         assert!(matches!(
             CalibrationStore::from_bytes(&with_crc(bytes.clone())),
             Err(StoreError::Calib(CalibError::BadFormat("magic")))
         ));
         // Inner format version mismatch (bytes 4..6 of the record).
         let mut version = store.to_bytes();
-        version[HEADER_LEN + 8 + 4] = 0xEE;
+        version[record + 4] = 0xEE;
         assert!(matches!(
             CalibrationStore::from_bytes(&with_crc(version)),
             Err(StoreError::Calib(CalibError::BadFormat("version")))
         ));
         // Feature-count field mismatch (bytes 6..8 of the record).
         let mut features = store.to_bytes();
-        features[HEADER_LEN + 8 + 6] = 3;
+        features[record + 6] = 3;
         assert!(matches!(
             CalibrationStore::from_bytes(&with_crc(features)),
             Err(StoreError::Calib(CalibError::BadFormat(_)))
+        ));
+    }
+
+    #[test]
+    fn meta_round_trips_and_legacy_v2_files_still_load() {
+        let mut store = CalibrationStore::new();
+        let k = device_key("cam-meta", 9);
+        store.insert(k, sample_calib(0.0));
+        assert!(store.get_meta(k).is_none());
+        let meta = CalibrationMeta {
+            head_euler_deg: [1.5, 3.2, -2.4],
+            eye_distance_mm: 512.0,
+        };
+        store.set_meta(k, meta);
+        let loaded = CalibrationStore::from_bytes(&store.to_bytes()).unwrap();
+        assert_eq!(loaded.get_meta(k), Some(&meta));
+        assert!(loaded.get(k).is_some());
+
+        // Hand-build a version-2 file from the same entry: key + OGCL record, no meta block.
+        let calib = sample_calib(0.0);
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(&STORE_MAGIC);
+        v2.extend_from_slice(&STORE_VERSION_LEGACY.to_le_bytes());
+        v2.extend_from_slice(&1u32.to_le_bytes());
+        v2.extend_from_slice(&k.to_le_bytes());
+        v2.extend_from_slice(&calib.to_bytes());
+        v2.extend_from_slice(&[0u8; 4]);
+        let v2 = with_crc(v2);
+        let legacy = CalibrationStore::from_bytes(&v2).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy.get(k).unwrap().weights(), calib.weights());
+        assert!(legacy.get_meta(k).is_none());
+
+        // Non-finite or negative metadata is rejected.
+        let mut bad = store.to_bytes();
+        bad[HEADER_LEN + 8..HEADER_LEN + 12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(matches!(
+            CalibrationStore::from_bytes(&with_crc(bad)),
+            Err(StoreError::Corrupt("non-finite meta"))
+        ));
+        let mut neg = store.to_bytes();
+        let dist = HEADER_LEN + 8 + 12;
+        neg[dist..dist + 4].copy_from_slice(&(-1.0f32).to_le_bytes());
+        assert!(matches!(
+            CalibrationStore::from_bytes(&with_crc(neg)),
+            Err(StoreError::Corrupt("negative distance"))
         ));
     }
 

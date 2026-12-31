@@ -6,14 +6,27 @@
 //! `optic_core::geometry`, and persisted through `CalibrationStore` under
 //! `device_key(camera, edid_hash)`.
 
-use crate::calibration_store::{device_key, CalibrationStore};
-use optic_core::geometry::{CalibError, CalibrationSample, GazeCalibration};
+use crate::calibration_store::{device_key, CalibrationMeta, CalibrationStore};
+use optic_core::geometry::{
+    CalibError, CalibrationSample, DriftCorrection, DriftError, GazeCalibration, GazeMapping,
+    CALIB_MIN_CONFIDENCE,
+};
 use optic_core::vision::blendshape_calib_features;
 use optic_protocol::VisionTelemetry;
 use std::path::PathBuf;
 
+/// Head-pose deviation thresholds (degrees) between live telemetry and the calibrated reference
+/// that raise `status_flags::GAZE_POSE_OFFSET`. Measured calibration-vs-verify drift was
+/// yaw ~3.7 deg, pitch ~2.6 deg (a good same-posture verify stayed under 0.5 deg).
+pub const POSE_OFFSET_YAW_DEG: f32 = 3.0;
+pub const POSE_OFFSET_PITCH_DEG: f32 = 2.5;
+pub const POSE_OFFSET_ROLL_DEG: f32 = 4.0;
+/// Relative eye-distance change from the calibrated reference that raises the offset flag.
+pub const POSE_OFFSET_DISTANCE_REL: f32 = 0.12;
+
 /// Maximum number of sample slots in one session (`sample_index` is a `u8`, clamped to this).
-pub const MAX_SAMPLES: usize = 64;
+/// 128 slots fit a dense 15-point calibration (15 x 6 = 90 samples).
+pub const MAX_SAMPLES: usize = 128;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SubmitError {
@@ -40,6 +53,10 @@ pub struct GazeCalibrationSession {
     slots: Vec<Option<CalibrationSample>>,
     started: bool,
     active: Option<GazeCalibration>,
+    drift: DriftCorrection,
+    meta: Option<CalibrationMeta>,
+    /// Per-slot reference posture `[yaw, pitch, roll, eye_distance_mm]` captured at submit time.
+    refs: Vec<Option<[f32; 4]>>,
     key: u64,
     path: Option<PathBuf>,
 }
@@ -56,6 +73,9 @@ impl GazeCalibrationSession {
             slots: Vec::new(),
             started: false,
             active: None,
+            drift: DriftCorrection::identity(),
+            meta: None,
+            refs: Vec::new(),
             key: device_key("", 0),
             path: CalibrationStore::default_path(),
         }
@@ -65,19 +85,35 @@ impl GazeCalibrationSession {
     pub fn configure(&mut self, path: Option<PathBuf>, key: u64) {
         self.path = path;
         self.key = key;
-        self.active = self.load_saved();
+        self.reload();
     }
 
     /// Switch device key (e.g. after the camera is opened) and reload the saved calibration.
     pub fn set_key(&mut self, key: u64) {
         self.key = key;
-        self.active = self.load_saved();
+        self.reload();
     }
 
-    fn load_saved(&self) -> Option<GazeCalibration> {
+    fn reload(&mut self) {
+        let saved = self.load_saved();
+        match saved {
+            Some((calib, meta)) => {
+                self.active = Some(calib);
+                self.meta = meta;
+            }
+            None => {
+                self.active = None;
+                self.meta = None;
+            }
+        }
+        self.drift = DriftCorrection::identity();
+    }
+
+    fn load_saved(&self) -> Option<(GazeCalibration, Option<CalibrationMeta>)> {
         let path = self.path.as_ref()?;
         let store = CalibrationStore::load(path).ok()?;
-        store.get(self.key).cloned()
+        let calib = store.get(self.key).cloned()?;
+        Some((calib, store.get_meta(self.key).copied()))
     }
 
     pub fn key(&self) -> u64 {
@@ -96,9 +132,25 @@ impl GazeCalibrationSession {
         self.active.as_ref()
     }
 
+    pub fn active_drift(&self) -> DriftCorrection {
+        self.drift
+    }
+
+    pub fn active_meta(&self) -> Option<CalibrationMeta> {
+        self.meta
+    }
+
+    /// Base calibration plus the active drift correction, when a calibration is loaded.
+    pub fn mapping(&self) -> Option<GazeMapping> {
+        self.active
+            .as_ref()
+            .map(|calib| GazeMapping::with_drift(calib.clone(), self.drift))
+    }
+
     /// Begin a new session: drop collected samples, keep the active calibration.
     pub fn start(&mut self) {
         self.slots.clear();
+        self.refs.clear();
         self.started = true;
     }
 
@@ -143,8 +195,21 @@ impl GazeCalibrationSession {
         };
         if self.slots.len() <= idx {
             self.slots.resize(idx + 1, None);
+            self.refs.resize(idx + 1, None);
         }
         self.slots[idx] = Some(sample);
+        let z = face.eye_center_raw_mm[2];
+        let z = if z.is_finite() && z > 0.0 && z < 5000.0 {
+            z
+        } else {
+            0.0
+        };
+        self.refs[idx] = Some([
+            face.head_euler_deg[0],
+            face.head_euler_deg[1],
+            face.head_euler_deg[2],
+            z,
+        ]);
         Ok(())
     }
 
@@ -152,20 +217,100 @@ impl GazeCalibrationSession {
     pub fn commit(&mut self) -> Result<GazeCalibration, CalibError> {
         let samples: Vec<CalibrationSample> = self.slots.iter().flatten().copied().collect();
         let calib = GazeCalibration::fit(&samples)?;
+        let mut head_sum = [0.0f64; 3];
+        let mut head_n = 0u32;
+        let mut dist_sum = 0.0f64;
+        let mut dist_n = 0u32;
+        for (slot, reference) in self.slots.iter().zip(self.refs.iter()) {
+            let (Some(s), Some(r)) = (slot, reference) else {
+                continue;
+            };
+            if s.confidence < CALIB_MIN_CONFIDENCE {
+                continue;
+            }
+            for k in 0..3 {
+                head_sum[k] += r[k] as f64;
+            }
+            head_n += 1;
+            if r[3] > 0.0 {
+                dist_sum += r[3] as f64;
+                dist_n += 1;
+            }
+        }
+        let meta = if head_n > 0 {
+            let n = head_n as f64;
+            Some(CalibrationMeta {
+                head_euler_deg: [
+                    (head_sum[0] / n) as f32,
+                    (head_sum[1] / n) as f32,
+                    (head_sum[2] / n) as f32,
+                ],
+                eye_distance_mm: if dist_n > 0 {
+                    (dist_sum / dist_n as f64) as f32
+                } else {
+                    0.0
+                },
+            })
+        } else {
+            None
+        };
         if let Some(path) = self.path.as_ref() {
             let mut store = CalibrationStore::load(path).unwrap_or_default();
             store.insert(self.key, calib.clone());
+            if let Some(m) = meta {
+                store.set_meta(self.key, m);
+            }
             let _ = store.save(path);
         }
         self.active = Some(calib.clone());
+        self.meta = meta;
+        self.drift = DriftCorrection::identity();
         Ok(calib)
+    }
+
+    /// Fit a session drift correction (stretch + translate) from the collected samples against
+    /// the active calibration. The base calibration and the stored file are left untouched.
+    pub fn commit_drift(&mut self) -> Result<DriftCorrection, DriftError> {
+        let Some(calib) = self.active.as_ref() else {
+            return Err(DriftError::NoCalibration);
+        };
+        let good: Vec<&CalibrationSample> = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|s| {
+                s.confidence >= CALIB_MIN_CONFIDENCE
+                    && s.gaze_raw_rad.iter().all(|v| v.is_finite())
+                    && s.head_euler_deg.iter().all(|v| v.is_finite())
+                    && s.blend_gaze.iter().all(|v| v.is_finite())
+                    && s.target_uv.iter().all(|v| v.is_finite())
+            })
+            .collect();
+        let predicted: Vec<[f32; 2]> = good
+            .iter()
+            .map(|s| {
+                calib.predict_unclamped(s.gaze_raw_rad, s.head_euler_deg, s.blend_gaze)
+            })
+            .collect();
+        let targets: Vec<[f32; 2]> = good.iter().map(|s| s.target_uv).collect();
+        let drift = DriftCorrection::fit(&predicted, &targets)?;
+        self.drift = drift;
+        Ok(drift)
+    }
+
+    /// Drop the session drift correction (the base calibration stays active).
+    pub fn clear_drift(&mut self) {
+        self.drift = DriftCorrection::identity();
     }
 
     /// Drop the session and the active calibration, and remove the persisted entry.
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.refs.clear();
         self.started = false;
         self.active = None;
+        self.meta = None;
+        self.drift = DriftCorrection::identity();
         if let Some(path) = self.path.as_ref() {
             if let Ok(mut store) = CalibrationStore::load(path) {
                 if store.remove(self.key) {
@@ -362,5 +507,126 @@ mod tests {
         s.submit(0, &f, [0.5, 0.5]).unwrap();
         assert!(matches!(s.commit(), Err(CalibError::TooFewSamples { .. })));
         assert!(s.active().is_none());
+    }
+
+    fn fit_linear_calib(s: &mut GazeCalibrationSession, path: &std::path::Path, key: u64) {
+        s.configure(Some(path.to_path_buf()), key);
+        s.start();
+        let grid = [
+            (-0.3f32, -0.3f32),
+            (0.0, -0.3),
+            (0.3, -0.3),
+            (-0.3, 0.0),
+            (0.0, 0.0),
+            (0.3, 0.0),
+            (-0.3, 0.3),
+            (0.0, 0.3),
+            (0.3, 0.3),
+        ];
+        for (i, (gx, gy)) in grid.iter().enumerate() {
+            let f = frame(100 + i as u64, [*gx, *gy], [0.0; 3], 1.0, 1);
+            s.submit(i as u8, &f, [0.5 + gx, 0.5 - gy]).unwrap();
+        }
+        s.commit().expect("fit");
+    }
+
+    #[test]
+    fn commit_records_reference_posture_and_reloads_it() {
+        let path = temp_path("meta");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let key = device_key("cam-meta", 3);
+        let mut s = GazeCalibrationSession::new();
+        s.configure(Some(path.clone()), key);
+        s.start();
+        let grid = [-0.3f32, -0.15, 0.0, 0.15, 0.3];
+        for (i, gx) in grid.iter().enumerate() {
+            let mut f = frame(100 + i as u64, [*gx, 0.02], [1.0, 2.0, -3.0], 1.0, 1);
+            f.faces[0].eye_center_raw_mm = [10.0, 5.0, 500.0];
+            s.submit(i as u8, &f, [0.5 + gx, 0.52]).unwrap();
+        }
+        s.commit().expect("fit");
+        let meta = s.active_meta().expect("meta");
+        assert!((meta.head_euler_deg[0] - 1.0).abs() < 1e-4);
+        assert!((meta.head_euler_deg[1] - 2.0).abs() < 1e-4);
+        assert!((meta.head_euler_deg[2] + 3.0).abs() < 1e-4);
+        assert!((meta.eye_distance_mm - 500.0).abs() < 1e-3);
+
+        let mut s2 = GazeCalibrationSession::new();
+        s2.configure(Some(path.clone()), key);
+        assert_eq!(s2.active_meta(), Some(meta));
+        assert!(s2.active_drift().is_identity());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn drift_commit_fits_stretch_translate_and_resets_on_calibration_or_clear() {
+        let path = temp_path("drift");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let key = device_key("cam-drift", 4);
+        let mut s = GazeCalibrationSession::new();
+        fit_linear_calib(&mut s, &path, key);
+        assert!(matches!(
+            {
+                let mut fresh = GazeCalibrationSession::new();
+                fresh.configure(None, 1);
+                fresh.start();
+                fresh.submit(0, &frame(1, [0.1, 0.0], [0.0; 3], 1.0, 1), [0.5, 0.5]).unwrap();
+                fresh.commit_drift()
+            },
+            Err(DriftError::NoCalibration)
+        ));
+
+        // Five corner + centre samples: the base calibration predicts p, the user's current
+        // posture lands at target = [0.9*p.x + 0.05, 1.3*p.y - 0.15].
+        let calib = s.active().unwrap().clone();
+        s.start();
+        let pts = [(-0.3f32, -0.3f32), (0.3, -0.3), (0.0, 0.0), (-0.3, 0.3), (0.3, 0.3)];
+        let mut targets = Vec::new();
+        for (i, (gx, gy)) in pts.iter().enumerate() {
+            let p = calib.predict_unclamped([*gx, *gy], [0.0; 3], [0.0; 5]);
+            let target = [0.9 * p[0] + 0.05, 1.3 * p[1] - 0.15];
+            let f = frame(200 + i as u64, [*gx, *gy], [0.0; 3], 1.0, 1);
+            s.submit(i as u8, &f, target).unwrap();
+            targets.push((f, target));
+        }
+        let drift = s.commit_drift().expect("drift fit");
+        assert!((drift.x[0] - 0.9).abs() < 0.02, "{drift:?}");
+        assert!((drift.x[1] - 0.05).abs() < 0.02, "{drift:?}");
+        assert!((drift.y[0] - 1.3).abs() < 0.02, "{drift:?}");
+        assert!((drift.y[1] + 0.15).abs() < 0.02, "{drift:?}");
+        let mapping = s.mapping().expect("mapping");
+        for (f, target) in &targets {
+            let uv = mapping.predict(f.faces[0].gaze_raw_rad, f.faces[0].head_euler_deg, [0.0; 5]);
+            assert!((uv[0] - target[0]).abs() < 0.02 && (uv[1] - target[1]).abs() < 0.02, "{uv:?} vs {target:?}");
+        }
+        // The stored calibration itself is untouched by a drift commit.
+        let mut reload = GazeCalibrationSession::new();
+        reload.configure(Some(path.clone()), key);
+        assert_eq!(reload.active().unwrap().weights(), calib.weights());
+        assert!(reload.active_drift().is_identity());
+
+        s.clear_drift();
+        assert!(s.active_drift().is_identity());
+        assert!(s.mapping().unwrap().drift.is_identity());
+
+        // A new calibration commit also drops any active drift.
+        s.commit_drift().expect("refit from same samples");
+        assert!(!s.active_drift().is_identity());
+        s.commit().expect("recommit calibration");
+        assert!(s.active_drift().is_identity());
+
+        // Too few drift samples is rejected.
+        s.start();
+        s.submit(0, &frame(1, [0.1, 0.0], [0.0; 3], 1.0, 1), [0.5, 0.5]).unwrap();
+        assert!(matches!(
+            s.commit_drift(),
+            Err(DriftError::TooFewSamples { got: 1, need: 5 })
+        ));
+
+        s.commit_drift().ok();
+        s.clear();
+        assert!(s.active_drift().is_identity());
+        assert!(s.active_meta().is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

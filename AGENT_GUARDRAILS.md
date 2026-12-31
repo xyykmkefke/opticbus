@@ -68,6 +68,7 @@ Origin at the bound display centre, millimetres:
 | Blendshapes | separate MLP (`[1,146,2]` → 52); the 146-point subset includes the 10 iris slots, filled by the synthetic iris ring under mesh192 |
 | Palm / hand | `[1,192,192,3]` and `[1,224,224,3]` NHWC RGB in common conversions; world landmarks in metres |
 | `windows 0.58` | `IAMCameraControl` needs `Win32_Media_DirectShow`; `GUID_LIDSWITCH_STATE_CHANGE` needs `Win32_System_SystemServices` |
+| Appearance gaze models | evaluated offline in v1.1.9 and rejected: MobileGaze MobileOne S0 ONNX (4.97 MB) scored 31.8-50.8% target-mean error / 0-3 of 9 regions on two labelled 108-frame captures at 6.3-6.5 ms per 448x448 crop and +13.8-36.7 MB WS; L2CS-Net ONNX is 95.5 MB fp16 (ResNet-50), above the whole 45 MB budget. Do not add appearance models to `models/` without new offline evidence under the adoption rule |
 
 ## 6. Security rules for IPC
 
@@ -87,7 +88,25 @@ Origin at the bound display centre, millimetres:
 - Persist as the fixed 136-byte `OGCL` v6 binary record (magic + version + feature count + weights +
   residual + feature ranges + CRC32); bump the version whenever the feature definition changes
   (v6 = `HEAD_GAZE_GAIN = 0.5`).
-  not JSON.
+- Store container `OGST` v3: header (magic + version + count) + per entry `key (8 B) + meta (16 B:
+  reference head euler [yaw,pitch,roll] + eye_distance_mm) + OGCL (136 B)` + CRC32; v2 files (no
+  meta) still load; non-finite meta or negative distance is rejected as corrupt. The reference
+  posture is the mean of the confident submitted samples' reference poses.
+- **Session drift correction (v1.1.9).** `GazeMapping` = base calibration `predict_unclamped` ->
+  `DriftCorrection::apply` -> clamp [0,1]. `DriftCorrection` is per-axis stretch + offset
+  (`x' = gain * x + offset`, 4 parameters), fitted by least squares only with >= 5 finite confident
+  samples, >= 0.25 predicted span on each axis, gain in [0.5, 2.5] (`DriftError` otherwise). It lives
+  in host memory only, never rewrites the stored calibration, and resets to identity on calibration
+  commit/clear, drift clear, or device-key change. Control ops `CommitGazeDrift = 9` and
+  `ClearGazeDrift = 10` were appended without changing the frozen request/response layouts
+  (`PROTOCOL_VERSION` stays 1); status flags `GAZE_DRIFT_ACTIVE = 1<<4` and
+  `GAZE_POSE_OFFSET = 1<<5` (pose/distance thresholds 3 deg yaw / 2.5 deg pitch / 4 deg roll /
+  12% eye distance) fit the existing status byte.
+- **Calibration capture grids.** Default `optic-gaze-calibrate` stays 9-point 3x3 x6 = 54 samples;
+  `--dense` is a 15-point 5x3 x6 = 90-sample experimental mode (within `MAX_SAMPLES = 128`), and
+  `--drift` is the 5-point corners+centre x6 = 30-sample drift session. Live guidance shows face
+  width px target 240-310, eye distance mm and a +-8 deg head guide; the 40 ms trace appends
+  `face_px / eye_z / flags` (existing SAMPLE/COMMIT/VERIFY line formats stay parseable).
 
 ## 8. Round-3 rules (verified 2026-12-31)
 

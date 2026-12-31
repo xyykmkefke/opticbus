@@ -9,7 +9,7 @@
 use optic_core::engine::{Engine, Roi, TrackAction};
 use optic_core::filter::{OneEuroBank, OneEuroParams};
 use optic_core::geometry::{
-    backproject_eyes, gaze_angles, head_euler_deg, CameraModel, GazeCalibration, LM_LEFT_IRIS,
+    backproject_eyes, gaze_angles, head_euler_deg, CameraModel, GazeMapping, LM_LEFT_IRIS,
     LM_RIGHT_IRIS,
 };
 use optic_core::models::ModelOutput;
@@ -333,7 +333,7 @@ impl VisionPipeline {
         &mut self,
         frame: &FrameRef,
         roi: Roi,
-        calibration: Option<&GazeCalibration>,
+        calibration: Option<&GazeMapping>,
         timestamp_us: u64,
     ) -> Option<FaceOutcome> {
         let spec = self.face_spec;
@@ -425,7 +425,7 @@ impl VisionPipeline {
         };
 
         let uv_raw = match (calibration, gaze) {
-            (Some(cal), Some(g)) => Some(cal.predict(g, head, blend)),
+            (Some(mapping), Some(g)) => Some(mapping.predict(g, head, blend)),
             (None, Some(g)) => Some([
                 (0.5 + g[0] * 0.5).clamp(0.0, 1.0),
                 (0.5 - g[1] * 0.5).clamp(0.0, 1.0),
@@ -519,7 +519,7 @@ impl VisionPipeline {
         frame: &FrameRef,
         modality: Modality,
         timestamp_us: u64,
-        calibration: Option<&GazeCalibration>,
+        calibration: Option<&GazeMapping>,
     ) -> VisionTelemetry {
         self.last_crop_us = 0;
         let mut tele = empty_telemetry(timestamp_us);

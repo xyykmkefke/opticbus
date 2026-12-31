@@ -2,6 +2,55 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.9 — 2026-12-31
+
+### Added
+
+- **会话漂移校正（stretch-translate）**：`optic-core::geometry` 新增 `DriftCorrection`（逐轴
+  伸缩 + 平移，4 参数）与 `GazeMapping`（基础标定未限幅预测 → 漂移校正 → 限幅到 [0,1]）。
+  拟合要求 ≥5 个置信有限样本、每轴预测跨度 ≥0.25、增益在 [0.5, 2.5]，否则返回
+  `DriftError::{TooFewSamples,Degenerate,GainOutOfRange,NoCalibration}`。漂移只存在宿主内存中，
+  **不改写已存标定**，新标定 / 清除标定 / 清除漂移 / 切换设备键时复位。
+- **控制协议**：`ControlOp::CommitGazeDrift = 9`、`ControlOp::ClearGazeDrift = 10`（冻结结构体
+  布局不变，`PROTOCOL_VERSION` 仍为 1）；状态标志 `GAZE_DRIFT_ACTIVE = 1<<4`、
+  `GAZE_POSE_OFFSET = 1<<5`（实时头姿/眼距与标定参考姿态偏差超阈值：yaw 3° / pitch 2.5° /
+  roll 4° / 眼距 12%）。`optic-client` 增加 `commit_gaze_drift` / `clear_gaze_drift`
+  （`OpticClient` 与 `LeaseGuard`）。
+- **标定存储 v3**：每条记录在 `OGCL` 前附带 16 B 元数据（标定参考头姿 `[yaw,pitch,roll]` +
+  眼距 mm，提交时由置信样本的参考姿态求均值）；仍能读取 v2 文件（无元数据，标定保留）；非有限
+  元数据 / 负眼距视为损坏。
+- **标定采集升级（`optic-gaze-calibrate`）**：`Flow` 参数化目标网格与每点样本数；
+  默认 9 点（3×3 ×6 = 54 样本）不变，新增 `--dense`（15 点 5×3 ×6 = 90 样本）、
+  `--drift`（5 点角点+中心 ×6 = 30 样本，提交后走 `CommitGazeDrift`）、`--drift-clear`
+  （无界面清除会话漂移）；`MAX_SAMPLES` 64 → 128。窗口实时显示距离引导（人脸宽度 px 目标
+  240–310、眼距 mm）、头姿偏差（±8° 引导）以及 `gaze_drift_active` / `gaze_pose_offset` 警告；
+  40 ms 轨迹追加 `face_px / eye_z / flags`。
+- 测试 166 → **174**：`geometry` 漂移拟合/拒绝/映射 3 项、`calibration_store` 元数据往返与 v2
+  兼容 2 项、`gaze_calib` 参考姿态与漂移提交/复位 2 项、协议 op/标志解码 1 项、`gaze-calibrate`
+  网格与自定义目标 1 项；宿主 `--selftest` 增加漂移提交/清除往返。
+
+### Verification (offline + live, user present, 2026-12-31)
+
+- **实景漂移校正 A/B（用户在场）**：
+  - 9 点新标定（54 样本 `COMMIT ok`）后 `--drift` 5 点（30 样本 `DRIFT COMMIT ok`，状态标志
+    `gaze_calibrated + gaze_drift_active + gaze_pose_offset`，e2e 2.86 ms）→ 同会话 `--verify`
+    **9/9 区域、均值 14.0% / 最大 19.8%**。
+  - 15 点 `--dense` 新标定（90 样本 `COMMIT ok`）单独 `--verify` 仅 **4/9、22.3% / 34.9%**
+    （底排水平信号弱 + 较长采集期间头姿漂移）；随后同会话 `--drift` → `--verify` 恢复到
+    **9/9、均值 8.5% / 最大 23.9%**。说明 5 点漂移校正能救回对齐较差的标定；`--dense` 作为可选
+    实验模式保留，默认仍为 9 点。
+- **头姿归一化 / 特征离线实验（C）**：用现有标定/验证 dump（4 组标定 × 6 组验证）运行
+  `eval_gaze.py --adopt-check`：二次/交互项、纯注视、注视+眼睑、注视+眼睑+眉、分轴特征集、
+  显式 yaw/pitch 头姿项、k=0（无头姿补偿）全部被采纳规则否决（基线 `base8` 是唯一 0 配对变差的
+  候选）；k 扫描 0–1 与 λ 扫描 1e-6–1 显示 k=0.5 位于同姿态平坦最优区，跨姿态漂移改由 A 直接
+  校正；3D 旋转归一化 / roll 补偿 / 头姿线性项在日志级离线对照中也未稳定胜出。保留 `base8`
+  （`OGCL` v6、k=0.5、λ=1e-3）。
+- **外观模型离线评估（D）**：唯一体积可考虑的 MobileGaze MobileOne S0（4.97 MB ONNX，输入
+  448×448 RGB）在 2×108 帧标注标定数据上测试 1.0 / 1.3 / 1.6 / 2.0 / 2.5 裁剪比例：目标均值误差
+  **32–50%**、区域命中 **0–3/9**（几何法 8–14%、8–9/9），单次推理 **6.4–6.5 ms**，会话创建
+  +13.8 MB 工作集（30 次推理后 +36.7 MB）——精度、延迟、内存三项均不达标，否决；L2CS-Net 现有
+  ONNX 权重为 95.5 MB fp16（ResNet-50），无法放入 45 MB 预算，亦否决。
+
 ## v1.1.8 — 2026-12-31
 
 ### Changed

@@ -403,10 +403,16 @@ fn run_selftest() -> Result<(), String> {
     if started.status != control_status::OK {
         return Err(format!("calibration start rejected: status {}", started.status));
     }
-    for i in 0..5u8 {
-        let gx = i as f32 * 0.05 - 0.1;
-        let gy = (i % 3) as f32 * 0.04 - 0.04;
-        let yaw = (i as f32 - 2.0) * 2.0;
+    let base_pts = [
+        (-0.25f32, 0.2f32, -4.0f32, [0.15f32, 0.2f32]),
+        (0.25, 0.2, -2.0, [0.85, 0.2]),
+        (0.0, 0.0, 0.0, [0.5, 0.5]),
+        (-0.25, -0.2, 2.0, [0.15, 0.8]),
+        (0.25, -0.2, 4.0, [0.85, 0.8]),
+    ];
+    for (i, (gx, gy, yaw, target)) in base_pts.iter().enumerate() {
+        let (gx, gy, yaw) = (*gx, *gy, *yaw);
+        let i = i as u8;
         let mut frame = empty_telemetry();
         frame.timestamp_us = 2_000_000 + i as u64 * 16_666;
         frame.face_count = 1;
@@ -422,7 +428,7 @@ fn run_selftest() -> Result<(), String> {
             acquired2.lease_id,
         );
         req.sample_index = i;
-        req.target_uv = [0.5 + gx + yaw * 0.002, 0.5 + gy];
+        req.target_uv = [target[0] + yaw * 0.002, target[1]];
         req.frame_timestamp_us = frame.timestamp_us;
         let resp: ControlResponse = client.call(&req).map_err(|e| format!("calib submit: {e}"))?;
         if resp.status != control_status::OK || resp.frame_timestamp_us != frame.timestamp_us {
@@ -442,6 +448,72 @@ fn run_selftest() -> Result<(), String> {
     if committed.status != control_status::OK || state.active_calibration().is_none() {
         return Err(format!("calibration commit rejected: status {}", committed.status));
     }
+    if state.active_meta().is_none() {
+        return Err("calibration commit did not record the reference posture".into());
+    }
+    // Session drift correction: 5 stretched targets over the active calibration.
+    let started_drift: ControlResponse = client
+        .call(&request(
+            ControlOp::StartGazeCalibration,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        ))
+        .map_err(|e| format!("drift start: {e}"))?;
+    if started_drift.status != control_status::OK {
+        return Err("drift session start rejected".into());
+    }
+    let drift_pts = [
+        (-0.2f32, 0.2f32, [0.1f32, 0.1f32]),
+        (0.2, 0.2, [0.9, 0.1]),
+        (0.0, 0.0, [0.5, 0.5]),
+        (-0.2, -0.2, [0.1, 0.9]),
+        (0.2, -0.2, [0.9, 0.9]),
+    ];
+    for (i, (gx, gy, target)) in drift_pts.iter().enumerate() {
+        let mut frame = empty_telemetry();
+        frame.timestamp_us = 3_000_000 + i as u64 * 16_666;
+        frame.face_count = 1;
+        frame.faces[0].valid = 1;
+        frame.faces[0].confidence = 1.0;
+        frame.faces[0].gaze_confidence = 1.0;
+        frame.faces[0].gaze_raw_rad = [*gx, *gy];
+        state.publish(&frame, Modality::HeadEye, 0);
+        let mut req = request(
+            ControlOp::SubmitGazeSample,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        );
+        req.sample_index = i as u8;
+        req.target_uv = *target;
+        req.frame_timestamp_us = frame.timestamp_us;
+        let resp: ControlResponse = client.call(&req).map_err(|e| format!("drift submit: {e}"))?;
+        if resp.status != control_status::OK {
+            return Err(format!("drift sample {i} rejected: status {}", resp.status));
+        }
+    }
+    let committed_drift: ControlResponse = client
+        .call(&request(
+            ControlOp::CommitGazeDrift,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        ))
+        .map_err(|e| format!("drift commit: {e}"))?;
+    if committed_drift.status != control_status::OK || state.active_drift().is_identity() {
+        return Err(format!("drift commit rejected: status {}", committed_drift.status));
+    }
+    if state.active_calibration().is_none() {
+        return Err("drift commit dropped the base calibration".into());
+    }
+    let cleared_drift: ControlResponse = client
+        .call(&request(
+            ControlOp::ClearGazeDrift,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        ))
+        .map_err(|e| format!("drift clear: {e}"))?;
+    if cleared_drift.status != control_status::OK || !state.active_drift().is_identity() {
+        return Err(format!("drift clear rejected: status {}", cleared_drift.status));
+    }
     let cleared: ControlResponse = client
         .call(&request(
             ControlOp::ClearGazeCalibration,
@@ -458,7 +530,9 @@ fn run_selftest() -> Result<(), String> {
         acquired2.lease_id,
     ));
     let _ = std::fs::remove_dir_all(&calib_dir);
-    println!("calibration selftest ok: 5 samples paired, committed, persisted and cleared");
+    println!(
+        "calibration selftest ok: 5 samples paired, committed, persisted, drift-corrected and cleared"
+    );
     Ok(())
 }
 
@@ -522,8 +596,8 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
         let ts_us = started.elapsed().as_micros() as u64;
         let mut frame = zero_telemetry(ts_us);
         if let Some(pix) = captured_frame(&captured, &fmt) {
-            let calib = state.active_calibration();
-            frame = pipeline.process(&pix, modality, ts_us, calib.as_ref());
+            let mapping = state.active_mapping();
+            frame = pipeline.process(&pix, modality, ts_us, mapping.as_ref());
             crop_us.push(pipeline.last_crop_us);
             match pipeline.last_action {
                 "detect" => detects += 1,
@@ -543,7 +617,8 @@ fn run_capture(frames: usize, sla: bool, modality: Modality) -> Result<(), Strin
             crop_us.push(0);
         }
         frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
-        state.publish(&frame, modality, 0);
+        let flags = state.gaze_flags(Some(&frame));
+        state.publish(&frame, modality, flags);
         e2e_us.push(dequeue.elapsed().as_micros() as u64);
         if seen + 1 == frames {
             if let Ok(path) = std::env::var("OPTIC_DUMP_NV12") {
@@ -682,6 +757,8 @@ fn run_status(json: bool) -> i32 {
         (status_flags::LID_CLOSED, "lid_closed"),
         (status_flags::CAMERA_RECOVERING, "camera_recovering"),
         (status_flags::GAZE_CALIBRATED, "gaze_calibrated"),
+        (status_flags::GAZE_DRIFT_ACTIVE, "gaze_drift_active"),
+        (status_flags::GAZE_POSE_OFFSET, "gaze_pose_offset"),
     ]
     .iter()
     .filter(|(bit, _)| flags & bit != 0)
@@ -1168,8 +1245,8 @@ fn main() {
                     if let Some(p) = pipeline.as_mut() {
                         if p.set_modality(modality) {
                             model_error_logged = false;
-                            let calib = state.active_calibration();
-                            frame = p.process(&pix, modality, ts_us, calib.as_ref());
+                            let mapping = state.active_mapping();
+                            frame = p.process(&pix, modality, ts_us, mapping.as_ref());
                         } else if !model_error_logged {
                             model_error_logged = true;
                             eprintln!(
@@ -1180,7 +1257,8 @@ fn main() {
                     }
                 }
                 frame.e2e_latency_us = dequeue.elapsed().as_micros() as u32;
-                state.publish(&frame, modality, 0);
+                let flags = state.gaze_flags(Some(&frame));
+                state.publish(&frame, modality, flags);
             }
             Ok(None) => {}
             Err(_) => {

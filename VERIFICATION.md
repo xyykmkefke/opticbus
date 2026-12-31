@@ -1257,3 +1257,118 @@ pipeline (HeadEye): 366 detect / 10434 landmark frames, valid telemetry on 10799
   The active calibration file (15:19 mesh192) was not modified; v1.1.7's same-calibration verify
   scored 9/9 / 7.4%.
 - Not exercised: deliberate blink / low-contrast live test of the iris-failure path.
+
+## 14. Round-7: session drift correction + calibration capture upgrades (v1.1.9, 2026-12-31)
+
+### 14.1 What shipped
+
+- **A — session drift correction.** `optic-core::geometry`: `DriftCorrection { x: [gain, offset], y: [gain, offset] }`
+  (identity, `is_identity`, `apply` clamped to [0, 1], least-squares `fit(predicted, target)` per axis),
+  `DriftError { TooFewSamples, Degenerate(axis), GainOutOfRange, NoCalibration }`, constants
+  `DRIFT_MIN_SAMPLES = 5`, `DRIFT_MIN_SPAN = 0.25`, `DRIFT_MIN_GAIN = 0.5`, `DRIFT_MAX_GAIN = 2.5`, and
+  `GazeMapping { calibration, drift }` (`predict` = `calibration.predict_unclamped` → `drift.apply` → clamp).
+  `gaze_calib`: per-slot reference posture `[yaw, pitch, roll, eye_distance_mm]`, `commit` records the
+  mean reference posture as store metadata, `commit_drift` fits against the active calibration without
+  touching the store, `clear_drift` resets to identity; `reload`/`clear`/`commit` reset drift.
+  Protocol: `ControlOp::CommitGazeDrift = 9`, `ClearGazeDrift = 10` (frozen layouts unchanged,
+  `PROTOCOL_VERSION = 1`), status flags `GAZE_DRIFT_ACTIVE = 1<<4`, `GAZE_POSE_OFFSET = 1<<5`
+  (thresholds `POSE_OFFSET_YAW_DEG = 3.0`, `PITCH = 2.5`, `ROLL = 4.0`, `DISTANCE_REL = 0.12`);
+  `optic-client` adds `commit_gaze_drift` / `clear_gaze_drift` on `OpticClient` and `LeaseGuard`.
+  Host publishes flags via `HostState::gaze_flags(Some(&frame))` in both capture loops and after control ops.
+- **B — calibration capture upgrades.** Calibration store v3: each entry is `key (8 B) + meta (16 B:
+  head_euler_deg[3] + eye_distance_mm) + OGCL`; v2 files still load without meta; non-finite meta or
+  negative distance is `Corrupt`. `optic-gaze-calibrate`: `Flow::with_targets(targets, samples_per_target)`;
+  `--dense` = 15-point 5×3 grid ×6 = 90 samples (≤ `MAX_SAMPLES = 128`, was 64); `--drift` = 5-point
+  corners+centre ×6 = 30 samples committing via `CommitGazeDrift` (log tag `DRIFT COMMIT`); `--drift-clear`
+  headless clear; live guidance overlay (face width px target 240–310, eye distance mm, head euler ±8°
+  guide, drift-active and pose-offset warnings); trace lines append `face_px / eye_z / flags`.
+- **Protocol test:** `crates/optic-protocol/tests/layout.rs::drift_control_ops_decode_and_gaze_flags_are_distinct`
+  checks all 10 ops round-trip, 9/10 values, unknown 0/11/255 rejected, flag bits and status-word packing.
+
+### 14.2 Tests and selftests
+
+- `cargo test --workspace`: **174 passed** (client 9, core 72 + pnp 1, gaze-calibrate 8, host 66 + bin 3,
+  demo 5, protocol layout 4, audit 6). New: `geometry` drift fit/reject/mapping (3), `calibration_store`
+  meta round-trip + v2 legacy load (2), `gaze_calib` reference posture + drift commit/reset (2),
+  protocol op/flags (1), `gaze-calibrate` grid/custom flow (1); `ipc_pipe` malformed-op test updated for
+  ops 9/10 (unknown op now 11).
+- `cargo clippy --workspace --all-targets -- -D warnings`: 0.
+- `bash scripts/check.sh`: all green, including host `--selftest`:
+  `selftest ok: lease acquire/publish/read/release` +
+  `calibration selftest ok: 5 samples paired, committed, persisted, drift-corrected and cleared`
+  (also asserts `active_meta().is_some()`, drift non-identity after `CommitGazeDrift`, calibration kept,
+  identity after `ClearGazeDrift`), demo selftest and
+  `gaze-calibrate selftest ok: targets=9 samples_per_target=6 total_samples=54 retries_on_miss=1 region_hits=9/9`
+  (plus asserts drift 5×6 and dense 15×6 contiguous slot ranges).
+
+### 14.3 Live A/B (user present, 2026-12-31, minimal ORT DLL + `.ort` + shared arena)
+
+The v2 calibration file (158 B, 15:19) was loaded by the new host at start (status flags
+`gaze_calibrated` only, v2 read compatibility confirmed live), then replaced by fresh v1.1.9
+calibrations during the tests (174 B v3 with meta).
+
+1. **9-point fresh calibration (54 samples `COMMIT ok`, store v3)** → status `gaze_calibrated`
+   (then `gaze_pose_offset` when the live head pitch differed >2.5° from the recorded mean).
+2. **`--drift` 5-point (30 samples `DRIFT COMMIT ok`)** in the same host session → status flags
+   `["gaze_calibrated","gaze_drift_active","gaze_pose_offset"]`, e2e 2.856 ms → **`--verify` 9/9
+   regions, mean 14.0% / max 19.8%** (per-target errors: x −0.18..+0.12, y +0.04..+0.20).
+3. **`--dense` 15-point fresh calibration (90 samples `COMMIT ok`)** → status `gaze_calibrated` →
+   **`--verify` 4/9, mean 22.3% / max 34.9%** (x +0.06..+0.33 shifted right; dense samples show the
+   bottom-row horizontal response collapsing: raw x range −0.161..+0.034 vs −0.269..+0.101 top row,
+   and head pitch drifting +4.8° → +7.4° over the ~65 s capture).
+4. **Same session `--drift` 5-point → `--verify`**: **9/9 regions, mean 8.5% / max 23.9%**
+   (per-target errors within ±0.13 except bottom-right −0.21 y). This is the strongest live evidence
+   for A: a 30-sample drift fit rescues a poorly aligned dense calibration to 9/9 and 8.5%.
+
+`--dense` is kept as an optional experimental mode; the default remains the 9-point grid. The
+headless `--drift-clear` CLI path is covered by the host selftest round-trip (live CLI not exercised).
+
+### 14.4 Offline C — head-pose normalization / feature evaluation (existing data)
+
+`scripts/eval_gaze.py --matrix-calib lm_calib_{mesh192_r1,r3,v116,v116_r2}.txt --matrix-verify
+lm_{verify_mesh192_r1,mesh192_ort2,stock_verify,verify_r3b,verify_v116,verify_v116_r2}.txt --adopt-check`:
+
+- Cross-session matrix (k=0.5, λ=1e-3, 24 pairs): only 2 pairs reach 9/9 regions, 7 reach ≥8/9;
+  same-posture pairs score 8.3–14.0% / 8–9 hits while posture-drifted pairs score 13–44% / 3–8 hits.
+- Adoption rule (better on ≥2 calib runs, never worse on any cross-session pair): baseline `base8`
+  is the only candidate with 0 worse pairs; `base8 + wx2,wy2`, `+ wx2,wy2,wxwy`, gaze-only,
+  gaze+look, gaze+lids, `base8 + yaw,pitch`, per-axis u/v sets, and no-head k=0 are all **reject**
+  (worst deltas +4.1%..+23.8%).
+- `--candidates` on mesh192_r1 → verify_mesh192_r1: k sweep 0.00–1.00 changes cross target-mean
+  only 8.1%–8.7% (LOTO 10.7%–11.2%); λ sweep 1e-6–1 gives best target-mean 10.5%–11.6% LOTO at
+  λ ≤ 1e-2 but no consistent cross-run winner; k=0.5 sits in the flat same-posture optimum.
+- Log-level head-pose experiments (`~/.capy/work/headpose_eval.py`, 6 calib→verify pairs):
+  linear gain 0.0–1.0, independent yaw/pitch gains, roll term, full 3D rotation, scaled rotation and
+  explicit head-pose features were compared; lower gains help drifted runs (e.g. stock_verify 17.3% →
+  12.7% at k=0) but hurt same-posture runs (9/9 → 8/9 at k=0), rotation models are worse on drifted
+  data (24–33%), and explicit head features destabilise cross-posture (v116_r2 27.3% / 4 hits).
+  No variant dominates; posture drift is better handled by A (session drift correction) than by a
+  global feature change. **Decision: keep `base8` (OGCL v6, k=0.5, λ=1e-3).**
+
+### 14.5 Offline D — appearance-model evaluation
+
+Dataset: `~/.capy/work/calib_frames1` and `calib_frames2` (two labelled 9-target × 12-frame
+calibration captures, 108 frames each, 1280×720), face crop via bundled YuNet 2026may, ridge fit
+`1 + yaw_rad + pitch_rad → uv` with clamping (same calibration math as the host).
+
+| Model | Size | Crop scales tested | LOTO / cross target-mean | Region hits | Latency (448×448, ORT CPU intra 4) | Session memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| MobileGaze MobileOne S0 ONNX (yakhyo/uniface-weights, opset 20, 90-bin yaw/pitch) | 4.97 MB | 1.0 / 1.3 / 1.6 / 2.0 / 2.5 | 31.8–50.8% (best cross 33.5% s1→s2 at scale 1.0) | 0–3 / 9 | mean 6.31–6.54 ms, p50 6.25–6.46, p99 7.0–8.4 | +13.8 MB WS after session, +36.7 MB after 30 runs (Python ORT 1.32) |
+| L2CS-Net ResNet-50 fp16 ONNX (mlboydaisuke/L2CS-Gaze360-OpenVINO) | 95.5 MB | not run | — | — | ResNet-50 class, far above 4 ms | > 45 MB budget alone |
+
+- MobileGaze per-target outputs barely track the targets (yaw mean +17.3° std 4.7° on set 1,
+  +19.9° std 3.7° on set 2; pitch std 5.1–5.6°) — the 12.58° Gaze360 MAE of the model is larger than
+  the on-screen gaze signal it would need to resolve, and its predictions are dominated by face
+  pose/crop framing.
+- Compared with the geometric pipeline (8–14% / 8–9 hits same-posture, and 8.5% / 9 hits live after
+  drift correction) the appearance model is 3–6× worse in error, adds ~6.4 ms (e2e 2.7 ms → ~9 ms,
+  > 2× the 4 ms budget) and +14–37 MB memory (live WS already 51.3 MB vs 45 MB budget).
+- **Decision: reject both; no appearance model is shipped or added to the model manifest.**
+
+### 14.6 Not exercised
+
+- Deliberate blink / low-contrast live test of the iris-failure path (still pending).
+- `--drift-clear` via the live CLI (selftest covers the pipe round-trip).
+- `--sla` / 3-minute soak regression on v1.1.9 (the drift path is an identity mapping when no drift is
+  active — one 4-parameter multiply-add per frame; the v1.1.8 latency/memory measurements remain
+  representative and were not re-run).

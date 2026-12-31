@@ -132,6 +132,19 @@ impl OpticClient {
         Ok(())
     }
 
+    /// Fit a session drift correction (stretch + translate) from the samples submitted since
+    /// `start_gaze_calibration` against the active calibration. The calibration is kept.
+    pub fn commit_gaze_drift(&self, lease_id: u64) -> Result<(), ClientError> {
+        self.calibration_op(ControlOp::CommitGazeDrift, lease_id)?;
+        Ok(())
+    }
+
+    /// Drop the session drift correction; the active calibration stays.
+    pub fn clear_gaze_drift(&self, lease_id: u64) -> Result<(), ClientError> {
+        self.calibration_op(ControlOp::ClearGazeDrift, lease_id)?;
+        Ok(())
+    }
+
     fn calibration_op(&self, op: ControlOp, lease_id: u64) -> Result<ControlResponse, ClientError> {
         let resp = self
             .pipe
@@ -203,6 +216,16 @@ impl<'a> LeaseGuard<'a> {
     /// Clear the calibration for this lease.
     pub fn clear_gaze_calibration(&self) -> Result<(), ClientError> {
         self.client.clear_gaze_calibration(self.lease_id)
+    }
+
+    /// Fit and apply a session drift correction for this lease.
+    pub fn commit_gaze_drift(&self) -> Result<(), ClientError> {
+        self.client.commit_gaze_drift(self.lease_id)
+    }
+
+    /// Drop the session drift correction for this lease.
+    pub fn clear_gaze_drift(&self) -> Result<(), ClientError> {
+        self.client.clear_gaze_drift(self.lease_id)
     }
 
     /// Release explicitly; dropping the guard does the same.

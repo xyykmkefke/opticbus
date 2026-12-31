@@ -90,6 +90,61 @@ impl HostState {
         self.calibration.lock().unwrap().active().cloned()
     }
 
+    /// Base calibration + active session drift correction (what the pipeline maps gaze with).
+    pub fn active_mapping(&self) -> Option<optic_core::geometry::GazeMapping> {
+        self.calibration.lock().unwrap().mapping()
+    }
+
+    pub fn active_drift(&self) -> optic_core::geometry::DriftCorrection {
+        self.calibration.lock().unwrap().active_drift()
+    }
+
+    pub fn active_meta(&self) -> Option<crate::calibration_store::CalibrationMeta> {
+        self.calibration.lock().unwrap().active_meta()
+    }
+
+    /// Status flags describing the gaze state for one telemetry frame:
+    /// `GAZE_CALIBRATED` (calibration loaded), `GAZE_DRIFT_ACTIVE` (drift correction applied)
+    /// and `GAZE_POSE_OFFSET` (live head pose or eye distance moved away from the calibrated
+    /// reference posture).
+    pub fn gaze_flags(&self, frame: Option<&optic_protocol::VisionTelemetry>) -> u8 {
+        use crate::gaze_calib::{
+            POSE_OFFSET_DISTANCE_REL, POSE_OFFSET_PITCH_DEG, POSE_OFFSET_ROLL_DEG,
+            POSE_OFFSET_YAW_DEG,
+        };
+        use optic_protocol::status_flags;
+        let session = self.calibration.lock().unwrap();
+        let mut flags = 0u8;
+        if session.active().is_some() {
+            flags |= status_flags::GAZE_CALIBRATED;
+        }
+        if !session.active_drift().is_identity() {
+            flags |= status_flags::GAZE_DRIFT_ACTIVE;
+        }
+        if let (Some(meta), Some(f)) = (session.active_meta(), frame) {
+            let face = &f.faces[0];
+            if face.valid == 1 {
+                let d = meta.head_euler_deg;
+                let mut offset = (face.head_euler_deg[0] - d[0]).abs() > POSE_OFFSET_YAW_DEG
+                    || (face.head_euler_deg[1] - d[1]).abs() > POSE_OFFSET_PITCH_DEG
+                    || (face.head_euler_deg[2] - d[2]).abs() > POSE_OFFSET_ROLL_DEG;
+                let z = face.eye_center_raw_mm[2];
+                if meta.eye_distance_mm > 0.0
+                    && z.is_finite()
+                    && z > 0.0
+                    && (z - meta.eye_distance_mm).abs() / meta.eye_distance_mm
+                        > POSE_OFFSET_DISTANCE_REL
+                {
+                    offset = true;
+                }
+                if offset {
+                    flags |= status_flags::GAZE_POSE_OFFSET;
+                }
+            }
+        }
+        flags
+    }
+
     pub fn now_us(&self) -> u64 {
         self.start.elapsed().as_micros() as u64
     }
@@ -211,12 +266,35 @@ impl HostState {
                     (control_status::INVALID_REQUEST, 0, 0)
                 }
             }
+            ControlOp::CommitGazeDrift => {
+                if !table.owns_active(pid, req.lease_id) {
+                    (control_status::INVALID_REQUEST, 0, 0)
+                } else {
+                    match self.calibration.lock().unwrap().commit_drift() {
+                        Ok(_) => (control_status::OK, req.lease_id, 0),
+                        Err(e) => {
+                            eprintln!("gaze drift commit rejected: {e}");
+                            (control_status::INVALID_REQUEST, 0, 0)
+                        }
+                    }
+                }
+            }
+            ControlOp::ClearGazeDrift => {
+                if table.owns_active(pid, req.lease_id) {
+                    self.calibration.lock().unwrap().clear_drift();
+                    (control_status::OK, req.lease_id, 0)
+                } else {
+                    (control_status::INVALID_REQUEST, 0, 0)
+                }
+            }
         };
 
         let active = table.active_modality();
         let active_lease = table.active_lease_id();
         drop(table);
-        self.mailbox.set_status(active, 0);
+        let latest = self.mailbox.read_latest();
+        let flags = self.gaze_flags(latest.as_ref());
+        self.mailbox.set_status(active, flags);
 
         ControlResponse {
             magic: OPTIC_MAGIC,
@@ -951,7 +1029,7 @@ mod tests {
         for bytes in [
             raw_bytes(0, ControlOp::AcquireLease as u8, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, 0, Modality::Hand as u8),
-            raw_bytes(OPTIC_MAGIC, 9, Modality::Hand as u8),
+            raw_bytes(OPTIC_MAGIC, 11, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, 0xFF, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 4),
             raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 0xFF),
@@ -985,6 +1063,8 @@ mod tests {
             ControlOp::SubmitGazeSample,
             ControlOp::CommitGazeCalibration,
             ControlOp::ClearGazeCalibration,
+            ControlOp::CommitGazeDrift,
+            ControlOp::ClearGazeDrift,
         ] {
             let mut bytes = raw_bytes(OPTIC_MAGIC, op as u8, Modality::HeadEye as u8);
             bytes[6] = 0xFF; // sample_index far past MAX_SAMPLES

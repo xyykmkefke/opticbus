@@ -10,5 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 optic-protocol.workspace = true
+optic-core.workspace = true
 optic-client.workspace = true
 windows.workspace = true

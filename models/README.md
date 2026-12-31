@@ -116,3 +116,28 @@ grad_hy_42_58. The baseline dark centroid was best or tied on every LOTO / forwa
 settle filter (all 90 frames per run) every estimator degraded to 15-45% because early frames
 still carry unstable labels. **Decision: keep the existing classical dark-centroid estimator;
 no model or code change.**
+
+### Ellipse/Starburst and MediaPipe Iris (v1.1.11, evaluated, rejected)
+
+On 2026-12-31 two further candidates were evaluated on the same two labelled 108-frame captures
+with the >= 1.0 s settle filter:
+
+- **Ellipse / Starburst radial edge fit** (`iris_vertical_eval.py` variants `ellipse`,
+  `ellipse32`, `ellipse_g1`): LOTO r1 28.1-28.6% / 47.7-48.9% (3/9), LOTO r2 14.9-15.9% /
+  32.4-33.1% (7/9), r1->r2 24.4-27.0% / 38.5-42.1% (3/9), r2->r1 32.1-32.5% / 63.8-67.6% (3/9).
+  Worse than the dark centroid baseline (13.8% / 9.9%).
+- **MediaPipe Iris 71-landmark ONNX** (`iris_landmark_barracuda.onnx` from
+  `keijiro/IrisBarracuda`, 2,645,189 B, input `[1,3,64,64]` RGB in [-1,1], outputs 213 + 15,
+  `~/.capy/work/research/iris_landmark_eval.py`): 2x90 frames with a 2.3x eye crop. LOTO r1
+  27.9% / 58.4% (4/9), LOTO r2 14.5% / 29.0% (8/9), r1->r2 29.7% / 48.0% (3/9), r2->r1 30.3% /
+  55.6% (3/9). Per-eye latency mean 2.648 ms / p50 2.623 / p99 3.217 / max 3.442 (two eyes
+  ~5.30 ms/frame, above the 4 ms HeadEye budget); model is 2.65 MB plus an extra ORT session,
+  exceeding the ~0.8 MB memory headroom.
+- **BlazeGaze (WebEyeTrack)**: only Keras 3 (`blazegaze_mpiifacegaze.keras`, 912 KB) and
+  TF.js weights (624 KB) are published, no ONNX; the environment has no TensorFlow/Keras/tf2onnx;
+  it also requires a metric head-pose pipeline and on-device few-shot personalization. Not
+  evaluated; recorded as a future candidate.
+
+**Decision: keep the dark-centroid estimator; no new model or dependency is added.** The ONNX
+file stays outside the repository under `~/.capy/work/gaze_models/` and is not part of the
+manifest. Details in `VERIFICATION.md` chapter 16.

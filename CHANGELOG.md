@@ -2,6 +2,76 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.11 — 2026-12-31
+
+### Added
+
+- **眨眼/闭眼门控**：`optic-core::vision` 新增 `eye_openness`（16 点眼轮廓的旋转不变
+  眼裂开度比）与 `eye_aspect_ratio`（标准 EAR），`blink_gated` 采用实测阈值
+  （`BLINK_EAR_CLOSED = 0.20`、`BLINK_EAR_PARTIAL = 0.27`、`BLINK_SCORE_PARTIAL = 0.22`、
+  `BLINK_SCORE_CLOSED = 0.55`）。`pipeline.rs` 在虹膜检测前计算开度，`< 0.20` 时跳过经典虹膜
+  并用眼角中心填充 blendshape 输入；blendshape 算出后若门控命中则丢弃 gaze/eye_raw（`gaze_confidence = 0`、
+  `gaze_raw_rad = (0,0)`、`gaze_screen_uv = (0.5,0.5)`、滤波器复位），头姿与 blendshapes 保留。
+  **标定/验证/锚点现在要求 `gaze_confidence >= CALIB_MIN_CONFIDENCE`**（不再回退到人脸置信度），
+  闭眼帧不会被采进标定样本；`optic-gaze-calibrate` 轨迹新增 `gconf / blink / ear / ear2`。
+- **原生格式枚举 `--camera-formats`**：`camera_mf::enumerate_formats` 通过
+  `IMFSourceReader::GetNativeMediaType` 列出摄像头原生 subtype / 尺寸 / 帧率 / 帧率范围；
+  实测本机 35 个原生格式最高 **30 fps**（1280×720 MJPG/NV12 30 fps，640×480 等 30/15 fps，
+  YUY2 1280×720 仅 8 fps），不存在原生 60 fps 模式。
+- **`OPTIC_MF_DISABLE_CONVERTERS=1`**：AVP 关闭时设置 `MF_READWRITE_DISABLE_CONVERTERS`，
+  实测可正常打开（v1.1.8 在 AVP 开启时失败），但内存/延迟无收益（42.3–42.4 MB、e2e 2503.8/4071 µs
+  vs 默认 2504.8/4036 µs），作为诊断开关保留，不作默认。
+- **点击流在线漂移锚点**：协议新增 `ControlOp::SubmitGazeAnchor = 11`（复用 `target_uv` /
+  `frame_timestamp_us`，冻结结构体布局不变，未知 op 12/255 拒绝）；`optic-client` 增加
+  `submit_gaze_anchor`（`OpticClient` / `LeaseGuard`）；`GazeCalibrationSession::submit_anchor`
+  累计最多 64 个锚点，达到 8 个后用 `DriftCorrection::fit_robust`（Theil-Sen 中位斜率/截距 +
+  内点最小二乘，容忍误点击）刷新并持久化漂移；宿主 `--selftest` 增加 8 锚点真实管道往返。
+- **虹膜估计离线扩展**：`iris_vertical_eval.py` 新增 3 种椭圆/Starburst 径向边缘拟合估计器；
+  `iris_landmark_eval.py` 评估 MediaPipe Iris 71 点 ONNX（64×64 眼块输入）；结果均劣于现有
+  暗区质心，未改生产代码（详见 VERIFICATION 第 16 章）。
+
+### Changed
+
+- 标定样本与验证样本要求真实注视置信度（闭眼/降级帧不计入）；标定程序 UI 在门控时不再显示
+  中心准星，验证采样会等待下一帧有效注视。
+- 测试 178 → **182**：新增 `eye_openness_and_blink_gate`、`drift_robust_fit_ignores_outlier_anchors`、
+  `online_anchor_updates_drift_robustly_and_persists`、`mf_disable_converters_env_parsing`；
+  宿主 `--selftest` 增加在线锚点刷新与清除断言。
+
+### Verification (offline + live, user present, 2026-12-31)
+
+- **原生格式枚举**（`--camera-formats`）：35 个原生格式，最高 30 fps（无原生 60 fps）。
+- **最终 `--sla 120`**：120/120 有效，工作集 42.2–42.3 MB / 私有 26.5–26.6 MB / 20 线程，
+  crop 均值 92.8 / p99 366 µs，e2e 均值 **2438.4** / p50 2305 / p99 **3742** / max 6517 µs，
+  interval 33314.0 µs（30.0 fps），verdict PASS。
+- **眨眼门控实景**（`--check` 轨迹，276 帧）：门控命中 **131 帧**（`gconf = 0`），全部
+  `valid = 1`、`raw = (0,0)`、`uv = (0.5,0.5)`、头姿非零；门控区间 534–783 ms、3842–6028 ms、
+  7846–10845 ms、15182–17693 ms，睁眼段 `gconf = 1`。阈值在另一条轨迹上复核：闭眼段 101/101
+  命中、睁眼段 174 帧仅 1 帧误触。
+- **`OPTIC_MF_DISABLE_CONVERTERS=1`**：工作集 42.3–42.4 MB / 私有 26.6–26.7 MB，e2e 2503.8 /
+  p99 4071 µs，30.0 fps，PASS（与默认无差异）。
+- **ORT arena A/B**（AVP 关）：默认共享 arena 42.2–42.4 MB / 26.5–26.7 MB、e2e 2504.8/4036 µs；
+  `OPTIC_ORT_ARENA=off` **38.0–38.5 MB / 22.6–22.9 MB**、e2e 3221.8/8027 µs（PASS 但更慢）；
+  `=per` 45.6–45.7 MB / 37.1 MB、e2e 2483.4/3826 µs。默认仍为共享 arena；`off` 作为低内存
+  选项（38.5 MB，p99 8 ms）。
+- **在线锚点离线仿真**（`verify_redo1.log`）：基线 11.3% / 6/9；加合成漂移 12.0% / 6/9；
+  9 锚点 + 2 误点击的 3 次稳健拟合 10.6–10.8% / 7–9 命中；留一目标 11.9%。
+- **椭圆/Starburst 离线**：LOTO r1 28.1–28.6% / 47.7–48.9% 3/9、r2 14.9–15.9% / 32.4–33.1%
+  7/9、跨会话 24.4–27.0% / 38.5–42.1% 3/9，均劣于暗区质心（13.8% / 9.9%）；否决。
+- **MediaPipe Iris 71 点 ONNX 离线**（`iris_landmark_barracuda.onnx`，2,645,189 B）：LOTO r1
+  27.9% / 58.4% 4/9、r2 14.5% / 29.0% 8/9、跨会话 29.7% / 48.0% 3/9、30.3% / 55.6% 3/9；
+  单眼延迟 2.648 ms 均值 / p99 3.217 ms（双眼约 5.30 ms/帧，超 4 ms HeadEye 预算），模型 2.65 MB
+  且需额外 ORT 会话，超出 0.8 MB 余量；否决。
+- **BlazeGaze 调研**：WebEyeTrack 仅提供 Keras 3（`blazegaze_mpiifacegaze.keras` 912 KB）与
+  TF.js 权重（624 KB），无 ONNX；本机无 TensorFlow/Keras/tf2onnx；且需要 3D 头姿管线与设备端
+  few-shot 个人化；本轮未能离线评估，记录为后续候选。
+- **USB selective suspend**：当前电源计划 AC/DC 均为启用（0x1），可能是浸泡偶发采集停顿的原因；
+  未自动修改系统电源设置，建议需要时手动关闭。FrameServer 全局注册表开关未改动。
+- **浸泡（3600 帧，默认 AVP 关，最终二进制）**：3582/3600 有效（99.50%）、464 检测帧 / 3136 关键点帧，crop 均值 119.2 / p99 449 / max 936 µs，e2e 均值 **2544.9** / p50 2359 / p99 **4129** / max 7411 µs，interval 均值 33332.0 µs（30.0 fps），verdict PASS；内存峰值 **42.8 MB 工作集 / 28.2 MB 私有 / 20 线程**（漂移 42.4→42.6 / 26.8→27.0），125.3 s 完成
+- **离线**：`cargo test --workspace` **182 通过**（client 9、core 74 + PnP 1、gaze-calibrate 8、
+  host lib 72 + bin 3、demo 5、protocol layout 4、audit 6）；clippy `-D warnings` 0；
+  `bash scripts/check.sh` 全绿。
+
 ## v1.1.10 — 2026-12-31
 
 ### Added

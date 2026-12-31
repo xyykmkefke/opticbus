@@ -1,68 +1,68 @@
-# OpticBus v1.1.10 发布说明
+# OpticBus v1.1.11 发布说明
 
-2026-12-31 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。本版补齐**漂移治理闭环与 45 MB 工作集预算**：漂移校正跨重启持久化（30 分钟 TTL）、托盘直接启动标定/漂移校正/清除、相机默认关闭 Media Foundation 高级视频处理（AVP）使工作集从 50.6 MB 降到 **42.3 MB**；同时用逐帧亮度差证实 AVP 开启的“60 fps”是视频处理器把传感器 30 fps 每帧复制一份，默认关闭后真实信息率不变、e2e 更好、CPU 约减半。
+2026-12-31 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。本版聚焦**采集可信度与在线漂移治理**：新增眨眼/闭眼门控（闭眼不再输出伪注视，也不会被采进标定样本）、`--camera-formats` 原生格式枚举（实测相机最高 30 fps，无原生 60 fps）、点击流在线漂移锚点（协议 op 11 + 稳健 Theil-Sen 拟合）、`OPTIC_MF_DISABLE_CONVERTERS` 诊断开关；同时完成椭圆/Starburst 与 MediaPipe Iris 71 点 ONNX 离线评估（均否决）及 ORT arena 内存 A/B。
 
-## 本轮变化（相对 v1.1.9）
+## 本轮变化（相对 v1.1.10）
 
 | 主题 | 内容 |
 | --- | --- |
-| 打包 / 安装 | `package.ps1` 同时构建并打包 `optic-gaze-calibrate.exe` 与 `optic-parallax-demo.exe`（托盘标定菜单需要同级标定程序）；`install.ps1` 支持从解压 zip 目录安装（回退查找同级 exe）并安装标定/演示程序，从解压 zip 实测 `install ok` |
-| 漂移持久化 | `gaze_calib` 新增 `drift.bin`（与 `calibration.bin` 同目录）：46 B 记录（magic `OGDR`、version u16=1、设备 key u64、标定指纹 u32、drift x/y 各 2 个 f32、保存时间 u64、CRC32）；TTL 1800 s；标定指纹不匹配 / 过期 / 非有限 / 增益越界（[0.5, 2.5]）忽略；`reload()` 恢复，`commit()` / `clear()` / `clear_drift()` 删除，`commit_drift()` 写入；`OPTIC_DRIFT_PERSIST=0|off|false|disable` 可关（纯内存旧行为） |
-| 托盘菜单 | 右键菜单新增 `重新标定（9 点）`、`漂移校正（5 点）`（`--drift`）、`清除漂移校正`（`--drift-clear`），分隔线后为 `显示状态` / `退出 OpticBus`；`calibrate_exe_path()` 定位宿主同级 `optic-gaze-calibrate.exe`，`launch_calibrate` 启动，`calibrate_args_for` 映射命令号 |
-| 相机采集（45 MB 关键） | `OPTIC_MF_AVP` 默认关闭并在打开失败时自动回退开启；关闭后不再加载 D3D10Warp/d3d11/msvproc/dxgi 等 9 个模块（13.25 MB 映像），**工作集 42.2–42.3 MB（< 45 MB 预算）**、私有 26.5–26.6 MB、19 线程；新增 `OPTIC_MF_SUBTYPE=nv12\|yuy2\|mjpg` 诊断过滤 |
-| 重复帧发现 | AVP 开：时间戳均匀 16.67 ms（读回 @60fps），但 180 帧中 **90 帧与前一帧逐字节相同**（亮度差 <0.05），其余 89 帧差值 ≥5 —— 视频处理器把 30 fps 传感器每帧复制一份凑 60 fps；AVP 关：30 fps 每帧都是新的（0/179 重复，差值 ~3.6）。NV12 / YUY2 / 手动曝光 `-6` 均不改变；MJPG 无 AVP 解码不可用（@30、0 有效帧） |
-| 默认效果 | 真实信息率不变（30 个唯一帧/秒），工作集 42 MB、CPU 约减半、e2e 从 3154/5029 µs 降到 **2849/4741 µs**；`OPTIC_MF_AVP=1|on|true` 可强制旧行为（60 fps 时间戳 + 重复帧），`=0|off|false` 强制关闭（不回退） |
-| 虹膜估计离线评估 | 2×108 帧标注数据上比较 14 种估计器（暗区质心基线、行带 0.35–0.65 / 0.40–0.70 / 0.42–0.58 / 0.44–0.56 / 0.40–0.60 / 0.38–0.62、暗像素比例 8/16/20、列 35–65、Daugman 梯度环带 2.5–6.5 / 2–5 / 3–7 / 4–9、x-暗/y-梯度混合、grad_hy_42_58）；≥1.0 s 稳定帧（每轮 32 帧）下基线 `dark` 最好或并列（LOTO r1 13.8%/27.6% 7/9、LOTO r2 9.9%/13.9% 9/9、r1→r2 16.2%/27.5% 8/9、r2→r1 30.5%/42.2% 3/9），梯度类 15–78%；不筛稳定帧（每轮 90 帧）全体退化到 15–45%。保留经典暗区质心，不改代码 |
-| 测试 / 脚本 | 测试 174 → **178**（漂移持久化 1、托盘命令映射 1、AVP 环境解析 1、子类型过滤 1）；宿主 `--selftest` 增加 `drift.bin` 提交存在 / 清除删除断言；`soak.ps1` 注释说明 30 fps 下 10800 帧约 6 分钟 |
-| 文档 | `CHANGELOG.md`、`README.md`、`VERIFICATION.md` 第 15 章、`OPTIMIZATION.md` P0-9、`AGENT_GUARDRAILS.md`、`models/README.md`、工作区调研报告第 13 节 |
+| 眨眼/闭眼门控 | `eye_openness`（旋转不变眼裂开度）+ `eye_aspect_ratio`（标准 EAR）+ blendshape `eyeBlink` 联合门控；阈值 `EAR<0.20`、`EAR<0.27 && blink>=0.22`、`blink>=0.55`；命中时 `gaze_confidence=0`、`raw=(0,0)`、`uv=(0.5,0.5)`、滤波器复位，头姿与 blendshapes 保留；虹膜检测前 `EAR<0.20` 跳过经典虹膜并用眼角中心填充 blendshape 输入 |
+| 标定/验证加固 | 宿主 `SubmitGazeSample` / `SubmitGazeAnchor` 与标定程序采样/稳定性/验证均要求 `gaze_confidence >= CALIB_MIN_CONFIDENCE`（不再回退人脸置信度），闭眼/降级帧不会被采进标定；轨迹新增 `gconf / blink / ear / ear2` |
+| 原生格式枚举 | `optic-host --camera-formats` 通过 `GetNativeMediaType` 列出 subtype/尺寸/帧率/范围；本机 35 个格式最高 30 fps（1280×720 MJPG/NV12 30 fps，YUY2 1280×720 仅 8 fps） |
+| 采集属性开关 | `OPTIC_MF_DISABLE_CONVERTERS=1` 在 AVP 关时可正常打开（v1.1.8 在 AVP 开时失败），但内存/延迟无收益（42.3–42.4 MB、e2e 2503.8/4071 µs vs 默认 2504.8/4036 µs），保留为诊断开关 |
+| 在线漂移锚点 | `ControlOp::SubmitGazeAnchor = 11`（复用 `target_uv`/`frame_timestamp_us`，布局不变，未知 op 12/255 拒绝）；客户端 `submit_gaze_anchor`；宿主累计最多 64 锚点，达到 8 个用 `DriftCorrection::fit_robust`（Theil-Sen 中位斜率/截距 + 内点最小二乘）刷新并写入 `drift.bin`；宿主 `--selftest` 增加 8 锚点真实管道往返 |
+| 眨眼实景 | `--check` 276 帧中门控 131 帧（`gconf=0`），全部 `valid=1`、`raw=(0,0)`、`uv=(0.5,0.5)`、头姿非零；门控区间 534–783 / 3842–6028 / 7846–10845 / 15182–17693 ms，睁眼段 `gconf=1`；另一条轨迹复核闭眼段 101/101 命中、睁眼段 174 帧仅 1 帧误触 |
+| 椭圆/Starburst 离线 | 新增 3 种径向边缘 + 椭圆拟合估计器：LOTO r1 28.1–28.6% / 47.7–48.9% 3/9、r2 14.9–15.9% / 32.4–33.1% 7/9、跨会话 24.4–27.0% / 38.5–42.1% 3/9，均劣于暗区质心（13.8% / 9.9%）；否决 |
+| MediaPipe Iris 离线 | `iris_landmark_barracuda.onnx`（2,645,189 B，64×64 RGB，71+5 点）：LOTO r1 27.9% / 58.4% 4/9、r2 14.5% / 29.0% 8/9、跨会话 29.7% / 48.0% 3/9、30.3% / 55.6% 3/9；单眼 2.648 ms（p99 3.217 ms），双眼约 **5.30 ms/帧**（超 4 ms HeadEye 预算），模型 2.65 MB + 额外 ORT 会话超 0.8 MB 余量；否决 |
+| BlazeGaze 调研 | WebEyeTrack 仅提供 Keras 3（912 KB）与 TF.js 权重（624 KB），无 ONNX；本机无 TensorFlow/Keras/tf2onnx；需要 3D 头姿管线与设备端 few-shot 个人化；本轮未评估，记录为后续候选 |
+| ORT arena A/B | 默认共享 arena 42.2–42.4 MB / 26.5–26.7 MB、e2e 2504.8/4036 µs；`off` **38.0–38.5 MB / 22.6–22.9 MB**、e2e 3221.8/8027 µs（PASS 但更慢）；`per` 45.6–45.7 MB / 37.1 MB、e2e 2483.4/3826 µs；默认仍为共享 arena，`off` 可作低内存选项 |
+| 测试 / 脚本 | 测试 178 → **182**（眨眼门控、稳健漂移、在线锚点、converter 开关解析各 1）；宿主 `--selftest` 增加锚点刷新/清除；`soak.ps1` 不变 |
+| 文档 | `CHANGELOG.md`、`README.md`、`VERIFICATION.md` 第 16 章、`OPTIMIZATION.md` P0-10、`AGENT_GUARDRAILS.md`、`models/README.md`、工作区调研报告第 14 节 |
 
 ## 交付内容
 
 | 组件 | 说明 |
 | --- | --- |
-| `optic-host.exe` | 单实例托盘宿主：Media Foundation 相机（NV12/YUY2 1280×720，AVP 默认关闭、真实 30 唯一帧/秒）、ONNX Runtime CPU 推理（YuNet / FaceMesh 192 + 经典虹膜 / blendshapes / palm / hand）、调度加固、几何与滤波、注视标定 + 会话漂移校正（含 `drift.bin` 持久化）、4 槽 Seqlock 共享内存、命名管道租约仲裁（含 `CommitGazeDrift` / `ClearGazeDrift`）、崩溃回收、电源通知、`--selftest` / `--status [--json]` / `--frames` / `--sla` / `--check-models` / `--probe-models` / `--nv12` / `--yuy2` |
-| `onnxruntime.dll` | 极简构建 ORT 1.22.1（3,211,264 B，只加载 `.ort`），放在 exe 同目录；stock NuGet 1.22.1（11.84 MB）仍可用但只能配 `.onnx` |
+| `optic-host.exe` | 单实例托盘宿主：Media Foundation 相机（NV12/YUY2 1280×720，AVP 默认关闭、真实 30 唯一帧/秒，`--camera-formats` 枚举原生格式）、ONNX Runtime CPU 推理（YuNet / FaceMesh 192 + 经典虹膜 + 眨眼门控 / blendshapes / palm / hand）、调度加固、几何与滤波、注视标定 + 会话漂移校正（`drift.bin` 持久化 + 在线锚点）、4 槽 Seqlock 共享内存、命名管道租约仲裁（含 `SubmitGazeAnchor = 11`）、崩溃回收、电源通知、`--selftest` / `--status [--json]` / `--frames` / `--sla` / `--check-models` / `--probe-models` / `--nv12` / `--yuy2` / `--camera-formats` |
+| `onnxruntime.dll` | 极简构建 ORT 1.22.1（3,211,264 B，只加载 `.ort`），放在 exe 同目录；stock NuGet 1.22.1 仍可用但只能配 `.onnx` |
 | `models/` | 6 个 ONNX 模型 + 对应 6 个 `.ort`：`face_mesh_192`（默认地标）、`face_landmarker_v2`（可选回退）、YuNet、blendshapes、palm、hand（权重不入库，需按 `models/README.md` 自备/转换） |
-| `crates/optic-core` | 纯算力静态库：NV12/YUY2 → NCHW/NHWC 仿射裁剪（AVX2）、五个模型解码器 + mesh192 解码 + 经典虹膜检测、IPD 反投影 / 6-DoF PnP 头姿 / 视线角 / 8 特征岭回归校准 + `DriftCorrection`/`GazeMapping`、一欧元滤波、互斥模态状态机、两个无 criterion 基准 |
-| `crates/optic-client` | RAII 租约守卫 + 无锁遥测读取器（`latest` / `by_timestamp` / `wait_for_frame`）；标定与漂移便捷方法；`examples/minimal_client.rs` |
+| `crates/optic-core` | 纯算力静态库：NV12/YUY2 → NCHW/NHWC 仿射裁剪（AVX2）、五个模型解码器 + mesh192 解码 + 经典虹膜 + `eye_openness`/`eye_aspect_ratio`/`blink_gated`、IPD 反投影 / 6-DoF PnP 头姿 / 视线角 / 8 特征岭回归校准 + `DriftCorrection`（含 `fit_robust`）/`GazeMapping`、一欧元滤波、互斥模态状态机、两个无 criterion 基准 |
+| `crates/optic-client` | RAII 租约守卫 + 无锁遥测读取器；标定与漂移便捷方法 + `submit_gaze_anchor`；`examples/minimal_client.rs` |
 | `apps/optic-parallax-demo` | 透明 3 层视差卡片窗；`--region` 3×3 注视区域网格 |
-| `apps/optic-gaze-calibrate` | 全屏 9 点标定 / `--dense` 15 点 / `--drift` 5 点会话漂移校正（提示 "kept up to 30 min across restarts"）/ `--drift-clear` / `--verify` 精度验证（3×3 区域命中）/ `--check` 实时准星；实时距离与头姿引导、姿态偏移与漂移状态提示 |
+| `apps/optic-gaze-calibrate` | 全屏 9 点 / `--dense` 15 点 / `--drift` 5 点 / `--drift-clear` / `--verify` / `--check`；闭眼/降级帧不采样、不显示准星；轨迹含 `gconf / blink / ear / ear2` |
 | `scripts/` | `check.sh`、`install.ps1` / `uninstall.ps1`、`soak.ps1`、`eval_gaze.py`、`package.ps1` |
 
 安装：`powershell -ExecutionPolicy Bypass -File scripts\install.ps1`（装到 `%LOCALAPPDATA%\OpticBus\app`，
 可选 `-Autostart`），或解压 zip 后运行 `scripts\install.ps1`（zip 内已含 `optic-host.exe`、`optic-gaze-calibrate.exe`、
-`optic-parallax-demo.exe`、极简 dll、6 个 `.onnx` + 6 个 `.ort`、脚本与文档，共 28 个文件）。
+`optic-parallax-demo.exe`、极简 dll、6 个 `.onnx` + 6 个 `.ort`、脚本与文档）。
 
 ## 实测数据（i9-14900HX 笔记本，Windows 11，rustc 1.100.1）
 
-- **测试**：`cargo test --workspace` **178 项通过**（client 9、core 72 + PnP 1、gaze-calibrate 8、host lib 70 + bin 3、demo 5、protocol layout 4、audit 6）；`cargo clippy --workspace --all-targets -- -D warnings` 0；`scripts/check.sh` 全绿（含宿主 `--selftest` 的 `drift.bin` 提交存在 / 清除删除断言）。
-- **AVP A/B（用户在场，2026-12-31，`--sla 120`）**：
-  - AVP 开：工作集 50.6–50.7 MB / 私有 32.0–32.1 MB / 23–25 线程 / 67 模块；e2e 均值 3154.2 / p50 2953 / p99 5029 / max 14115 µs；interval 均值 16510 µs（60.6 fps 时间戳，含重复帧）。
-  - AVP 关：工作集 **42.2–42.3 MB** / 私有 **26.5–26.6 MB** / 19 线程 / 58 模块；e2e 均值 3087.6 / p50 2951 / p99 4947 / max 7834 µs；interval 均值 33321 µs（30.0 fps）。
-  - 默认关闭后复测：120/120 有效，crop 均值 114.9 / p99 415 µs，e2e 均值 **2849.4** / p50 2733 / p99 **4741** / max 6075 µs，interval 33306 µs（30.0 fps），verdict PASS；最终二进制复测：120/120 有效，crop 96.0 / 347 µs，e2e 均值 **2404.2** / p50 2259 / p99 **3751** / max 7273 µs，interval 33679.9 µs（29.7 fps），PASS。
-  - 关闭 AVP 后不再加载 9 个模块：D3D10Warp 5,967,872 B、d3d11 2,486,272 B、msvproc 1,617,920 B、dxgi 1,318,912 B、uxtheme 696,320 B、directxdatabasehelper 393,216 B、powrprof 385,024 B、dxcore 303,104 B、UMPDC 86,016 B（合计 13,254,656 B ≈ 12.6 MiB 映像）。
-- **重复帧验证**：AVP 开 180 帧（时间戳间隔 p10/p50/p90 均 16667 µs）中 90/179 帧与前一帧逐字节相同（亮度差 <0.05），其余 89 帧差值 ≥5；AVP 关 180 帧间隔 p50 32011 µs，0/179 帧重复（差值 ~3.6）。
-- **子类型 / 曝光探测**（`--sla 60`）：AVP 关 NV12 30.1 fps、YUY2 30.0 fps、MJPG 协商 @30 且 0 有效帧；手动曝光 `-6` 下 AVP 关 NV12/YUY2 仍 30.0 fps、AVP 开 NV12 60.7 fps。
-- **漂移持久化 + 托盘（用户在场）**：`--drift` 提交后 `drift.bin` 出现（46 B）；重启宿主后 `--status --json` 报 `gaze_calibrated + gaze_drift_active`，轨迹 flags `0x18,0x38`；托盘窗口存在；`CMD_DRIFT` 成功启动 `optic-gaze-calibrate.exe` 窗口；`CMD_DRIFT_CLEAR` 后 `drift.bin` 被删除；无残留进程（测试结束已清除漂移）。
-- **3 分钟浸泡（10800 帧，默认 AVP 关）**：浸泡（`soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass`）：400.9 s，**10768/10800 有效（99.70%）**，interval 均值 36685.8 / p50 32058 / p99 80019 / max 101879 µs（27.3 fps effective，30 唯一帧/秒 + 偶发采集停顿），crop 均值 89.2 / p99 348 µs，e2e 均值 **2377.6** / p50 2241 / p99 **3938** / max 21022 µs，verdict PASS；内存峰值 **44.2 MB 工作集 / 28.5 MB 私有 / 20 线程**（漂移 42.7→43.0 / 27.0→27.2 MB）——工作集与私有内存均低于 45 MB 预算，工作集余量 0.8 MB。
-- **虹膜估计离线**：14 种估计器在稳定帧（32 帧/轮）下基线 `dark` 最好或并列；梯度类 15–78%；不筛稳定帧（90 帧/轮）全体退化到 15–45%；保留现有经典暗区质心。
+- **测试**：`cargo test --workspace` **182 项通过**（client 9、core 74 + PnP 1、gaze-calibrate 8、host lib 72 + bin 3、demo 5、protocol layout 4、audit 6）；`cargo clippy --workspace --all-targets -- -D warnings` 0；`scripts/check.sh` 全绿（宿主 `--selftest` 含 `drift.bin` 与在线锚点断言）。
+- **原生格式**（`--camera-formats`）：35 个原生格式，最高 30 fps（1280×720 MJPG/NV12 30 fps，640×480 等 30/15 fps，YUY2 1280×720 仅 8 fps）。
+- **最终 `--sla 120`**：120/120 有效，工作集 42.2–42.3 MB / 私有 26.5–26.6 MB / 20 线程，crop 92.8 / p99 366 µs，e2e 均值 **2438.4** / p50 2305 / p99 **3742** / max 6517 µs，interval 33314.0 µs（30.0 fps），PASS。
+- **眨眼实景**：276 帧中门控 131 帧（`gconf=0`），全部 `valid=1`、`raw=(0,0)`、`uv=(0.5,0.5)`、头姿非零；门控区间 534–783 / 3842–6028 / 7846–10845 / 15182–17693 ms；睁眼段 `gconf=1`。阈值复核：闭眼段 101/101 命中、睁眼段 174 帧仅 1 帧误触。
+- **`OPTIC_MF_DISABLE_CONVERTERS=1`**：工作集 42.3–42.4 MB / 私有 26.6–26.7 MB，e2e 2503.8 / p99 4071 µs，30.0 fps，PASS（无收益，保留诊断）。
+- **ORT arena A/B**：默认共享 42.2–42.4 MB / 26.5–26.7 MB、e2e 2504.8/4036 µs；`off` 38.0–38.5 MB / 22.6–22.9 MB、e2e 3221.8/8027 µs；`per` 45.6–45.7 MB / 37.1 MB、e2e 2483.4/3826 µs。
+- **在线锚点离线仿真**：基线 11.3% / 6/9；加合成漂移 12.0% / 6/9；9 锚点 + 2 误点击 3 次稳健拟合 10.6–10.8% / 7–9 命中；留一目标 11.9%。
+- **离线评估否决**：椭圆/Starburst（LOTO r1 28.1–28.6% 3/9、r2 14.9–15.9% 7/9）与 MediaPipe Iris 71 点 ONNX（r1 27.9% 4/9、r2 14.5% 8/9；双眼 5.30 ms/帧；模型 2.65 MB）均不如现有暗区质心且超预算。
+- **3600 帧浸泡（最终二进制）**：3582/3600 有效（99.50%）、464 检测帧 / 3136 关键点帧，crop 均值 119.2 / p99 449 / max 936 µs，e2e 均值 **2544.9** / p50 2359 / p99 **4129** / max 7411 µs，interval 均值 33332.0 µs（30.0 fps），verdict PASS；内存峰值 **42.8 MB 工作集 / 28.2 MB 私有 / 20 线程**（漂移 42.4→42.6 / 26.8→27.0），125.3 s 完成
+- **USB selective suspend**：当前 AC/DC 均为启用（0x1）；未自动改系统设置，建议需要时手动关闭。FrameServer 注册表开关未改动。
 
 ## 已知限制
 
-- **默认输出为 30 个唯一帧/秒**（AVP 关闭，传感器原生上限）。v1.1.9 及更早版本报告的 60 fps 由 AVP 复制帧得到；如确需 60 Hz 时间戳可设 `OPTIC_MF_AVP=1`（代价：工作集回到约 50.6 MB、CPU 约翻倍、每帧重复一次）。
-- 45 MB 工作集预算在默认配置下达成（42.3 MB / 私有 26.5 MB）；`OPTIC_MF_AVP=1` 或 Windows 相机隐私 / FrameServer 栈（Windows.Media.dll 6.92 MB 等）仍会使工作集超过 45 MB。
-- 漂移持久化有效期 30 分钟（TTL），且与当前标定指纹绑定：重新标定 / 清除标定 / 清除漂移会删除 `drift.bin`；`OPTIC_DRIFT_PERSIST=0` 可退回纯内存。
-- 托盘菜单的三个标定命令会启动标定程序，需用户面向摄像头完成采集；菜单外观未人工目视确认（命令路径由实景脚本验证）。
-- `GAZE_POSE_OFFSET` 阈值来自单会话实测（yaw 3° / pitch 2.5° / roll 4° / 眼距 12%），是提醒而非门禁。
-- `--dense` 15 点标定实测不比 9 点更准，仅作为可选实验模式，默认仍为 9 点。
-- 经典虹膜依赖暗区对比度：普通闭眼仍返回暗区中心（眼睑/睫毛阴影超过对比度阈值），低对比/失焦才会触发降级（保留头姿与 blendshape）；降级路径由单元测试覆盖。
-- 极简 `onnxruntime.dll` 只加载 `.ort` 模型，且为本地源码构建产物（配方见 `models/README.md`）；stock NuGet DLL 需保留 `.onnx` 并可用 `OPTIC_FACE_MODEL=v2` 回退 478 点模型。
-- 重负载下 14 ms p99 预算仍不保证成立；标定跨会话仍会漂移（由会话漂移校正与姿态偏移提示缓解）；垂直方向仍是物理短板。
-- 外观端到端模型已评估（MobileGaze / L2CS-Net）但精度、延迟、内存均不达标，未纳入交付。
+- 眨眼门控阈值来自单用户/单相机实测（闭眼开度 0.20–0.25、blink 0.23–0.38；睁眼 0.28–0.36 / 0.09–0.24）；不同人/眼镜/距离可能需要调整，极端眯眼或低头可能偶发门控。
+- 默认仍为 30 个唯一帧/秒（`--camera-formats` 证实相机无原生 60 fps 模式）；`OPTIC_MF_AVP=1` 的 60 fps 是重复帧。
+- 在线锚点需要客户端在点击时调用 `submit_gaze_anchor`；本轮完成协议/客户端/宿主/离线仿真，未做真实点击流实景测试。
+- BlazeGaze 未评估（无 ONNX、缺 TensorFlow/Keras/tf2onnx、需要 3D 头姿与设备端个人化）；MediaPipe Iris 与椭圆拟合已否决。
+- 45 MB 工作集默认 42.2–42.4 MB（余量 ~0.8 MB 浸泡峰值 44.2 MB）；`OPTIC_ORT_ARENA=off` 可降到 38.5 MB 但 e2e p99 升到 8 ms；`OPTIC_MF_AVP=1` 会回到约 50.6 MB。
+- 漂移持久化 30 分钟 TTL 且绑定标定指纹；重新标定会清除 `drift.bin`。
+- Windows 相机隐私 / FrameServer 栈（Windows.Media.dll 6.92 MB 等）仍加载，AVP 无法移除。
+- 重负载下 14 ms p99 预算仍不保证成立；标定跨会话仍会漂移；垂直方向仍是物理短板；外观端到端模型未纳入交付。
 - YUY2-only 相机（本机协商 NV12）、合盖 / S0ix、显示器身份哈希未复验。
 
 ## 校验
 
-`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.10.zip` 并在旁边写入 `OpticBus-v1.1.10.zip.sha256`
-（`<sha256>  OpticBus-v1.1.10.zip`）；重新校验：`certutil -hashfile OpticBus-v1.1.10.zip SHA256`
-或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.10.zip`。
+`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.11.zip` 并在旁边写入 `OpticBus-v1.1.11.zip.sha256`
+（`<sha256>  OpticBus-v1.1.11.zip`）；重新校验：`certutil -hashfile OpticBus-v1.1.11.zip SHA256`
+或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.11.zip`。

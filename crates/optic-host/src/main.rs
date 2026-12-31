@@ -16,7 +16,9 @@
 //! with "显示状态" (balloon) and "退出 OpticBus" (sets the stop flag).
 
 use optic_core::pixel::{FrameRef, Nv12Frame, Yuy2Frame};
-use optic_host::camera_mf::{enumerate_devices, CameraSession, CapturedFrame, FrameFormat, MfGuard};
+use optic_host::camera_mf::{
+    enumerate_devices, enumerate_formats, CameraSession, CapturedFrame, FrameFormat, MfGuard,
+};
 use optic_host::ipc_pipe::{serve_pipe, HostState, PipeClient};
 use optic_host::ipc_shm::SharedMailbox;
 use optic_host::pipeline::{camera_model, empty_telemetry as zero_telemetry, VisionPipeline};
@@ -521,6 +523,59 @@ fn run_selftest() -> Result<(), String> {
     if drift_file.exists() {
         return Err("drift clear left the persisted drift behind".into());
     }
+    // Online click anchors: 8 confident frames refresh the drift without a calibration session.
+    let calib = state
+        .active_calibration()
+        .ok_or("anchor test: calibration disappeared")?;
+    let anchor_pts = [
+        (-0.25f32, -0.2f32),
+        (0.0, -0.2),
+        (0.25, -0.2),
+        (-0.25, 0.0),
+        (0.0, 0.0),
+        (0.25, 0.0),
+        (-0.25, 0.2),
+        (0.0, 0.2),
+        (0.25, 0.2),
+    ];
+    for (i, (gx, gy)) in anchor_pts.iter().enumerate() {
+        let mut frame = empty_telemetry();
+        frame.timestamp_us = 4_000_000 + i as u64 * 16_666;
+        frame.face_count = 1;
+        frame.faces[0].valid = 1;
+        frame.faces[0].confidence = 1.0;
+        frame.faces[0].gaze_confidence = 1.0;
+        frame.faces[0].gaze_raw_rad = [*gx, *gy];
+        state.publish(&frame, Modality::HeadEye, 0);
+        let p = calib.predict_unclamped([*gx, *gy], [0.0; 3], [0.0; 5]);
+        let mut req = request(
+            ControlOp::SubmitGazeAnchor,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        );
+        req.target_uv = [(0.9 * p[0] + 0.05).clamp(0.0, 1.0), (1.1 * p[1] - 0.05).clamp(0.0, 1.0)];
+        req.frame_timestamp_us = frame.timestamp_us;
+        let resp: ControlResponse = client.call(&req).map_err(|e| format!("anchor: {e}"))?;
+        if resp.status != control_status::OK || resp.frame_timestamp_us != frame.timestamp_us {
+            return Err(format!("gaze anchor {i} rejected: status {}", resp.status));
+        }
+    }
+    if state.active_drift().is_identity() || !drift_file.is_file() {
+        return Err("online anchors did not refresh and persist the drift".into());
+    }
+    let cleared_anchor_drift: ControlResponse = client
+        .call(&request(
+            ControlOp::ClearGazeDrift,
+            Modality::HeadEye,
+            acquired2.lease_id,
+        ))
+        .map_err(|e| format!("anchor drift clear: {e}"))?;
+    if cleared_anchor_drift.status != control_status::OK
+        || !state.active_drift().is_identity()
+        || drift_file.exists()
+    {
+        return Err("anchor drift clear failed".into());
+    }
     let cleared: ControlResponse = client
         .call(&request(
             ControlOp::ClearGazeCalibration,
@@ -538,8 +593,28 @@ fn run_selftest() -> Result<(), String> {
     ));
     let _ = std::fs::remove_dir_all(&calib_dir);
     println!(
-        "calibration selftest ok: 5 samples paired, committed, persisted, drift-corrected and cleared"
+        "calibration selftest ok: 5 samples paired, committed, persisted, drift-corrected, anchored and cleared"
     );
+    Ok(())
+}
+
+fn run_camera_formats(device_index: usize) -> Result<(), String> {
+    let _mf = MfGuard::start().map_err(|e| format!("mf start: {e}"))?;
+    let devices = enumerate_devices().map_err(|e| format!("enumerate: {e}"))?;
+    println!("video devices: {}", devices.len());
+    for d in &devices {
+        println!("  [{}] {}", d.index, d.name);
+    }
+    if devices.is_empty() {
+        return Err("no video capture device found".into());
+    }
+    let index = device_index.min(devices.len() - 1);
+    println!("native formats for device {index}:");
+    let formats = enumerate_formats(index).map_err(|e| format!("enumerate formats: {e}"))?;
+    for f in &formats {
+        println!("  {}", f.describe());
+    }
+    println!("total native formats: {}", formats.len());
     Ok(())
 }
 
@@ -1118,6 +1193,19 @@ fn main() {
                     eprintln!("{flag} run failed: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--camera-formats") {
+        let index = args
+            .get(pos + 1)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        match run_camera_formats(index) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("camera formats failed: {e}");
+                std::process::exit(1);
             }
         }
     }

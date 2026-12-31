@@ -145,6 +145,25 @@ impl OpticClient {
         Ok(())
     }
 
+    /// Submit an online click/dwell anchor (`target_uv` on the screen at `frame_timestamp_us`,
+    /// `0` = newest frame). The host pairs it with telemetry and robustly refreshes the session
+    /// drift correction once enough anchors have accumulated. Returns the paired frame timestamp.
+    pub fn submit_gaze_anchor(
+        &self,
+        lease_id: u64,
+        target_uv: [f32; 2],
+        frame_timestamp_us: u64,
+    ) -> Result<u64, ClientError> {
+        let mut req = request(ControlOp::SubmitGazeAnchor, Modality::HeadEye, lease_id);
+        req.target_uv = target_uv;
+        req.frame_timestamp_us = frame_timestamp_us;
+        let resp = self.pipe.call(&req)?;
+        if resp.status != control_status::OK {
+            return Err(ClientError::InvalidRequest);
+        }
+        Ok(resp.frame_timestamp_us)
+    }
+
     fn calibration_op(&self, op: ControlOp, lease_id: u64) -> Result<ControlResponse, ClientError> {
         let resp = self
             .pipe
@@ -226,6 +245,17 @@ impl<'a> LeaseGuard<'a> {
     /// Drop the session drift correction for this lease.
     pub fn clear_gaze_drift(&self) -> Result<(), ClientError> {
         self.client.clear_gaze_drift(self.lease_id)
+    }
+
+    /// Submit an online click/dwell anchor for this lease; see
+    /// [`OpticClient::submit_gaze_anchor`].
+    pub fn submit_gaze_anchor(
+        &self,
+        target_uv: [f32; 2],
+        frame_timestamp_us: u64,
+    ) -> Result<u64, ClientError> {
+        self.client
+            .submit_gaze_anchor(self.lease_id, target_uv, frame_timestamp_us)
     }
 
     /// Release explicitly; dropping the guard does the same.

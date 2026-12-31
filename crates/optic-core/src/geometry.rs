@@ -955,6 +955,92 @@ impl DriftCorrection {
             y: fit_drift_axis(&py, &ty, "vertical")?,
         })
     }
+
+    /// Robust stretch-translate fit for online click/dwell anchors: Theil-Sen median slope and
+    /// offset per axis, then a least-squares refinement on the inliers. Tolerates a minority of
+    /// misclicked anchors without letting them drag the gain out of range.
+    pub fn fit_robust(predicted: &[[f32; 2]], target: &[[f32; 2]]) -> Result<Self, DriftError> {
+        let pairs: Vec<([f32; 2], [f32; 2])> = predicted
+            .iter()
+            .zip(target.iter())
+            .filter(|(p, t)| p.iter().chain(t.iter()).all(|v| v.is_finite()))
+            .map(|(p, t)| (*p, *t))
+            .collect();
+        if pairs.len() < DRIFT_MIN_SAMPLES {
+            return Err(DriftError::TooFewSamples {
+                got: pairs.len(),
+                need: DRIFT_MIN_SAMPLES,
+            });
+        }
+        let px: Vec<f32> = pairs.iter().map(|(p, _)| p[0]).collect();
+        let py: Vec<f32> = pairs.iter().map(|(p, _)| p[1]).collect();
+        let tx: Vec<f32> = pairs.iter().map(|(_, t)| t[0]).collect();
+        let ty: Vec<f32> = pairs.iter().map(|(_, t)| t[1]).collect();
+        Ok(Self {
+            x: fit_drift_axis_robust(&px, &tx, "horizontal")?,
+            y: fit_drift_axis_robust(&py, &ty, "vertical")?,
+        })
+    }
+}
+
+fn median_f32(mut values: Vec<f32>) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let n = values.len();
+    Some(if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        0.5 * (values[n / 2 - 1] + values[n / 2])
+    })
+}
+
+fn fit_drift_axis_robust(pred: &[f32], target: &[f32], axis: &'static str) -> Result<[f32; 2], DriftError> {
+    let n = pred.len();
+    let lo = pred.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = pred.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if (hi - lo) < DRIFT_MIN_SPAN {
+        return Err(DriftError::Degenerate(axis));
+    }
+    let mut slopes = Vec::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let dp = pred[j] - pred[i];
+            if dp.abs() >= 0.04 {
+                let s = (target[j] - target[i]) / dp;
+                if s.is_finite() {
+                    slopes.push(s);
+                }
+            }
+        }
+    }
+    let gain = median_f32(slopes).ok_or(DriftError::Degenerate(axis))?;
+    if !gain.is_finite() {
+        return Err(DriftError::Degenerate(axis));
+    }
+    if !(DRIFT_MIN_GAIN..=DRIFT_MAX_GAIN).contains(&gain) {
+        return Err(DriftError::GainOutOfRange { axis, gain });
+    }
+    let offsets: Vec<f32> = (0..n).map(|i| target[i] - gain * pred[i]).collect();
+    let offset = median_f32(offsets.clone()).ok_or(DriftError::Degenerate(axis))?;
+    if !offset.is_finite() {
+        return Err(DriftError::Degenerate(axis));
+    }
+    let residuals: Vec<f32> = (0..n)
+        .map(|i| (gain * pred[i] + offset - target[i]).abs())
+        .collect();
+    let med_res = median_f32(residuals.clone()).unwrap_or(0.0);
+    let threshold = (med_res * 3.0).max(0.05);
+    let inliers: Vec<usize> = (0..n).filter(|&i| residuals[i] <= threshold).collect();
+    if inliers.len() >= DRIFT_MIN_SAMPLES && inliers.len() < n {
+        let px: Vec<f32> = inliers.iter().map(|&i| pred[i]).collect();
+        let tx: Vec<f32> = inliers.iter().map(|&i| target[i]).collect();
+        if let Ok(fit) = fit_drift_axis(&px, &tx, axis) {
+            return Ok(fit);
+        }
+    }
+    Ok([gain, offset])
 }
 
 fn fit_drift_axis(pred: &[f32], target: &[f32], axis: &'static str) -> Result<[f32; 2], DriftError> {
@@ -1614,6 +1700,36 @@ mod tests {
         assert!(DriftCorrection::identity().is_identity());
         // Clamps to the screen.
         assert_eq!(d.apply([-1.0, 2.0]), [0.0, 1.0]);
+    }
+
+
+    #[test]
+    fn drift_robust_fit_ignores_outlier_anchors() {
+        let mut pred = Vec::new();
+        let mut target = Vec::new();
+        for i in 0..10 {
+            let p = 0.05 + 0.09 * i as f32;
+            let q = 0.05 + 0.09 * i as f32;
+            pred.push([p, q]);
+            target.push([0.9 * p + 0.08, 0.85 * q + 0.12]);
+        }
+        // Two gross misclicks: one in each axis and one combined.
+        pred.push([0.20, 0.70]);
+        target.push([0.95, 0.05]);
+        pred.push([0.80, 0.30]);
+        target.push([0.10, 0.95]);
+        let robust = DriftCorrection::fit_robust(&pred, &target).expect("robust fit");
+        assert!((robust.x[0] - 0.9).abs() < 0.03, "x gain {:?}", robust.x);
+        assert!((robust.x[1] - 0.08).abs() < 0.03, "x off {:?}", robust.x);
+        assert!((robust.y[0] - 0.85).abs() < 0.03, "y gain {:?}", robust.y);
+        assert!((robust.y[1] - 0.12).abs() < 0.03, "y off {:?}", robust.y);
+        let robust_err = (robust.x[0] - 0.9).abs() + (robust.y[0] - 0.85).abs();
+        if let Ok(plain) = DriftCorrection::fit(&pred, &target) {
+            let plain_err = (plain.x[0] - 0.9).abs() + (plain.y[0] - 0.85).abs();
+            assert!(robust_err < plain_err, "robust {robust_err} plain {plain_err}");
+        }
+        let too_few = DriftCorrection::fit_robust(&pred[..4], &target[..4]);
+        assert!(matches!(too_few, Err(DriftError::TooFewSamples { .. })));
     }
 
     #[test]

@@ -12,10 +12,12 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFShutdown,
     MFStartup, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-    MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFMediaType_Video,
+    MF_LOW_LATENCY, MF_MT_FRAME_RATE, MF_MT_FRAME_RATE_RANGE_MAX, MF_MT_FRAME_RATE_RANGE_MIN,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFMediaType_Video,
     MFSTARTUP_LITE, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+    MF_READWRITE_DISABLE_CONVERTERS,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -172,6 +174,116 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, CameraError> {
     Ok(devices)
 }
 
+/// One native media type reported by the camera (before any Media Foundation conversion).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeFormat {
+    pub subtype: String,
+    pub width: usize,
+    pub height: usize,
+    pub fps: u32,
+    pub fps_min: u32,
+    pub fps_max: u32,
+}
+
+impl NativeFormat {
+    pub fn describe(&self) -> String {
+        let range = if self.fps_min > 0 && self.fps_max > 0 && self.fps_min != self.fps_max {
+            format!(" (range {}..{} fps)", self.fps_min, self.fps_max)
+        } else {
+            String::new()
+        };
+        format!(
+            "{:<4} {}x{} @{} fps{}",
+            self.subtype, self.width, self.height, self.fps, range
+        )
+    }
+}
+
+fn ratio_fps(v: u64) -> u32 {
+    let num = (v >> 32) as u32;
+    let den = (v & 0xFFFF_FFFF) as u32;
+    if num == 0 || den == 0 {
+        0
+    } else {
+        ((num as f64 / den as f64).round() as u32).max(1)
+    }
+}
+
+fn subtype_name(guid: &GUID) -> String {
+    if *guid == MFVideoFormat_NV12 {
+        "NV12".to_string()
+    } else if *guid == MFVideoFormat_YUY2 {
+        "YUY2".to_string()
+    } else if *guid == MFVideoFormat_MJPG {
+        "MJPG".to_string()
+    } else {
+        format!(
+            "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            guid.data1, guid.data2, guid.data3, guid.data4[0], guid.data4[1],
+            guid.data4[2], guid.data4[3], guid.data4[4], guid.data4[5], guid.data4[6], guid.data4[7]
+        )
+    }
+}
+
+/// Enumerate the camera's native media types (subtype, size, frame rate and range) without
+/// starting the stream. Used by `optic-host --camera-formats` to see whether the device offers
+/// a true 60 fps native mode instead of relying on Media Foundation frame-rate conversion.
+pub fn enumerate_formats(device_index: usize) -> Result<Vec<NativeFormat>, CameraError> {
+    let activates = enumerate_activates()?;
+    let activate = activates.get(device_index).ok_or(CameraError::NoDevice)?;
+    let source: windows::Win32::Media::MediaFoundation::IMFMediaSource =
+        unsafe { activate.ActivateObject()? };
+    let mut attrs: Option<IMFAttributes> = None;
+    unsafe { MFCreateAttributes(&mut attrs, 1)? };
+    let attrs = attrs.ok_or(CameraError::NoDevice)?;
+    let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, &attrs)? };
+    let mut out = Vec::new();
+    for index in 0..256u32 {
+        let mt = match unsafe {
+            reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, index)
+        } {
+            Ok(mt) => mt,
+            Err(_) => break,
+        };
+        let subtype = unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }
+            .map(|g| subtype_name(&g))
+            .unwrap_or_else(|_| "unknown".to_string());
+        let (mut width, mut height) = (0usize, 0usize);
+        if let Ok(size) = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) } {
+            width = (size >> 32) as usize;
+            height = (size & 0xFFFF_FFFF) as usize;
+        }
+        let fps = unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE) }
+            .map(ratio_fps)
+            .unwrap_or(0);
+        let fps_min = unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE_RANGE_MIN) }
+            .map(ratio_fps)
+            .unwrap_or(fps);
+        let fps_max = unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE_RANGE_MAX) }
+            .map(ratio_fps)
+            .unwrap_or(fps);
+        let format = NativeFormat {
+            subtype,
+            width,
+            height,
+            fps,
+            fps_min,
+            fps_max,
+        };
+        if !out.contains(&format) {
+            out.push(format);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.fps
+            .cmp(&a.fps)
+            .then_with(|| b.width.cmp(&a.width))
+            .then_with(|| b.height.cmp(&a.height))
+            .then_with(|| a.subtype.cmp(&b.subtype))
+    });
+    Ok(out)
+}
+
 impl CameraSession {
     /// Open a capture device and negotiate an NV12 1280x720 stream.
     ///
@@ -202,6 +314,9 @@ impl CameraSession {
         unsafe {
             if avp {
                 attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            }
+            if mf_disable_converters(std::env::var("OPTIC_MF_DISABLE_CONVERTERS").ok().as_deref()) {
+                attrs.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1)?;
             }
             attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
         }
@@ -476,6 +591,15 @@ fn mf_avp_mode(value: Option<&str>) -> Option<bool> {
     }
 }
 
+/// OPTIC_MF_DISABLE_CONVERTERS=1|on|true asks Media Foundation to skip converter insertion
+/// (only valid when the output type already equals the camera's native type).
+fn mf_disable_converters(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "enable" | "enabled")
+    )
+}
+
 /// OPTIC_MF_SUBTYPE: empty or unset = try NV12, YUY2, then MJPG; otherwise only the named
 /// device subtype is attempted (diagnostics / forcing a native 60 fps format).
 fn subtype_selected(filter: Option<&str>, name: &str) -> bool {
@@ -512,6 +636,15 @@ mod tests {
         assert!(subtype_selected(Some(" mjpg "), "MJPG"));
         assert!(!subtype_selected(Some("MJPG"), "NV12"));
         assert!(!subtype_selected(Some("yuy2"), "NV12"));
+    }
+
+    #[test]
+    fn mf_disable_converters_env_parsing() {
+        assert!(!mf_disable_converters(None));
+        assert!(!mf_disable_converters(Some("0")));
+        assert!(mf_disable_converters(Some("1")));
+        assert!(mf_disable_converters(Some(" on ")));
+        assert!(mf_disable_converters(Some("true")));
     }
 
     #[test]

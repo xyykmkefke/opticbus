@@ -377,6 +377,101 @@ pub fn fill_synthetic_iris(
     }
 }
 
+/// Eye openness (lid aperture ratio) of one eye contour in image pixels: the extent of the
+/// 16 contour points perpendicular to the corner-to-corner axis divided by that axis length.
+/// Roughly 0.25-0.40 for an open eye and below ~0.12 when the lids are closed.
+pub fn eye_openness(
+    landmarks: &[[f32; 3]; FACE_LANDMARK_COUNT],
+    contour: &[usize; 16],
+) -> Option<f32> {
+    let a = landmarks[contour[0]];
+    let b = landmarks[contour[8]];
+    if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+        return None;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let width = (dx * dx + dy * dy).sqrt();
+    if !width.is_finite() || width < 1.0 {
+        return None;
+    }
+    let nx = -dy / width;
+    let ny = dx / width;
+    let mx = (a[0] + b[0]) * 0.5;
+    let my = (a[1] + b[1]) * 0.5;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &idx in contour {
+        let p = landmarks[idx];
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return None;
+        }
+        let d = (p[0] - mx) * nx + (p[1] - my) * ny;
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    let ratio = (hi - lo) / width;
+    if ratio.is_finite() && ratio >= 0.0 {
+        Some(ratio)
+    } else {
+        None
+    }
+}
+
+/// Classic Eye Aspect Ratio over the central eyelid pairs of a 16-point eye contour:
+/// mean vertical distance of (144,160), (145,159), (153,161), (154,158) divided by the
+/// corner-to-corner distance (33,133). More sensitive to lid closure than the bounding box
+/// extent used by `eye_openness`.
+pub fn eye_aspect_ratio(
+    landmarks: &[[f32; 3]; FACE_LANDMARK_COUNT],
+    contour: &[usize; 16],
+) -> Option<f32> {
+    let dist = |a: usize, b: usize| -> Option<f32> {
+        let p = landmarks[contour[a]];
+        let q = landmarks[contour[b]];
+        if !p[0].is_finite() || !p[1].is_finite() || !q[0].is_finite() || !q[1].is_finite() {
+            return None;
+        }
+        Some(((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt())
+    };
+    let width = dist(0, 8)?;
+    if width < 1.0 {
+        return None;
+    }
+    let mut vertical = 0.0f32;
+    for &(a, b) in &[(3usize, 13usize), (4, 12), (5, 14), (6, 11)] {
+        vertical += dist(a, b)?;
+    }
+    let ratio = vertical / (4.0 * width);
+    if ratio.is_finite() && ratio >= 0.0 {
+        Some(ratio)
+    } else {
+        None
+    }
+}
+
+/// Empirical blink-gate thresholds measured on the reference 720p camera (open eyes:
+/// openness 0.28-0.36 and blendshape eyeBlink 0.09-0.24; closed eyes: openness 0.20-0.25 and
+/// eyeBlink 0.23-0.38): very low openness alone, low openness combined with a moderate blink
+/// score, or a very high blink score alone.
+pub const BLINK_EAR_CLOSED: f32 = 0.20;
+pub const BLINK_EAR_PARTIAL: f32 = 0.27;
+pub const BLINK_SCORE_PARTIAL: f32 = 0.22;
+pub const BLINK_SCORE_CLOSED: f32 = 0.55;
+
+/// True when the geometric lid aperture and/or the blendshape blink score say the eyes are
+/// closed. `ear` is the minimum openness of the two eyes when both contours were available.
+pub fn blink_gated(ear: Option<f32>, blink_score: f32) -> bool {
+    let score = if blink_score.is_finite() { blink_score } else { 0.0 };
+    match ear {
+        Some(e) => {
+            e < BLINK_EAR_CLOSED
+                || (e < BLINK_EAR_PARTIAL && score >= BLINK_SCORE_PARTIAL)
+                || score >= BLINK_SCORE_CLOSED
+        }
+        None => score >= BLINK_SCORE_CLOSED,
+    }
+}
+
 /// Build the `[1, 146, 2]` blendshape MLP input from image-pixel landmarks.
 pub fn blendshape_input(landmarks_img: &[[f32; 3]; FACE_LANDMARK_COUNT]) -> [f32; 146 * 2] {
     let mut input = [0.0f32; 146 * 2];
@@ -635,6 +730,44 @@ mod tests {
             dims: vec![1, data.len() as i64],
             data,
         }
+    }
+
+    #[test]
+    fn eye_openness_and_blink_gate() {
+        let mut lm = [[0.0f32; 3]; FACE_LANDMARK_COUNT];
+        let contour = EYE_CONTOUR_RIGHT;
+        let set = |lm: &mut [[f32; 3]; FACE_LANDMARK_COUNT], idx: usize, x: f32, y: f32| {
+            lm[idx] = [x, y, 0.0];
+        };
+        set(&mut lm, contour[0], 100.0, 50.0);
+        set(&mut lm, contour[8], 140.0, 50.0);
+        for &idx in &contour[1..8] {
+            set(&mut lm, idx, 120.0, 40.0);
+        }
+        for &idx in &contour[9..16] {
+            set(&mut lm, idx, 120.0, 60.0);
+        }
+        let open = eye_openness(&lm, &contour).expect("open");
+        assert!((open - 0.5).abs() < 1e-4, "open {open}");
+        assert!(!blink_gated(Some(open), 0.2));
+        assert!(blink_gated(Some(0.05), 0.2));
+        assert!(blink_gated(Some(open), 0.7));
+        assert!(blink_gated(Some(0.24), 0.25));
+        assert!(!blink_gated(Some(0.24), 0.10));
+        assert!(!blink_gated(Some(0.30), 0.35));
+        assert!(blink_gated(None, 0.60));
+        assert!(!blink_gated(None, 0.30));
+        for &idx in &contour[1..8] {
+            set(&mut lm, idx, 120.0, 51.0);
+        }
+        for &idx in &contour[9..16] {
+            set(&mut lm, idx, 120.0, 51.0);
+        }
+        let closed = eye_openness(&lm, &contour).expect("closed");
+        assert!(closed < 0.1, "closed {closed}");
+        assert!(blink_gated(Some(closed), 0.0));
+        lm[contour[3]] = [f32::NAN, 0.0, 0.0];
+        assert_eq!(eye_openness(&lm, &contour), None);
     }
 
     #[test]

@@ -177,3 +177,31 @@ Origin at the bound display centre, millimetres:
   were 15–78% and unstable. Do not swap the dark-centroid estimator without beating it on both
   LOTO runs and cross-session directions.
 
+## 10. Round-5 rules (verified 2026-12-31)
+
+- **Blink gate thresholds are empirical (v1.1.11).** `eye_openness`/`eye_aspect_ratio` and
+  `blink_gated` live in `optic-core::vision`; thresholds `BLINK_EAR_CLOSED = 0.20`,
+  `BLINK_EAR_PARTIAL = 0.27`, `BLINK_SCORE_PARTIAL = 0.22`, `BLINK_SCORE_CLOSED = 0.55` were
+  measured on the reference camera (open `ear` 0.28-0.36 / blink 0.09-0.24; closed 0.20-0.25 /
+  0.23-0.38). A gated frame keeps `valid=1`, head pose and blendshapes but sets
+  `gaze_confidence=0`, `gaze_raw_rad=(0,0)`, `gaze_screen_uv=(0.5,0.5)` and resets filters.
+  Re-tune with a live `--check` trace (`gconf / blink / ear / ear2`) before changing them.
+- **Gaze calibration requires real gaze confidence (v1.1.11).** `SubmitGazeSample` and
+  `SubmitGazeAnchor` reject frames with `gaze_confidence < CALIB_MIN_CONFIDENCE`; the calibrator's
+  stability/sample/verify paths do the same and show no crosshair while gated. Never fall back to
+  `face.confidence` for gaze sampling.
+- **`SubmitGazeAnchor = 11` (v1.1.11).** Reuses `target_uv` + `frame_timestamp_us` (0 = newest),
+  layouts unchanged, unknown ops 12/255 rejected. Host accumulates up to 64 anchors, fits
+  `DriftCorrection::fit_robust` after 8 (Theil-Sen + inlier LS) and persists `drift.bin`;
+  misclicks must never drag the gain out of [0.5, 2.5].
+- **Camera has no native 60 fps mode (v1.1.11).** `--camera-formats` shows 35 native formats on
+  the reference camera, max 30 fps; AVP-on 60 fps is frame duplication. Do not promise 60 unique
+  fps without a native format check. `OPTIC_MF_DISABLE_CONVERTERS=1` is a diagnostic only (no
+  gain with AVP off); ORT `OPTIC_ORT_ARENA=off` drops WS to ~38.5 MB but raises e2e p99 to ~8 ms,
+  so shared arena stays default.
+- **Rejected iris alternatives (v1.1.11).** Ellipse/Starburst radial edge fit and MediaPipe Iris
+  71-point ONNX (2.65 MB, 5.30 ms/frame) both scored worse than the dark centroid; keep the
+  classical detector unless a candidate beats it on both LOTO runs and cross-session directions
+  and fits the 4 ms / 45 MB budgets.
+
+

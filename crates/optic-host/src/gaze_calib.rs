@@ -32,6 +32,9 @@ pub const MAX_SAMPLES: usize = 128;
 
 /// Session drift correction is persisted next to the calibration store so a host restart does
 /// not lose a fresh correction, but only while it is young enough to describe the same sitting.
+pub const ANCHOR_MIN_SAMPLES: usize = 8;
+pub const ANCHOR_MAX_SAMPLES: usize = 64;
+
 pub const DRIFT_FILE_NAME: &str = "drift.bin";
 pub const DRIFT_TTL_SECS: u64 = 1800;
 const DRIFT_MAGIC: [u8; 4] = *b"OGDR";
@@ -117,6 +120,7 @@ pub enum SubmitError {
     BadIndex(u8),
     InvalidFrame,
     InvalidTarget,
+    NoCalibration,
 }
 
 impl core::fmt::Display for SubmitError {
@@ -126,6 +130,7 @@ impl core::fmt::Display for SubmitError {
             SubmitError::BadIndex(i) => write!(f, "sample index {i} is out of range"),
             SubmitError::InvalidFrame => write!(f, "telemetry frame has no usable face/gaze data"),
             SubmitError::InvalidTarget => write!(f, "target_uv must be finite and inside [0, 1]"),
+            SubmitError::NoCalibration => write!(f, "no active calibration for a gaze anchor"),
         }
     }
 }
@@ -140,6 +145,7 @@ pub struct GazeCalibrationSession {
     meta: Option<CalibrationMeta>,
     /// Per-slot reference posture `[yaw, pitch, roll, eye_distance_mm]` captured at submit time.
     refs: Vec<Option<[f32; 4]>>,
+    anchors: Vec<([f32; 2], [f32; 2])>,
     key: u64,
     path: Option<PathBuf>,
 }
@@ -159,6 +165,7 @@ impl GazeCalibrationSession {
             drift: DriftCorrection::identity(),
             meta: None,
             refs: Vec::new(),
+            anchors: Vec::new(),
             key: device_key("", 0),
             path: CalibrationStore::default_path(),
         }
@@ -190,6 +197,7 @@ impl GazeCalibrationSession {
             }
         }
         self.drift = DriftCorrection::identity();
+        self.anchors.clear();
         self.load_drift_at(unix_now());
     }
 
@@ -288,7 +296,56 @@ impl GazeCalibrationSession {
     pub fn start(&mut self) {
         self.slots.clear();
         self.refs.clear();
+        self.anchors.clear();
         self.started = true;
+    }
+
+    /// Online click/dwell anchor: pair `target_uv` with a confident telemetry frame and
+    /// robustly refresh the session drift once enough anchors have accumulated. Returns the new
+    /// drift when it changed; `Ok(None)` while fewer than `ANCHOR_MIN_SAMPLES` anchors exist or
+    /// the robust fit cannot be trusted yet (the previous drift stays active).
+    pub fn submit_anchor(
+        &mut self,
+        frame: &VisionTelemetry,
+        target_uv: [f32; 2],
+    ) -> Result<Option<DriftCorrection>, SubmitError> {
+        let Some(calib) = self.active.as_ref() else {
+            return Err(SubmitError::NoCalibration);
+        };
+        let face = &frame.faces[0];
+        if face.valid != 1
+            || face.gaze_confidence < CALIB_MIN_CONFIDENCE
+            || !face.gaze_raw_rad.iter().all(|v| v.is_finite())
+            || !face.head_euler_deg.iter().all(|v| v.is_finite())
+        {
+            return Err(SubmitError::InvalidFrame);
+        }
+        if !target_uv
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        {
+            return Err(SubmitError::InvalidTarget);
+        }
+        let predicted = calib.predict_unclamped(
+            face.gaze_raw_rad,
+            face.head_euler_deg,
+            blendshape_calib_features(&face.blendshapes),
+        );
+        if self.anchors.len() >= ANCHOR_MAX_SAMPLES {
+            self.anchors.remove(0);
+        }
+        self.anchors.push((predicted, target_uv));
+        if self.anchors.len() < ANCHOR_MIN_SAMPLES {
+            return Ok(None);
+        }
+        let predicted: Vec<[f32; 2]> = self.anchors.iter().map(|(p, _)| *p).collect();
+        let targets: Vec<[f32; 2]> = self.anchors.iter().map(|(_, t)| *t).collect();
+        let Ok(drift) = DriftCorrection::fit_robust(&predicted, &targets) else {
+            return Ok(None);
+        };
+        self.drift = drift;
+        self.save_drift_at(unix_now());
+        Ok(Some(drift))
     }
 
     /// Record the sample for `sample_index`, overwriting any previous value at that index.
@@ -307,6 +364,7 @@ impl GazeCalibrationSession {
         }
         let face = &frame.faces[0];
         if face.valid != 1
+            || face.gaze_confidence < CALIB_MIN_CONFIDENCE
             || !face.gaze_raw_rad.iter().all(|v| v.is_finite())
             || !face.head_euler_deg.iter().all(|v| v.is_finite())
         {
@@ -318,11 +376,7 @@ impl GazeCalibrationSession {
         {
             return Err(SubmitError::InvalidTarget);
         }
-        let confidence = if face.gaze_confidence > 0.0 {
-            face.gaze_confidence
-        } else {
-            face.confidence
-        };
+        let confidence = face.gaze_confidence;
         let sample = CalibrationSample {
             gaze_raw_rad: face.gaze_raw_rad,
             head_euler_deg: face.head_euler_deg,
@@ -402,6 +456,7 @@ impl GazeCalibrationSession {
         self.active = Some(calib.clone());
         self.meta = meta;
         self.drift = DriftCorrection::identity();
+        self.anchors.clear();
         self.delete_drift_file();
         Ok(calib)
     }
@@ -440,6 +495,7 @@ impl GazeCalibrationSession {
     /// Drop the session drift correction (the base calibration stays active).
     pub fn clear_drift(&mut self) {
         self.drift = DriftCorrection::identity();
+        self.anchors.clear();
         self.delete_drift_file();
     }
 
@@ -451,6 +507,7 @@ impl GazeCalibrationSession {
         self.active = None;
         self.meta = None;
         self.drift = DriftCorrection::identity();
+        self.anchors.clear();
         self.delete_drift_file();
         if let Some(path) = self.path.as_ref() {
             if let Ok(mut store) = CalibrationStore::load(path) {
@@ -516,6 +573,9 @@ mod tests {
         s.start();
         assert_eq!(s.submit(0, &f, [0.5, 0.5]), Ok(()));
         assert_eq!(s.submit(1, &frame(11, [0.1, 0.0], [0.0; 3], 1.0, 0), [0.5, 0.5]), Err(SubmitError::InvalidFrame));
+        let mut gated = frame(12, [0.1, 0.0], [0.0; 3], 1.0, 1);
+        gated.faces[0].gaze_confidence = 0.0;
+        assert_eq!(s.submit(1, &gated, [0.5, 0.5]), Err(SubmitError::InvalidFrame));
         assert_eq!(s.submit(1, &f, [1.5, 0.5]), Err(SubmitError::InvalidTarget));
         assert_eq!(s.submit(200, &f, [0.5, 0.5]), Err(SubmitError::BadIndex(200)));
         // Overwriting an index replaces the sample instead of appending.
@@ -770,6 +830,66 @@ mod tests {
         assert!(s.active_drift().is_identity());
         assert!(s.active_meta().is_none());
         assert!(!path.parent().unwrap().join(DRIFT_FILE_NAME).exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+
+    #[test]
+    fn online_anchor_updates_drift_robustly_and_persists() {
+        let path = temp_path("anchor");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let key = device_key("cam-anchor", 6);
+        let mut s = GazeCalibrationSession::new();
+        fit_linear_calib(&mut s, &path, key);
+        let calib = s.active().unwrap().clone();
+        let pts = [
+            (-0.3f32, -0.3f32),
+            (0.0, -0.3),
+            (0.3, -0.3),
+            (-0.3, 0.0),
+            (0.0, 0.0),
+            (0.3, 0.0),
+            (-0.3, 0.3),
+            (0.0, 0.3),
+            (0.3, 0.3),
+        ];
+        let mut updated = None;
+        for (i, (gx, gy)) in pts.iter().enumerate() {
+            let f = frame(300 + i as u64, [*gx, *gy], [0.0; 3], 1.0, 1);
+            let p = calib.predict_unclamped([*gx, *gy], [0.0; 3], [0.0; 5]);
+            let target = [0.9 * p[0] + 0.05, 1.3 * p[1] - 0.15];
+            let got = s.submit_anchor(&f, target).expect("anchor");
+            if i + 1 < ANCHOR_MIN_SAMPLES {
+                assert!(got.is_none(), "anchor {i} should only accumulate");
+            } else {
+                updated = got;
+            }
+        }
+        let drift = updated.expect("drift after min anchors");
+        assert!((drift.x[0] - 0.9).abs() < 0.05, "{drift:?}");
+        assert!((drift.y[0] - 1.3).abs() < 0.05, "{drift:?}");
+        assert!(path.parent().unwrap().join(DRIFT_FILE_NAME).exists());
+        // A gross misclick must not pull the robust fit out of range.
+        let bad = frame(400, [0.3, 0.3], [0.0; 3], 1.0, 1);
+        let after = s.submit_anchor(&bad, [0.95, 0.05]).expect("outlier anchor");
+        if let Some(d) = after {
+            assert!((d.x[0] - 0.9).abs() < 0.08 && (d.y[0] - 1.3).abs() < 0.08, "{d:?}");
+        }
+        assert_eq!(
+            s.submit_anchor(&frame(401, [0.1, 0.0], [0.0; 3], 0.0, 1), [0.5, 0.5]),
+            Err(SubmitError::InvalidFrame)
+        );
+        assert_eq!(
+            s.submit_anchor(&frame(402, [0.1, 0.0], [0.0; 3], 1.0, 1), [1.5, 0.5]),
+            Err(SubmitError::InvalidTarget)
+        );
+        let mut no_calib = GazeCalibrationSession::new();
+        assert_eq!(
+            no_calib.submit_anchor(&frame(403, [0.1, 0.0], [0.0; 3], 1.0, 1), [0.5, 0.5]),
+            Err(SubmitError::NoCalibration)
+        );
+        s.clear_drift();
+        assert!(s.active_drift().is_identity());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

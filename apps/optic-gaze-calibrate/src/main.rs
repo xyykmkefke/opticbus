@@ -19,6 +19,10 @@
 //! pose and every submitted sample.
 
 use optic_client::{LeaseGuard, OpticClient, TelemetryReader};
+use optic_core::vision::{
+    eye_aspect_ratio, eye_openness, BS_EYE_BLINK_LEFT, BS_EYE_BLINK_RIGHT, EYE_CONTOUR_LEFT,
+    EYE_CONTOUR_RIGHT,
+};
 use optic_protocol::{status_flags, FaceTelemetry, Modality};
 
 use std::fs::File;
@@ -431,7 +435,7 @@ impl AppState {
             return false;
         };
         let face = &t.faces[0];
-        if face.valid != 1 || face_confidence(face) < MIN_CONFIDENCE {
+        if face.valid != 1 || face.gaze_confidence < MIN_CONFIDENCE {
             self.pose_buf.clear();
             return false;
         }
@@ -505,8 +509,12 @@ impl AppState {
             if let Some(t) = reader.latest() {
                 let face = &t.faces[0];
                 if face.valid == 1 {
-                    self.gaze_uv = Some(face.gaze_screen_uv);
-                    self.conf = face_confidence(face);
+                    self.gaze_uv = if face.gaze_confidence > 0.0 {
+                        Some(face.gaze_screen_uv)
+                    } else {
+                        None
+                    };
+                    self.conf = face.gaze_confidence;
                     self.head_deg = face.head_euler_deg;
                     self.eye_z_mm = face.eye_center_raw_mm[2];
                     let a = t.raw_face_landmarks[234];
@@ -531,13 +539,38 @@ impl AppState {
             let line = match self.reader.as_ref().and_then(|r| r.latest()) {
                 Some(t) => {
                     let f = &t.faces[0];
+                    let blink = 0.5
+                        * (f.blendshapes[BS_EYE_BLINK_LEFT] + f.blendshapes[BS_EYE_BLINK_RIGHT]);
+                    let ear = match (
+                        eye_openness(&t.raw_face_landmarks, &EYE_CONTOUR_RIGHT),
+                        eye_openness(&t.raw_face_landmarks, &EYE_CONTOUR_LEFT),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        _ => None,
+                    };
+                    let ear_text = match ear {
+                        Some(e) => format!("{e:.3}"),
+                        None => "nan".to_string(),
+                    };
+                    let ear2 = match (
+                        eye_aspect_ratio(&t.raw_face_landmarks, &EYE_CONTOUR_RIGHT),
+                        eye_aspect_ratio(&t.raw_face_landmarks, &EYE_CONTOUR_LEFT),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        _ => None,
+                    };
+                    let ear2_text = match ear2 {
+                        Some(e) => format!("{e:.3}"),
+                        None => "nan".to_string(),
+                    };
                     format!(
-                        "{ms} {:?} target={} n={} valid={} conf={:.3} raw=({:+.4},{:+.4}) head=({:+.2},{:+.2},{:+.2}) uv=({:.4},{:.4}) face_px={:.0} eye_z={:.0} flags={:#04x}",
+                        "{ms} {:?} target={} n={} valid={} conf={:.3} gconf={:.3} raw=({:+.4},{:+.4}) head=({:+.2},{:+.2},{:+.2}) uv=({:.4},{:.4}) face_px={:.0} eye_z={:.0} flags={:#04x} blink={:.3} ear={} ear2={}",
                         self.flow.phase,
                         self.flow.target,
                         self.flow.samples_done,
                         f.valid,
                         face_confidence(f),
+                        f.gaze_confidence,
                         f.gaze_raw_rad[0],
                         f.gaze_raw_rad[1],
                         f.head_euler_deg[0],
@@ -547,7 +580,10 @@ impl AppState {
                         f.gaze_screen_uv[1],
                         self.face_width_px,
                         self.eye_z_mm,
-                        self.status_flags
+                        self.status_flags,
+                        blink,
+                        ear_text,
+                        ear2_text
                     )
                 }
                 None => format!(
@@ -581,7 +617,7 @@ impl AppState {
             return;
         };
         let face = &t.faces[0];
-        let conf = face_confidence(face);
+        let conf = face.gaze_confidence;
         if face.valid != 1 || conf < MIN_CONFIDENCE {
             self.flow.sample_accepted(false);
             return;

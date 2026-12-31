@@ -287,6 +287,27 @@ impl HostState {
                     (control_status::INVALID_REQUEST, 0, 0)
                 }
             }
+            ControlOp::SubmitGazeAnchor => {
+                if !table.owns_active(pid, req.lease_id) {
+                    (control_status::INVALID_REQUEST, 0, 0)
+                } else {
+                    let frame = if req.frame_timestamp_us == 0 {
+                        self.mailbox.read_latest()
+                    } else {
+                        self.mailbox.read_by_timestamp(req.frame_timestamp_us)
+                    };
+                    match frame {
+                        Some(f) => {
+                            let mut calib = self.calibration.lock().unwrap();
+                            match calib.submit_anchor(&f, req.target_uv) {
+                                Ok(_) => (control_status::OK, req.lease_id, f.timestamp_us),
+                                Err(_) => (control_status::INVALID_REQUEST, 0, 0),
+                            }
+                        }
+                        None => (control_status::INVALID_REQUEST, 0, 0),
+                    }
+                }
+            }
         };
 
         let active = table.active_modality();
@@ -1029,7 +1050,7 @@ mod tests {
         for bytes in [
             raw_bytes(0, ControlOp::AcquireLease as u8, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, 0, Modality::Hand as u8),
-            raw_bytes(OPTIC_MAGIC, 11, Modality::Hand as u8),
+            raw_bytes(OPTIC_MAGIC, 12, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, 0xFF, Modality::Hand as u8),
             raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 4),
             raw_bytes(OPTIC_MAGIC, ControlOp::AcquireLease as u8, 0xFF),
@@ -1065,6 +1086,7 @@ mod tests {
             ControlOp::ClearGazeCalibration,
             ControlOp::CommitGazeDrift,
             ControlOp::ClearGazeDrift,
+            ControlOp::SubmitGazeAnchor,
         ] {
             let mut bytes = raw_bytes(OPTIC_MAGIC, op as u8, Modality::HeadEye as u8);
             bytes[6] = 0xFF; // sample_index far past MAX_SAMPLES

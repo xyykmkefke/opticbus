@@ -16,10 +16,11 @@ use optic_core::models::ModelOutput;
 use optic_core::ort_backend::{OrtBackend, OrtConfig};
 use optic_core::pixel::{FrameRef, TensorBuffer, TensorSpec};
 use optic_core::vision::{
-    blendshape_calib_features, blendshape_input, decode_blendshapes, decode_face_landmarker,
-    decode_face_mesh_192, decode_hand_landmarker, decode_palm, decode_yunet,
-    fill_synthetic_iris, iris_centre_from_luma, is_right_hand, wrist_relative, FaceDetection,
-    FaceMesh, IrisCentre, PalmDetection, BLENDSHAPE_COUNT, EYE_CONTOUR_LEFT, EYE_CONTOUR_RIGHT,
+    blink_gated, blendshape_calib_features, blendshape_input, decode_blendshapes,
+    decode_face_landmarker, decode_face_mesh_192, decode_hand_landmarker, decode_palm,
+    decode_yunet, eye_openness, fill_synthetic_iris, iris_centre_from_luma, is_right_hand,
+    wrist_relative, FaceDetection, FaceMesh, IrisCentre, PalmDetection, BLINK_EAR_CLOSED,
+    BLENDSHAPE_COUNT, BS_EYE_BLINK_LEFT, BS_EYE_BLINK_RIGHT, EYE_CONTOUR_LEFT, EYE_CONTOUR_RIGHT,
     FACE_LANDMARK_COUNT, HAND_LANDMARK_COUNT, PALM_NMS_THRESHOLD, PALM_SCORE_THRESHOLD,
     YUNET_NMS_THRESHOLD, YUNET_SCORE_THRESHOLD,
 };
@@ -362,23 +363,35 @@ impl VisionPipeline {
             let (u, v) = inv.map(src[0], src[1]);
             *dst = [u, v, src[2] * scale];
         }
+        let eye_open = match (
+            eye_openness(&img, &EYE_CONTOUR_RIGHT),
+            eye_openness(&img, &EYE_CONTOUR_LEFT),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+        let closed_by_ear = eye_open.is_some_and(|e| e < BLINK_EAR_CLOSED);
         let mut iris_failed = false;
         if self.face_mesh192 {
-            let contour = |idx: &[usize; 16]| {
-                let mut pts = [[0.0f32; 2]; 16];
-                for (dst, &i) in pts.iter_mut().zip(idx.iter()) {
-                    *dst = [img[i][0], img[i][1]];
+            if closed_by_ear {
+                iris_failed = true;
+            } else {
+                let contour = |idx: &[usize; 16]| {
+                    let mut pts = [[0.0f32; 2]; 16];
+                    for (dst, &i) in pts.iter_mut().zip(idx.iter()) {
+                        *dst = [img[i][0], img[i][1]];
+                    }
+                    pts
+                };
+                let luma_at = |u: usize, v: usize| frame.luma_at(u, v);
+                let w = frame.width();
+                let h = frame.height();
+                let right = iris_centre_from_luma(&luma_at, w, h, &contour(&EYE_CONTOUR_RIGHT));
+                let left = iris_centre_from_luma(&luma_at, w, h, &contour(&EYE_CONTOUR_LEFT));
+                match (right, left) {
+                    (Some(r), Some(l)) => fill_synthetic_iris(&mut img, r, l),
+                    _ => iris_failed = true,
                 }
-                pts
-            };
-            let luma_at = |u: usize, v: usize| frame.luma_at(u, v);
-            let w = frame.width();
-            let h = frame.height();
-            let right = iris_centre_from_luma(&luma_at, w, h, &contour(&EYE_CONTOUR_RIGHT));
-            let left = iris_centre_from_luma(&luma_at, w, h, &contour(&EYE_CONTOUR_LEFT));
-            match (right, left) {
-                (Some(r), Some(l)) => fill_synthetic_iris(&mut img, r, l),
-                _ => iris_failed = true,
             }
         }
 
@@ -408,6 +421,13 @@ impl VisionPipeline {
             .map(|o| decode_blendshapes(&o))
             .unwrap_or([0.0; BLENDSHAPE_COUNT]);
         let blend = blendshape_calib_features(&blendshapes);
+        let blink_score =
+            0.5 * (blendshapes[BS_EYE_BLINK_LEFT] + blendshapes[BS_EYE_BLINK_RIGHT]);
+        let (eye_raw, gaze) = if blink_gated(eye_open, blink_score) {
+            (None, None)
+        } else {
+            (eye_raw, gaze)
+        };
 
         let dt = match self.last_ts_us {
             Some(prev) if timestamp_us > prev => ((timestamp_us - prev) as f32 / 1_000_000.0).clamp(0.001, 0.1),

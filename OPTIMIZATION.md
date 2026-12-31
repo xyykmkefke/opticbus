@@ -352,6 +352,45 @@ persistence / tray entry points, and check high-res iris estimators offline.
   26.5–28.5 MB; HeadEye / e2e gates PASS at 30 unique fps; Windows.Media.dll (6.92 MB) camera
   privacy / FrameServer stack remains loaded live and is outside AVP's reach. Tests 174 -> 178.
 
+### P0-10. Capture trust + online drift anchors + iris estimator extensions (v1.1.11)
+
+Goal: close the remaining correctness gaps found in v1.1.10 (closed eyes still produced a dark
+centroid; no native format visibility; drift still manual; iris alternatives untested).
+
+- **Blink/eye-closure gate (shipped).** `eye_openness` (rotation-invariant lid aperture) and
+  `eye_aspect_ratio` (classic EAR) in `optic-core::vision`; `blink_gated` uses measured
+  thresholds (`EAR < 0.20`, `EAR < 0.27 && blink >= 0.22`, `blink >= 0.55`). Pipeline skips the
+  classical iris below 0.20 and drops gaze when gated (`gaze_confidence = 0`, `raw=(0,0)`,
+  `uv=(0.5,0.5)`, filters reset; head pose/blendshapes kept). Calibration/verify/anchors now
+  require `gaze_confidence >= CALIB_MIN_CONFIDENCE`. Live `--check`: 131/276 frames gated
+  (`valid=1`, zero raw, centre uv, head preserved), open segments `gconf=1`; threshold check on
+  another trace: closed 101/101, open 1/174.
+- **Native format enumeration (shipped).** `--camera-formats` reports 35 native formats on the
+  reference camera; max is 30 fps (1280x720 MJPG/NV12 30, YUY2 1280x720 8) - there is no native
+  60 fps mode, confirming AVP-on 60 fps is frame duplication.
+- **`OPTIC_MF_DISABLE_CONVERTERS=1` (opt-in).** Works with AVP off (42.3-42.4 MB WS, e2e
+  2503.8/4071 us, 30.0 fps) but gives no gain over default (42.2-42.3 MB, 2504.8/4036 us); kept
+  as a diagnostic.
+- **Online click-stream drift anchors (shipped).** `SubmitGazeAnchor = 11` (frozen layouts),
+  client `submit_gaze_anchor`, host accumulates up to 64 anchors and after 8 fits
+  `DriftCorrection::fit_robust` (Theil-Sen + LS inlier refinement) and persists `drift.bin`.
+  Offline simulation on `verify_redo1.log`: base 11.3% / 6 hits; synthetic drift 12.0%; 9 noisy
+  anchors + 2 misclicks -> 10.6-10.8% / 7-9 hits; leave-one-out 11.9%.
+- **ORT arena A/B (AVP off).** Shared default 42.2-42.4 MB / 26.5-26.7 MB, e2e 2504.8/4036 us;
+  `off` **38.0-38.5 MB / 22.6-22.9 MB**, e2e 3221.8/8027 us; `per` 45.6-45.7 MB / 37.1 MB, e2e
+  2483.4/3826 us. Shared stays default; `off` is a low-memory option (38.5 MB, p99 8 ms).
+- **Iris estimator extensions (rejected).** Ellipse/Starburst radial edge fit: LOTO r1
+  28.1-28.6% 3/9, r2 14.9-15.9% 7/9, cross 24.4-27.0% 3/9 - worse than dark centroid. MediaPipe
+  Iris 71-point ONNX (2.65 MB, 64x64 eye crop): LOTO r1 27.9% 4/9, r2 14.5% 8/9, cross 29.7%
+  3/9; 2.648 ms/eye (~5.30 ms/frame for two eyes) > 4 ms budget and +2.65 MB + extra session >
+  0.8 MB headroom. Both rejected; keep dark centroid.
+- **BlazeGaze (blocked, future).** Keras 3 (912 KB) / TF.js (624 KB) only, no ONNX; no
+  TensorFlow/Keras/tf2onnx in the environment; needs metric head pose + on-device few-shot
+  personalization.
+- **USB selective suspend** is enabled (0x1 AC/DC) in the current power scheme; left unchanged
+  (documented as a possible source of long-soak capture stalls). FrameServer registry toggle not
+  touched. Tests 178 -> 182.
+
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 
 | Item | State | Notes |

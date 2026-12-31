@@ -171,6 +171,9 @@ pub enum ControlOp {
     CommitGazeDrift = 9,
     /// Drop the session drift correction (the calibration stays active).
     ClearGazeDrift = 10,
+    /// Online click/dwell anchor: pair `target_uv` with the telemetry frame at
+    /// `frame_timestamp_us` (0 = newest) and robustly refresh the session drift correction.
+    SubmitGazeAnchor = 11,
 }
 
 impl ControlOp {
@@ -188,6 +191,7 @@ impl ControlOp {
             8 => Some(ControlOp::QueryStatus),
             9 => Some(ControlOp::CommitGazeDrift),
             10 => Some(ControlOp::ClearGazeDrift),
+            11 => Some(ControlOp::SubmitGazeAnchor),
             _ => None,
         }
     }

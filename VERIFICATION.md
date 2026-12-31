@@ -1521,3 +1521,108 @@ grad_hy_42_58.
 - Drift persistence after a >30 min wall-clock gap (TTL expiry is unit-tested with a synthetic
   timestamp; live test restarted within the TTL).
 
+## 16. Round-9: blink gating, native format enumeration, online drift anchors (v1.1.11, 2026-12-31)
+
+### 16.1 What shipped
+
+- **Blink / eye-closure gate.** `optic-core::vision` adds `eye_openness` (rotation-invariant
+  lid aperture ratio over the 16-point eye contour) and `eye_aspect_ratio` (classic EAR over
+  the central lid pairs), plus `blink_gated(ear, blink_score)` with empirically calibrated
+  thresholds: `BLINK_EAR_CLOSED = 0.20`, `BLINK_EAR_PARTIAL = 0.27`,
+  `BLINK_SCORE_PARTIAL = 0.22`, `BLINK_SCORE_CLOSED = 0.55`. In `pipeline.rs` the EAR is
+  computed before iris detection; `ear < 0.20` skips the classical iris and fills the blendshape
+  input with eye-corner fallbacks. After the blendshape pass, a gated frame drops `eye_raw` /
+  `gaze`: `gaze_confidence = 0`, `gaze_raw_rad = (0,0)`, `gaze_screen_uv = (0.5,0.5)`, filters
+  reset, while `valid = 1`, head pose and blendshapes are kept. Calibration/verify/anchors now
+  require `gaze_confidence >= CALIB_MIN_CONFIDENCE` (host `SubmitGazeSample` /
+  `SubmitGazeAnchor` and the calibrator's stability/sample/verify paths), so closed-eye frames
+  are never captured as calibration samples. Trace lines append `gconf / blink / ear / ear2`.
+- **`--camera-formats`.** `camera_mf::enumerate_formats` walks `GetNativeMediaType` and reports
+  subtype, size, frame rate and frame-rate range; `optic-host --camera-formats` prints them.
+- **`OPTIC_MF_DISABLE_CONVERTERS=1`.** Sets `MF_READWRITE_DISABLE_CONVERTERS` on the SourceReader
+  (works with AVP off; diagnostic, not default).
+- **Online click-stream drift anchors.** `ControlOp::SubmitGazeAnchor = 11` reuses
+  `target_uv` / `frame_timestamp_us` without changing frozen layouts; `optic-client` adds
+  `submit_gaze_anchor`; `GazeCalibrationSession::submit_anchor` keeps up to 64 anchors and
+  after 8 anchors fits `DriftCorrection::fit_robust` (Theil-Sen median slope/offset plus
+  least-squares inlier refinement) and persists the drift; host selftest exercises 8 anchors
+  through the real pipe.
+- **Tests 178 -> 182**: `eye_openness_and_blink_gate`, `drift_robust_fit_ignores_outlier_anchors`,
+  `online_anchor_updates_drift_robustly_and_persists`, `mf_disable_converters_env_parsing`.
+
+### 16.2 Tests and selftests
+
+- `cargo test --workspace`: **182 passed** (client 9, core 74 + pnp 1, gaze-calibrate 8, host lib
+  72 + bin 3, demo 5, protocol layout 4, audit 6).
+- `cargo clippy --workspace --all-targets -- -D warnings`: 0.
+- `bash scripts/check.sh`: all green, including host selftest
+  `calibration selftest ok: 5 samples paired, committed, persisted, drift-corrected, anchored and cleared`.
+
+### 16.3 Live capture / format / arena checks (user present, 2026-12-31)
+
+- **`--camera-formats`**: 35 native formats; max 30 fps (1280x720 MJPG/NV12 @30, 640x480
+  MJPG/NV12/YUY2 @30, smaller sizes @30/15, YUY2 1280x720 @8). No native 60 fps mode exists, so
+  AVP-on 60 fps is confirmed frame duplication.
+- **Final `--sla 120`**: 120/120 valid, WS 42.2-42.3 MB / private 26.5-26.6 MB / 20 threads,
+  crop mean 92.8 / p99 366 us, e2e mean **2438.4** / p50 2305 / p99 **3742** / max 6517 us,
+  interval 33314.0 us (30.0 fps), verdict PASS.
+- **`OPTIC_MF_DISABLE_CONVERTERS=1`**: 120/120 valid, WS 42.3-42.4 MB / private 26.6-26.7 MB,
+  crop 88.8 / 357 us, e2e 2503.8 / p99 4071 us, 30.0 fps, PASS - opens fine with AVP off but no
+  memory/latency gain.
+- **ORT arena A/B** (AVP off): default shared 42.2-42.4 MB / 26.5-26.7 MB, e2e 2504.8 / 4036 us;
+  `OPTIC_ORT_ARENA=off` **38.0-38.5 MB / 22.6-22.9 MB**, e2e 3221.8 / 8027 us (PASS, slower);
+  `=per` 45.6-45.7 MB / 37.1 MB, e2e 2483.4 / 3826 us. Default stays shared; `off` is documented
+  as a low-memory option.
+- **USB selective suspend**: current power scheme has AC and DC values 0x1 (enabled); not changed
+  automatically. It is a plausible contributor to occasional capture stalls in long soaks.
+- **3600-frame soak (final binary, default AVP off)**: 
+  `scripts/soak.ps1` 3600 帧（`soak_v1111.log/.csv`，125.3 s，25 采样）：3582/3600 有效（99.50%）、464 检测 / 3136 关键点帧；crop 均值 119.2 / p50 79 / p99 449 / max 936 µs；e2e 均值 **2544.9** / p50 2359 / p99 **4129** / max 7411 µs；interval 均值 33332.0 / p50 32029 / p99 48225 / max 78442 µs（30.0 fps）；**verdict PASS**；内存峰值 **42.8 MB 工作集 / 28.2 MB 私有 / 20 线程**（漂移 42.4 -> 42.6 MB WS，26.8 -> 27.0 MB private）。
+
+### 16.4 Live blink gate verification (user present, 2026-12-31)
+
+`optic-gaze-calibrate --check` with `OPTIC_CALIB_LOG` (276 valid frames). The user was asked to
+keep eyes open, close for ~4 s, then reopen:
+
+- 131 frames were gated (`gconf = 0`), all with `valid = 1`, `raw = (0,0)`, `uv = (0.5,0.5)` and
+  non-zero head pose; gated runs: 534-783 ms, 3842-6028 ms, 7846-10845 ms, 15182-17693 ms.
+- Open segments kept `gconf = 1` with normal gaze; gated frames never appeared in calibration
+  sampling because the calibrator now requires `gaze_confidence >= 0.5`.
+- Threshold check on an earlier trace: closed segment 101/101 gated, open segment 1/174 false
+  gate. Observed ranges: open `ear` 0.28-0.36 / `blink` 0.09-0.24; closed `ear` 0.20-0.25 /
+  `blink` 0.23-0.38.
+
+### 16.5 Offline iris estimator extensions (rejected)
+
+- **Ellipse / Starburst radial edge fit** (`iris_vertical_eval.py` new `ellipse`, `ellipse32`,
+  `ellipse_g1`): LOTO r1 28.1-28.6% / 47.7-48.9% (3/9), LOTO r2 14.9-15.9% / 32.4-33.1% (7/9),
+  r1->r2 24.4-27.0% / 38.5-42.1% (3/9), r2->r1 32.1-32.5% / 63.8-67.6% (3/9) - worse than the
+  dark centroid baseline (13.8% / 9.9%). Rejected.
+- **MediaPipe Iris 71-landmark ONNX** (`iris_landmark_barracuda.onnx`, 2,645,189 B, input
+  [1,3,64,64] RGB in [-1,1], outputs 213 + 15): evaluated on 2x90 frames with a 2.3x eye crop;
+  LOTO r1 27.9% / 58.4% (4/9), LOTO r2 14.5% / 29.0% (8/9), r1->r2 29.7% / 48.0% (3/9),
+  r2->r1 30.3% / 55.6% (3/9). Per-eye latency mean 2.648 ms / p50 2.623 / p99 3.217 / max 3.442
+  (two eyes ~5.30 ms/frame, above the 4 ms HeadEye budget); model is 2.65 MB and needs an extra
+  ORT session, exceeding the ~0.8 MB memory headroom. Rejected.
+- **BlazeGaze (WebEyeTrack)**: repository ships Keras 3 (`blazegaze_mpiifacegaze.keras`, 912 KB)
+  and TF.js weights (624 KB), no ONNX; the environment has no TensorFlow/Keras/tf2onnx; the model
+  also needs a metric head-pose pipeline and on-device few-shot personalization. Not evaluated
+  in this round; recorded as a future candidate.
+
+### 16.6 Online anchor offline simulation
+
+`~/.capy/work/research/online_anchor_sim.py` on `verify_redo1.log` (9 targets): base 11.3% /
+6 hits; after synthetic drift x'=0.92x+0.05, y'=1.12y-0.06 -> 12.0% / 6 hits; three trials with
+9 noisy anchors + 2 gross misclicks: 10.6-10.8% / 7-9 hits; leave-one-target-out (8 anchors + 1
+outlier): 11.9%. The robust fit recovers the injected drift without letting misclicks drag the
+gain out of range.
+
+### 16.7 Not exercised
+
+- Real click-stream anchors from a GUI client (protocol/client/host/selftest + offline simulation
+  only; no live clickstream UI test).
+- BlazeGaze conversion/evaluation (blocked on TensorFlow/Keras/tf2onnx and personalization).
+- USB selective suspend toggle A/B (current setting inspected only; system power setting left
+  unchanged).
+- FrameServer registry toggle (not recommended; left unchanged).
+
+

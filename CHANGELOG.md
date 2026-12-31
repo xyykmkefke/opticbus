@@ -2,6 +2,22 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.5 — 2026-12-31
+
+### Verification (live, user present)
+
+- **3 分钟实景浸泡**（`scripts/soak.ps1 -Frames 10800`，v1.1.4 release 宿主）：185.7 s、10800 帧、
+  10794 帧有效遥测（99.9%）、60.0 fps、无崩溃；crop 均值 221.1 µs（PASS）；e2e 均值 7.49 ms（PASS）、
+  p99 15.6 ms（> 14 ms 预算）→ 门禁 FAIL（负载敏感，与第二轮同结论）；内存 15–165 s 73.5–74.0 MB 持平，
+  180 s 采样点 75.7 MB（+1.7 MB 阶跃，与第二轮峰值同量级）。
+- **`--verify` 区域命中**：用之前存的 run 11 标定 → `region hits 6/9`、23.9% / 47.9%（跨会话漂移；离线
+  用同一份标定预测今天的 dump 为 23.7% / 4/9，与实机一致）；重新标定（54 样本、`COMMIT ok`）后同轮
+  `--verify` → **`region hits 8/9`、平均 10.8% / 最大 18.4%**（仅左中 t3 v=0.325 擦边 1/3 边界；离线复核
+  11.4% / 8/9）。新标定已落盘并生效。
+- **`--status --json` 对运行中宿主**：`{"running":true,"modality":"Idle",...,"telemetry":null}`，退出码 0。
+- 文档：`VERIFICATION.md` 新增第 9 章（实景验证），§5f 增补第三轮同轮配对（LOTO 8.5% / 9/9，跨轮 11.4% / 8/9）。
+- 未测：YUY2-only 实景相机（本机相机协商 NV12，`--yuy2` 回放代替）。
+
 ## v1.1.4 — 2026-12-31
 
 ### Added

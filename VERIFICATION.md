@@ -595,6 +595,10 @@ The two failing pairs (fit run 8 or run 11, test on run 4's verify dump) collaps
 23% mean error: a calibration taken in a different session (pose / glasses position) can shift by
 about one region. That is the quantified "screen-region-grade, not pointer-grade" statement.
 
+Round-3 live pair (2026-12-31, `lm_calib_r3.txt` -> `lm_verify_r3b.txt`, same session): LOTO
+target-mean 8.5% / worst 16.2% / region 9/9; cross-run target-mean 11.4% / worst 22.2% / region
+8/9, matching the live `--verify` readout of 10.8% / 18.4% / 8/9 (section 8.12).
+
 ## 6. Tray host
 
 Commands:
@@ -780,12 +784,14 @@ panel top edge) and fx ~ 790 px for 1280x720 at 78 deg HFOV.
 
 ### 8.6 Not verified live in this round
 
-- `--status --json` against a running host (only the `{"running":false}` path was exercised;
-  the JSON formatting itself is unit-tested).
-- `--verify` with the region summary (the statistics are unit-tested and evaluated offline on
-  the recorded dumps; the live readout needs the user in front of the camera).
-- 3-minute soak of the v1.1.0 build (`scripts/soak.ps1`).
-- A YUY2-only live camera.
+All of the items below were executed live with the user present on 2026-12-31; results are in
+section 8.12:
+
+- `--status --json` against a running host (idle tray host) - done.
+- `--verify` with the region summary (stored calibration and a fresh in-session calibration) - done.
+- 3-minute soak of the new build (`scripts/soak.ps1`, 10800 frames) - done.
+- A YUY2-only live camera - not available on this laptop (the camera negotiates NV12); the
+  `--yuy2` replay of the same frame substitutes.
 
 ### 8.10 Python tool self-test in CI (v1.1.3)
 
@@ -832,3 +838,87 @@ counted as a leak). Verified: `-Replay exp_auto.nv12 -Frames 800 -IntervalSec 1 
 53.5 -> 53.6 MB, private 53.9 -> 53.9 MB, max 7 threads, `replay verdict: DONE`, exit 0.
 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p optic-protocol -p optic-core -p opticbus-audit`
 passes locally and is now a Linux CI step.
+
+## 9. Round-3 live verification (2026-12-31, user present)
+
+Executed on the release build (v1.1.4 host, `optic-gaze-calibrate.exe` release build) with the
+laptop camera `USB2.0 HD UVC WebCam`, 1280x720 @60 fps NV12, auto exposure, user seated normally.
+
+### 9.1 Three-minute soak (HeadEye, 10800 frames)
+
+Command: `powershell -File scripts\soak.ps1 -Frames 10800 -IntervalSec 5 -RequirePass`
+(185.7 s wall, 37 samples).
+
+| Metric | Result |
+| --- | --- |
+| Frames / telemetry | 10800 frames, **10794 valid telemetry (99.9%)**, 497 detect / 10303 landmark frames |
+| Frame rate | 60.0 fps effective over 185.7 s, no camera drop, no crash |
+| Crop | mean 221.1 us, p50 181, p99 787, max 2219 -> PASS (<= 400 us mean) |
+| e2e | mean **7494.1 us** (PASS mean < 10 ms), p50 6577, **p99 15601 us** (> 14 ms budget), max 27155 -> gate **FAIL** on p99 |
+| Interval | mean 16672 us, p50 15747, p99 41091, max 71835 (bursty delivery) |
+| Memory | 15 s: 73.5 MB WS / 63.3 MB private; 30-165 s: 73.6-74.0 / 63.3-63.9 (flat); 180 s: 75.7 / 65.5 (one +1.7 MB step in the last 15 s, same order as the round-2 peak 75.1 / 65.1); threads 24-30 |
+| Verdict | `verdict: FAIL` (p99), exit 1 -> `-RequirePass` reports FAIL |
+
+Same picture as round 2 (section 5e): the soak's stability evidence is clean (99.9% valid frames,
+flat memory for 165 s, no crash); the e2e gate is load-sensitive - on this run the mean passed
+(7.49 ms) but the p99 (15.6 ms) exceeded the 14 ms budget with the desktop and the sampling
+script active. The offline 4000-frame replay soak (section 8.7) stays flat at 53.4-53.6 MB.
+
+### 9.2 `--verify` with the previously stored calibration (run 11)
+
+First run of the new region readout against the calibration stored earlier (run 11):
+
+```
+VERIFY summary points=9 region_hits=6/9 mean_err=0.239 max_err=0.479
+```
+
+Per-target errors: left column over-predicted (t0 +0.32/+0.36, t3 +0.21/+0.16, t6 +0.22/+0.09),
+right column slightly under; the top row was predicted near the screen centre (t0 got
+(0.419, 0.457) for (0.10, 0.10)). Offline check with the same two dumps (`calib_lm11.txt` ->
+`verify_lm_r3.txt`): target-mean 23.7% / worst 39.6% / region 4/9, i.e. the live 23.9% matches
+the offline math. Cause: session drift - this session's raw gaze amplitude was compressed
+(x -9.0..+12.2 deg vs -12.0..+18.6 deg in run 11) and the mean head yaw differed by ~1.8 deg, so
+a calibration from another session shifts by about one region (same effect as the cross-session
+matrix in section 5f).
+
+### 9.3 Fresh calibration + in-session `--verify`
+
+`optic-gaze-calibrate.exe` (calibration mode): 54 samples, `COMMIT ok` (36.6 s, stability gate
+active). Immediately afterwards `--verify` in the same session:
+
+```
+VERIFY target=0 want=(0.10,0.10) got=(0.170,0.006) err=(+0.070,-0.094) region=0->0 hit=1 n=6
+VERIFY target=1 want=(0.50,0.10) got=(0.592,0.061) err=(+0.092,-0.039) region=1->1 hit=1 n=6
+VERIFY target=2 want=(0.90,0.10) got=(0.963,0.018) err=(+0.063,-0.082) region=2->2 hit=1 n=6
+VERIFY target=3 want=(0.10,0.50) got=(0.159,0.325) err=(+0.059,-0.175) region=3->0 hit=0 n=6
+VERIFY target=4 want=(0.50,0.50) got=(0.594,0.370) err=(+0.094,-0.130) region=4->4 hit=1 n=6
+VERIFY target=5 want=(0.90,0.50) got=(0.963,0.423) err=(+0.063,-0.077) region=5->5 hit=1 n=6
+VERIFY target=6 want=(0.10,0.90) got=(0.207,0.866) err=(+0.107,-0.034) region=6->6 hit=1 n=6
+VERIFY target=7 want=(0.50,0.90) got=(0.554,0.898) err=(+0.054,-0.002) region=7->7 hit=1 n=6
+VERIFY target=8 want=(0.90,0.90) got=(0.899,0.943) err=(-0.001,+0.043) region=8->8 hit=1 n=6
+VERIFY summary points=9 region_hits=8/9 mean_err=0.108 max_err=0.184
+```
+
+- **Region hits 8/9**, mean error **10.8%**, max **18.4%** of screen - best worst-case of the live
+  rounds (previous best 9.9% mean / 23.1% max in round 2).
+- The only miss is t3 (left-middle): got v = 0.325 against the 1/3 region boundary 0.333 (error
+  -0.175 vertical); horizontal is within +0.06..+0.11 across all targets.
+- Offline check on the same dumps: LOTO target-mean 8.5% / worst 16.2% / region 9/9; cross-run
+  (fit calib -> verify) target-mean 11.4% / worst 22.2% / region 8/9 - the live readout and the
+  offline model agree.
+- The fresh calibration was persisted to `%LOCALAPPDATA%\OpticBus\calibration.bin` under the
+  device key and is the active one.
+
+### 9.4 `--status --json` against a running host
+
+Each live run started the tray host (idle, no camera until the lease is taken) and queried it
+before the calibrate app connected:
+
+```
+optic-host.exe --status --json
+{"running":true,"modality":"Idle","lease_id":0,"pipe_status":0,"mailbox_modality":"Idle","protocol":1,"flags":[],"fps":0.00,"telemetry":null}
+exit code 0
+```
+
+Both processes exited cleanly at the end of each run (calibrate window closed via `WM_CLOSE`,
+tray host via `WM_COMMAND 2`; `processes left: 0`).

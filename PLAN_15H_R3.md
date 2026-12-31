@@ -53,9 +53,9 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 
 ## 轨道 7 — `[live]`（等用户在场）
 
-- [ ] 7.1 新构建 3 分钟浸泡复测（`scripts/soak.ps1`）。
-- [ ] 7.2 `--verify` 复测（带区域命中统计）。
-- [ ] 7.3 YUY2 实景（本机相机协商 NV12，用 `--yuy2` 回放代替；若有 YUY2-only 相机再做实景）。
+- [x] 7.1 新构建 3 分钟浸泡复测（`scripts/soak.ps1 -Frames 10800`）：185.7 s、10800 帧 / 10794 帧有效遥测（99.9%）、60.0 fps、497 detect / 10303 landmark；crop 221.1 µs PASS；e2e 均值 7.49 ms PASS、p99 15.6 ms 超 14 ms → 门禁 FAIL（负载敏感，与第二轮一致）；内存 15–165 s 73.5–74.0 MB 持平，180 s 采样点 75.7 MB（+1.7 MB 阶跃，与第二轮峰值 75.1 MB 同量级）；见 VERIFICATION §9.1。
+- [x] 7.2 `--verify` 复测（带区域命中）：旧标定（run 11）6/9、23.9% / 47.9%（跨会话漂移，离线复核 23.7% / 4/9 一致）；新标定（54 样本，COMMIT ok）后同轮 `--verify` **region hits 8/9**、平均 **10.8%** / 最大 **18.4%**（仅左中 t3 v=0.325 擦边 1/3 边界），离线复核 11.4% / 8/9 一致；新标定已落盘生效；见 VERIFICATION §9.2–9.3。
+- [x] 7.3 YUY2 实景：本机相机协商 NV12（`negotiated 1280x720 @60fps (NV12)`），无 YUY2-only 相机；用 `--yuy2` 回放同一帧代替（见轨道 1 与 VERIFICATION §8.2）。
 
 ## 轨道 8 — 第三轮追加（轨道 1–6 完成后继续，仍不碰相机）
 
@@ -107,3 +107,4 @@ too_many_arguments、`repeat().take()`、identical if blocks、`next` 命名、u
 - 2026-12-31：轨道 8 追加完成（v1.1.2）——`--adopt-check`（全部 reject）、空闲托盘宿主 `--status --json` 实测、`gaze_calib`/`pipeline` 4 项测试（155 → 159）、重新出包并打标签 v1.1.2。
 - 2026-12-31：轨道 9 完成（v1.1.3）——`eval_gaze.py --selftest` 进 Linux CI（venv + numpy）、README 目录树、AGENT_KICKOFF 第三轮状态；重新出包并打标签 v1.1.3。
 - 2026-12-31：轨道 10 完成（v1.1.4）——`soak.ps1 -Replay` 离线浸泡、panic 审计、模型探测刷新、rustdoc 门禁进 CI；重新出包并打标签 v1.1.4。
+- 2026-12-31：轨道 7 `[live]` 完成（用户在场，v1.1.5）——3 分钟浸泡（10800 帧、10794 有效、60.0 fps、crop PASS、e2e p99 15.6 ms FAIL、内存 73.5–74.0 MB 持平）；旧标定 verify 6/9 / 23.9%（跨会话漂移，离线复核一致）；新标定后同轮 verify **8/9、10.8% / 18.4%**（离线 11.4% / 8/9）；运行中宿主 `--status --json` 实测；YUY2-only 相机本机不可得（回放代替）。重新出包 v1.1.5。

@@ -47,6 +47,5 @@
 
 ## 校验
 
-`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.14.zip` 并在旁边写入 `OpticBus-v1.1.14.zip.sha256`；
-发布包大小与 sha256 同步记录在 README。重新校验：`certutil -hashfile OpticBus-v1.1.14.zip SHA256`
-或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.14.zip`。
+`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.14.zip`（30 个文件，22,768,009 B，sha256 `657f92c06e6c7336e9d8789637741033e114034d1e2156701fcbda2586c05f60`）并在旁边写入 `OpticBus-v1.1.14.zip.sha256`；
+重新校验：`certutil -hashfile OpticBus-v1.1.14.zip SHA256` 或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.14.zip`。

@@ -201,7 +201,7 @@ cargo run -p optic-client --example minimal_client
 bash scripts/check.sh
 ```
 
-发布包 `dist/OpticBus-v1.1.14.zip`（30 个文件，约 22 MB，sha256 见同目录 `OpticBus-v1.1.14.zip.sha256`）包含 `optic-host.exe`、`optic-gaze-calibrate.exe`、`optic-parallax-demo.exe`、`opticbus.dll`、`include/opticbus.h`、极简 `onnxruntime.dll`、6 个 `.onnx` + 6 个 `.ort`、脚本与文档；`scripts/install.ps1` 同时支持仓库根目录与解压后的 zip 目录（`-SourceDir` 可显式指定），托盘标定菜单依赖与宿主同级的 `optic-gaze-calibrate.exe`。
+发布包 `dist/OpticBus-v1.1.14.zip`（30 个文件，22,768,009 B，sha256 `657f92c06e6c7336e9d8789637741033e114034d1e2156701fcbda2586c05f60`）包含 `optic-host.exe`、`optic-gaze-calibrate.exe`、`optic-parallax-demo.exe`、`opticbus.dll`、`include/opticbus.h`、极简 `onnxruntime.dll`、6 个 `.onnx` + 6 个 `.ort`、脚本与文档；`scripts/install.ps1` 同时支持仓库根目录与解压后的 zip 目录（`-SourceDir` 可显式指定），托盘标定菜单依赖与宿主同级的 `optic-gaze-calibrate.exe`。
 
 模型资产（不入库）：按 `models/README.md` 把 6 个 ONNX 文件放入 `models/`（`face_mesh_192.onnx` 为 HeadEye 默认地标，`face_landmarker_v2.onnx` 为可选回退）、把 `onnxruntime.dll` 1.22.x 放到 `optic-host.exe` 同目录，然后用 `optic-host --check-models` 核对（注意 Windows 11 自带的 `System32\onnxruntime.dll` 是 1.17，不匹配 `ort 2.0.0-rc.10`）。`OPTIC_FACE_MODEL=v2` 可切回 478 点地标模型。v1.1.8 的极简 DLL 只能加载 ORT 格式模型：用 ORT 1.22.1 的 `convert_onnx_models_to_ort --optimization_style Fixed --target_platform amd64` 把 6 个模型转成 `models/*.ort`（运行时优先用 `.ort`，缺失回退 `.onnx`），`--check-models` 会显示实际解析到的文件名；模型缺失时宿主仍可启动：遥测照常发布，只是 `faces[0].valid = 0`。
 

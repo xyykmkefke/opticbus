@@ -1651,7 +1651,9 @@ gain out of range.
 - **Hardening / resources**: named pipe adds `PIPE_REJECT_REMOTE_CLIENTS` and
   `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance; `sched.rs` replaces process-wide
   `timeBeginPeriod(1)` with a per-thread high-resolution waitable timer
-  (`CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)`) and `sleep_precise`;
+  (`CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)`) and `sleep_precise`
+  (**regressed Media Foundation capture to 14.5 fps in bright light; corrected in v1.1.13,
+  see §18**);
   `OPTIC_ORT_SHRINK=1` enables `memory.enable_memory_arena_shrinkage=cpu`; idle HeadEye/Hand
   detection backs off to 1/3 cadence after 10 consecutive misses.
 - **C ABI / multi-monitor**: `crates/optic-ffi` exports `opticbus.dll` with `include/opticbus.h`
@@ -1721,10 +1723,79 @@ covered by offline replay / unit / selftest evidence instead.
 ### 17.5 Not exercised
 
 - Live adaptive blink gate, live click-anchor stream, and face-present latency/memory (dark
-  frame, 7.5 fps; see 17.3).
-- C ABI from a real C/C++ consumer (Rust tests + release DLL build only).
+  frame, 7.5 fps; see 17.3). **Resolved for adaptive blink, face-present latency/memory and C
+  ABI in §18; live click-anchor stream remains unexercised.**
+- C ABI from a real C/C++ consumer (Rust tests + release DLL build only). **Resolved in §18.**
 - Multi-monitor with two physical monitors (primary rect / virtual screen functions and
   fallback key are unit-tested; this laptop has one monitor).
 - `OPTIC_ORT_SHRINK=1` with a face present (no gain on detect-only frames).
+
+## 18. Round-11: restore 1 ms timer / capture-rate regression fix (v1.1.13, 2027-01-01)
+
+### 18.1 Root cause
+
+After the v1.1.12 release, a bright-room live run with a face present showed a capture-rate
+regression: `--sla 120` gave only **14.5 fps** (interval mean 68,953.9 us / p50 64,108 us,
+120/120 valid, gated 114/120, crop 90.0 / 344 us, e2e 2662.8 / 7728 us, WS 42.4-42.5 MB /
+private 26.7-26.8 MB / 20 threads, PASS). Running the staged v1.1.11 binary
+(`dist/OpticBus-v1.1.11/optic-host.exe --sla 120`) under the same bright conditions gave
+**30.0 fps** (interval mean 33,332.5 us, crop 94.3 us, e2e 2485.7 / 3849 us, 120/120 valid,
+detect 4 / landmark 116). The earlier v1.1.12 dark-room tests (7.5 fps on both old and new)
+were misleading because camera auto exposure lowered the frame rate in the dark.
+
+The only scheduling change between v1.1.11 and v1.1.12 was removing process-wide
+`timeBeginPeriod(1)` in `sched.rs` (P1-7). Media Foundation capture on this UVC camera needs
+the 1 ms system timer resolution to sustain its 30 fps cadence.
+
+### 18.2 Fix
+
+`crates/optic-host/src/sched.rs`:
+
+- `SchedGuard` again calls `timeBeginPeriod(1)` in `apply_current_thread` (only when
+  `OPTIC_SCHED` is not `off`) and `timeEndPeriod(1)` in `Drop`.
+- The per-thread high-resolution waitable timer (`sleep_precise`,
+  `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) stays in place for short sleeps.
+- `SchedReport` keeps both `timer_1ms` and `high_res_timer`; `summary()` prints
+  `timer_1ms=... timer_highres=...`; the report summary test asserts both fields.
+- Documentation (CHANGELOG, OPTIMIZATION P0-12, AGENT_GUARDRAILS §12) now records that the
+  1 ms timer must not be removed without a bright-light A/B check.
+
+### 18.3 Live checks after the fix (bright room, face present, 2027-01-01)
+
+- **Direct `--sla 120` run 1**: 120/120 valid, interval mean **33,304.3** / p50 32,016 /
+  p99 48,068 / max 48,176 us (**30.0 fps**), crop mean 95.3 / p50 81 / p99 378 / max 854 us,
+  e2e mean **2,470.6** / p50 2,325 / p99 **3,918** / max 5,677 us, capture
+  `valid 120 gated 5 invalid 0 detect 4 landmark 116 iris_fail 1 gaps>50ms 0`, PASS.
+- **Direct `--sla 120` run 2**: 30.0 fps (interval 33,331.4 / p99 48,239 us), crop 104.7 /
+  p99 494 us, e2e 2,548.3 / p99 3,968 us, gated 19/120, iris_fail 0, PASS.
+- **Memory / threads sampling** (`run_env_test.ps1 -Tag v1113fix`, 3 samples): working set
+  **42.4-42.5 MB**, private **26.6-26.7 MB**, **20 threads**. (The hidden-window helper runs
+  showed gated 116/120 and 120/120 while direct runs showed 5/120 and 19/120; gating depends
+  on the user's eye state, and `LID_CLOSED` was published in both cases. Memory/thread
+  sampling is unaffected.)
+- **Adaptive blink / `LID_CLOSED` live trace** (`check_v1112check.log`, 274 valid samples;
+  blink and publish code unchanged in v1.1.13): gated frames `flags=0x2a`
+  (`LID_CLOSED|GAZE_CALIBRATED|GAZE_POSE_OFFSET`), `gconf=0`, `raw=(0,0)`, `uv=(0.5,0.5)`;
+  open frames `flags=0x28`, `gconf=1`. Per 2 s bucket gated counts: 0 s 3/24, 2 s 0/33,
+  4 s 4/32, 6 s 9/31, 8 s 19/32, 10 s 19/33, 12 s 2/31, 14 s 30/32, 16 s 22/26. Gated ear
+  median 0.227 / blink 0.356; open ear median 0.336 / blink 0.185.
+- **C ABI real C consumer**: compiled with `/c/msys64/ucrt64/bin/gcc` using
+  `include/opticbus.h` and linked against `target/release/opticbus.dll`; ran with:
+  `abi=1`, `sizeof_summary=80 off_ts=8 off_face=20 off_conf=24 off_flags=72`,
+  `reader=null`, `client=null` (no host running). The C layout matches the Rust
+  `#[repr(C)] OpticTelemetrySummary` offsets.
+- **Tests / gates**: `cargo test --workspace` **192 passed** (unchanged count: sched summary
+  test extended, no new tests), clippy `-D warnings` 0, `bash scripts/check.sh` all green.
+
+### 18.4 Still not exercised
+
+- Real GUI click stream with `optic-parallax-demo --anchors` (requires manual desktop clicks;
+  `ClickAnchorGate`, anchor freshness, `QueryGazeStats` are covered by unit/pipe tests).
+- Multi-monitor with two physical monitors (this laptop has one; primary/virtual rects and
+  fallback key are unit-tested).
+- `OPTIC_ORT_SHRINK=1` with a face present.
+- Quadratic gaze features (`base8 + wx2,wy2,wxwy`) remain a candidate requiring OGCL v7 and
+  fresh calibration.
+
 
 

@@ -12,8 +12,10 @@
 //!   on the i9-14900HX the P-cores carry class 1 and the E-cores class 0);
 //! * boost the calling thread to `THREAD_PRIORITY_HIGHEST` and register it with MMCSS
 //!   (`Games` task, `AVRT_PRIORITY_HIGH`);
-//! * use a high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for short
-//!   sleeps instead of raising the system-wide timer resolution with `timeBeginPeriod(1)`.
+//! * hold 1 ms timer resolution (`timeBeginPeriod(1)`) while the host runs: Media Foundation
+//!   capture needs it to sustain 30 fps on the reference camera (A/B without it: 14.5 fps);
+//!   short waits use a per-thread high-resolution waitable timer instead of relying on the
+//!   system timer resolution.
 //!
 //! `OPTIC_SCHED=off` makes this module a no-op (for A/B runs); `OPTIC_SCHED=normal` keeps the
 //! EcoQoS and timer changes but leaves priorities and CPU sets alone. `OPTIC_SCHED_STEPS` is a
@@ -24,6 +26,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::SystemInformation::{
     GetSystemCpuSetInformation, CPU_SET_INFORMATION_TYPE, SYSTEM_CPU_SET_INFORMATION,
 };
@@ -70,6 +73,7 @@ pub struct SchedReport {
     pub process_priority: bool,
     pub thread_priority: bool,
     pub mmcss: bool,
+    pub timer_1ms: bool,
     pub high_res_timer: bool,
     /// `(selected, total)` CPU sets on a hybrid CPU; `None` when the CPU is homogeneous.
     pub cpu_sets: Option<(usize, usize)>,
@@ -82,12 +86,13 @@ impl SchedReport {
             None => "all cores".to_string(),
         };
         format!(
-            "sched mode={} ecoqos_off={} process_prio={} thread_prio={} mmcss={} timer_highres={} cpu={}",
+            "sched mode={} ecoqos_off={} process_prio={} thread_prio={} mmcss={} timer_1ms={} timer_highres={} cpu={}",
             self.mode,
             self.ecoqos_off,
             self.process_priority,
             self.thread_priority,
             self.mmcss,
+            self.timer_1ms,
             self.high_res_timer,
             cpus
         )
@@ -97,12 +102,18 @@ impl SchedReport {
 /// Reverts the per-thread and process-wide settings on drop.
 pub struct SchedGuard {
     avrt: Option<HANDLE>,
+    timer_1ms: bool,
 }
 
 impl Drop for SchedGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.avrt.take() {
             let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+        }
+        if self.timer_1ms {
+            unsafe {
+                timeEndPeriod(1);
+            }
         }
     }
 }
@@ -255,7 +266,10 @@ fn pin_to_performance_cores() -> Option<(usize, usize)> {
 pub fn apply_current_thread() -> (SchedGuard, SchedReport) {
     let env = std::env::var("OPTIC_SCHED").ok();
     let mode = SchedMode::parse(env.as_deref());
-    let mut guard = SchedGuard { avrt: None };
+    let mut guard = SchedGuard {
+        avrt: None,
+        timer_1ms: false,
+    };
     let mut report = SchedReport {
         mode: mode.as_str(),
         ..SchedReport::default()
@@ -267,6 +281,10 @@ pub fn apply_current_thread() -> (SchedGuard, SchedReport) {
         return (guard, report);
     }
     report.ecoqos_off = disable_ecoqos();
+    if unsafe { timeBeginPeriod(1) } == 0 {
+        guard.timer_1ms = true;
+        report.timer_1ms = true;
+    }
     report.high_res_timer = high_res_timer_available();
     if mode == SchedMode::High {
         let steps = std::env::var("OPTIC_SCHED_STEPS").unwrap_or_default();
@@ -322,12 +340,15 @@ mod tests {
             process_priority: true,
             thread_priority: true,
             mmcss: true,
+            timer_1ms: true,
             high_res_timer: true,
             cpu_sets: Some((16, 32)),
         };
         let text = report.summary();
         assert!(text.contains("mode=high"));
         assert!(text.contains("ecoqos_off=true"));
+        assert!(text.contains("timer_1ms=true"));
+        assert!(text.contains("timer_highres=true"));
         assert!(text.contains("cpu=16/32 P-core sets"));
         let empty = SchedReport::default().summary();
         assert!(empty.contains("cpu=all cores"));

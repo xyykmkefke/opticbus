@@ -222,11 +222,14 @@ Origin at the bound display centre, millimetres:
   <=150 ms frame age. Never weaken these to make a click test pass.
 - **Protocol ops 1..=12 (v1.1.12).** `QueryGazeStats=12` is read-only and does not require a
   lease; unknown ops 13/255 are rejected. Frozen struct sizes stay 40 B request / 24 B response.
-- **Pipe and timer hardening (v1.1.12).** Named pipe uses `PIPE_REJECT_REMOTE_CLIENTS` and
-  `FILE_FLAG_FIRST_PIPE_INSTANCE` only on the first instance (later concurrent instances omit
-  it); do not set FIRST_PIPE_INSTANCE on every instance. Do not reintroduce process-wide
-  `timeBeginPeriod(1)`: use per-thread `sleep_precise` (a shared waitable timer deadlocks
-  concurrent sleepers).
+- **Pipe and timer hardening (v1.1.12 / corrected v1.1.13).** Named pipe uses
+  `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE` only on the first instance
+  (later concurrent instances omit it); do not set FIRST_PIPE_INSTANCE on every instance.
+  **Keep `timeBeginPeriod(1)` while the host runs**: removing it in v1.1.12 regressed Media
+  Foundation capture from 30.0 fps to 14.5 fps in bright light (A/B confirmed); restore it in
+  `SchedGuard` with `timeEndPeriod(1)` on drop. Keep the per-thread high-resolution waitable
+  timer for short sleeps (`sleep_precise`; a shared waitable timer deadlocks concurrent
+  sleepers), but do not remove the 1 ms timer without a bright-light A/B check of 30 fps.
 - **Monitor-aware calibration key (v1.1.12).** New key includes the primary monitor interface
   hash; the host tries the legacy `device_key(cam, 0)` when the new key has no record so old
   calibrations still load. Clearing resets to the preferred key. Do not drop the fallback.
@@ -237,5 +240,22 @@ Origin at the bound display centre, millimetres:
 - **Offline gaze features are not adopted yet (v1.1.12).** `base8 + wx2,wy2,wxwy` improved
   verify_lm6/lm4 cross-session but needs OGCL v7 and fresh calibration; do not change
   `CALIB_FEATURES`/`CALIB_BYTES` without a live recalibration and matrix check.
+
+## 12. Round-7 rules (verified 2027-01-01)
+
+- **1 ms timer is required for capture (v1.1.13).** `SchedGuard` calls `timeBeginPeriod(1)`
+  while the host runs and `timeEndPeriod(1)` on drop; `sleep_precise` stays per-thread.
+  `SchedReport` reports both `timer_1ms` and `high_res_timer`. Bright-light A/B: without the
+  1 ms timer v1.1.12 gave 14.5 fps (interval 68,953.9 us) vs v1.1.11 / v1.1.13 30.0 fps
+  (33,304-33,332 us). Do not remove the timer without re-running that A/B.
+- **Live blink evidence (v1.1.13).** `--check` trace: gated frames `flags=0x2a` with
+  `gconf=0`, `raw=(0,0)`, `uv=(0.5,0.5)`; open frames `flags=0x28`, `gconf=1`. Gating ratio
+  varies with user eye state; keep adaptive thresholds and `OPTIC_BLINK_FIXED=1` fallback.
+- **C ABI layout verified (v1.1.13).** A real msys64 gcc consumer compiled/linked against
+  `opticbus.dll`: `optic_abi_version()=1`, `sizeof(OpticTelemetrySummary)=80`, offsets
+  `timestamp_us=8`, `face_count=20`, `face_confidence=24`, `status_flags=72`; keep
+  `include/opticbus.h` in sync with the Rust `#[repr(C)]` struct.
+- **Still unexercised (v1.1.13).** Real GUI click stream (`--anchors`), dual physical
+  monitors, and `OPTIC_ORT_SHRINK=1` with a face present; do not claim them as live-verified.
 
 

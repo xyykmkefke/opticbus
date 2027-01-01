@@ -2,6 +2,39 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.13 — 2027-01-01
+
+### Fixed
+
+- **恢复 1 ms 定时器分辨率，修复采集掉帧回归**：v1.1.12 移除进程级 `timeBeginPeriod(1)`
+  后，Media Foundation 采集在当前参考摄像头（亮光、有人脸）下从 **30.0 fps 掉到 14.5 fps**
+  （interval 均值 68,953.9 µs / p50 64,108 µs）；同一条件下暂存的 v1.1.11 二进制仍是
+  30.0 fps（interval 33,332.5 µs）。`sched.rs` 的 `SchedGuard` 恢复在宿主生命周期内调用
+  `timeBeginPeriod(1)`（Drop 时 `timeEndPeriod(1)`），同时保留每线程高分辨率等待定时器
+  `sleep_precise`（`timer_1ms` 与 `high_res_timer` 两个字段都保留在 `SchedReport`，
+  摘要行同时打印 `timer_1ms=... timer_highres=...`）。修复后同条件 `--sla 120` 回到
+  **30.0 fps**（interval 33,304.3 µs），120/120 有效、PASS。
+
+### Verified
+
+- 亮光有脸实景 `--sla 120`（修复后）：120/120 有效，crop 均值 95.3 / p99 378 µs，
+  e2e 均值 2,470.6 / p99 3,918 µs，30.0 fps，gated 5 / detect 4 / landmark 116 / iris_fail 1 /
+  gaps>50ms 0，PASS；采样工作集 42.4–42.5 MB / 私有 26.6–26.7 MB / 20 线程。第二次直接运行
+  e2e 2,548.3 / p99 3,968 µs、30.0 fps、gated 19/120，PASS。
+- 实景 `--check` 轨迹（v1.1.12/1.1.13 同一管线，274 个有效样本）：门控帧
+  `flags=0x2a`（`LID_CLOSED|GAZE_CALIBRATED|GAZE_POSE_OFFSET`）、`gconf=0`、`raw=(0,0)`、
+  `uv=(0.5,0.5)`；睁眼帧 `flags=0x28`、`gconf=1`；睁眼段大部分不门控（0–7 s 各桶
+  3/24、0/33、4/32、9/31），闭眼段明显门控（8–11 s 19/32、19/33；14–18 s 30/32、22/26），
+  确认 `LID_CLOSED` 与自适应眨眼在真实人脸上生效。
+- C ABI 真实 C 消费者验证：用 msys64 ucrt64 `gcc` 编译并链接 `target/release/opticbus.dll`
+  成功，运行输出 `abi=1`、`sizeof(OpticTelemetrySummary)=80`（`timestamp_us` 偏移 8、
+  `face_count` 20、`face_confidence` 24、`status_flags` 72）；无宿主运行时
+  `optic_reader_open` / `optic_client_open` 返回 null（符合预期）。
+- `cargo test --workspace` **192 通过**；`cargo clippy --workspace --all-targets -- -D warnings`
+  0；`bash scripts/check.sh` 全绿；打包 `dist/OpticBus-v1.1.13.zip` 并安装冒烟。
+- **仍未实景验证**：真实 GUI 点击流（演示 `--anchors` 需人工点击桌面）、双物理显示器
+  （本机单屏）、`OPTIC_ORT_SHRINK=1` 有脸场景；二次项注视特征仍需 OGCL v7 与重标，未采用。
+
 ## v1.1.12 — 2026-12-31
 
 ### Added
@@ -43,7 +76,8 @@
 - **高分辨率等待定时器**：`sched.rs` 不再调用系统级 `timeBeginPeriod(1)`，改用每线程
   `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` 的 `sleep_precise`（不可用
   时回退 `thread::sleep`）；状态轮询、管道重试、客户端等帧循环改用该函数。`SchedReport`
-  字段 `timer_1ms` 改为 `high_res_timer`。
+  字段 `timer_1ms` 改为 `high_res_timer`。**（v1.1.13 修正：移除 `timeBeginPeriod(1)` 会使
+  Media Foundation 采集掉到 14.5 fps；v1.1.13 恢复 1 ms 定时器并保留高分辨率等待定时器。）**
 - **命名管道加固**：`CreateNamedPipeW` 增加 `PIPE_REJECT_REMOTE_CLIENTS`；首个实例加
   `FILE_FLAG_FIRST_PIPE_INSTANCE`（后续并发实例不加），防止同名管道抢占。
 - **ORT 调优开关**：新增 `OPTIC_ORT_SHRINK=1`（`memory.enable_memory_arena_shrinkage=cpu`，

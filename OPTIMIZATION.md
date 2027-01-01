@@ -370,7 +370,9 @@ calibration format.
   Dark live run: 120 frames -> 46 detect (backoff) vs 120 detect on v1.1.11; valid 0 due to dark
   frame (mean luma 28.9-29.8, 7.5 fps), same on old binary.
 - **Hardening / resources**: `PIPE_REJECT_REMOTE_CLIENTS` + `FILE_FLAG_FIRST_PIPE_INSTANCE`;
-  per-thread high-resolution waitable timer replaces process-wide `timeBeginPeriod(1)`;
+  per-thread high-resolution waitable timer replaces process-wide `timeBeginPeriod(1)`
+  (**v1.1.13 correction: removing `timeBeginPeriod(1)` regressed capture to 14.5 fps; the
+  1 ms timer is restored in v1.1.13, see P0-12**);
   idle backoff after 10 misses; `OPTIC_ORT_SHRINK=1` (no gain on dark frames: 41.8/26.5 MB);
   `OPTIC_ORT_INTRA=2` 41.3/26.1 MB/18 threads; `OPTIC_ORT_ARENA=off` 37.0/22.6 MB.
 - **C ABI + multi-monitor**: `optic-ffi` (`opticbus.dll`, `include/opticbus.h`) covers
@@ -381,6 +383,29 @@ calibration format.
   `calib_lm11 -> verify_lm6` cross-session 11.5% -> 9.2% (worst 24.8% -> 12.8%) and
   `verify_lm4` 23.9% -> 16.9% (3/9 -> 9/9) but require OGCL v7 + recalibration; not adopted.
 - Tests 182 -> **192**; clippy 0; `check.sh` green.
+
+### P0-12. Restore 1 ms timer for Media Foundation capture (v1.1.13)
+
+Goal: fix the capture-rate regression introduced by P0-11's timer change without dropping the
+high-resolution waitable timer or the other v1.1.12 features.
+
+- **Root cause**: bright-room A/B after v1.1.12: v1.1.12 `--sla 120` = **14.5 fps** (interval
+  mean 68,953.9 us / p50 64,108 us) while staged v1.1.11 = **30.0 fps** (33,332.5 us) under
+  the same light and face. The dark-room v1.1.12 tests (7.5 fps on both) masked the regression
+  because auto exposure lowered the camera frame rate. Removing `timeBeginPeriod(1)` broke
+  Media Foundation capture pacing on the reference UVC camera.
+- **Fix**: `SchedGuard` restores `timeBeginPeriod(1)` / `timeEndPeriod(1)`; per-thread
+  `sleep_precise` (high-resolution waitable timer) stays; `SchedReport` reports both
+  `timer_1ms` and `high_res_timer`; the summary test asserts both.
+- **Result**: fixed `--sla 120` = **30.0 fps** (interval 33,304.3 us), 120/120 valid,
+  gated 5/120, detect 4 / landmark 116 / iris_fail 1, crop 95.3 / p99 378 us,
+  e2e 2,470.6 / p99 3,918 us, PASS; WS 42.4-42.5 MB / private 26.6-26.7 MB / 20 threads.
+  Second direct run: 30.0 fps, e2e 2,548.3 / p99 3,968 us, gated 19/120, PASS.
+- **Live blink / C ABI closure**: `--check` trace confirms `LID_CLOSED` + adaptive blink on a
+  real face; a real C consumer compiled/linked/ran against `opticbus.dll` (`abi=1`, summary
+  size 80, offsets match). Live click-anchor stream and dual physical monitors remain
+  unexercised.
+- Tests stay **192**; clippy 0; `check.sh` green.
 
 ### P0-10. Capture trust + online drift anchors + iris estimator extensions (v1.1.11)
 

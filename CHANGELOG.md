@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.3.0 — 2027-01-01
+
+- **OGCL v8 垂直-眼睑交互特征（离线实现与验证）**：统一 14 槽布局 `[1, wx, wy, wx², wy², wx·wy, look_x, look_y, blink, squint, brow, wy·blink, wy·squint, wy·brow]`（184 B；`CALIB_BYTES_V7=160`、`CALIB_BYTES_V6=136`）。新拟合启用 11 个有效列（偏置 + 7 个基础特征 + 3 个垂直-眼睑交互项），二次槽保留但置零以便 v7 记录直接映射；7 个基础特征仍按标定范围限幅，交互项由限幅后的世界注视与 blendshape 导出。
+- `GazeCalibration::fit` 默认产出 v8；`from_bytes` 兼容 v7（160 B，权重映射到统一布局前 11 槽、交互槽为 0）与 v6（136 B，线性权重映射到 8 个槽）；已加载 v6/v7 的 `to_bytes` 保持原字节与漂移指纹；新增 `CALIB_FORMAT_VERSION_V7`、`CALIB_BYTES_V7`、`format_version()` 返回 8/7/6、`n_features()` 返回 14/11/8；新增 v7 兼容、v8 交互拟合/限幅/往返/fuzz 测试。
+- **`OGST` v5**：184 B 槽位；兼容读取 v4（160 B 槽位，v7/v6 记录零填充并保留内层头/指纹）、v3（meta + v6）与 v2（无 meta + v6）；旧记录升级保存不改变内层 OGCL 头与指纹。
+- **`scripts/eval_gaze.py`**：同步 v8 有效特征顺序与「基础列限幅→交互项重算」语义，新增 `--features v8`、v8 selftest 与候选标签；`--adopt-check` 判定 v8 通过旧采纳规则（4/4 LOTO 改善、0/8 跨会话变差）。
+- **离线验证（精确宿主语义，k=0.5，λ=1e-3）**：8 组跨会话矩阵 v8 LOTO 4/4 改善、跨会话 0/8 变差（最差 -0.06pp、均值 -1.91pp），区域命中 66/72（base8 59/72）、LOTO 34/36（base8 32/36）；`calib_lm11 -> verify_lm6` 9.8%→8.9%（9/9），`calib_lm11 -> verify_lm4` 23.3%→22.7%（3/9→5/9），`calib_lm8 -> verify_lm4` 23.0%→12.6%（3/9→8/9）。29 个 9 点录制会话广覆盖：LOTO 均值 15.75%→15.39%（命中 228→231/261），812 对全有序跨会话均值 30.14%→29.28%（命中 3499→3655/7308，p95 delta +6.31pp，最差 +13.4pp；v7 均值 29.04%、最差 +15.4pp）。交互项权重跨会话波动仍大，最差跨会话仍可能退化；未实景复核，既有 v6/v7 标定保持可用，新标定建议用户在场时重新标定并 `--verify`。
+- 测试 199 → **202**（core +2、host lib +1），clippy 0，`check.sh` 全绿；`eval_gaze.py --selftest`、宿主/演示/标定 release `--selftest` 通过。
+
 ## v1.2.0 — 2027-01-01
 
 ### Added

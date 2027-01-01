@@ -421,7 +421,7 @@ pub fn gaze_angles(
     Some([sx.asin(), sy.asin()])
 }
 
-// ================= 11-feature (OGCL v7) ridge-regression screen calibration =================
+// ================= 14-slot (OGCL v8) ridge-regression screen calibration =================
 
 pub const CALIB_MIN_CONFIDENCE: f32 = 0.5;
 pub const CALIB_MIN_SAMPLES: usize = 5;
@@ -438,23 +438,35 @@ pub const CALIB_MIN_V_DROP_RAD: f32 = 0.02;
 const CALIB_GROUP_EDGE: f32 = 0.34;
 
 const CALIB_MAGIC: [u8; 4] = *b"OGCL";
-/// v7: quadratic world-gaze features (`wx^2, wy^2, wx*wy`); v6 records still load.
-pub const CALIB_FORMAT_VERSION: u16 = 7;
+/// v8: vertical-eyelid interactions (`wy*blink, wy*squint, wy*brow`); v7 quadratic and v6
+/// linear records still load.
+pub const CALIB_FORMAT_VERSION: u16 = 8;
+/// Legacy v7 record version (11 features: quadratic world-gaze terms).
+pub const CALIB_FORMAT_VERSION_V7: u16 = 7;
 /// Legacy v6 record version (8 linear features, no quadratic terms).
 pub const CALIB_FORMAT_VERSION_V6: u16 = 6;
 /// Clamped base features: `[world_x, world_y, look_x, look_y, blink, squint, brow]`.
-/// The quadratic terms are derived from the clamped world gaze.
+/// Quadratic and interaction terms are derived from the clamped base features.
 const CALIB_RAW_FEATURES: usize = 7;
 const CALIB_RANGE_FLOATS: usize = CALIB_RAW_FEATURES * 2;
-/// Current v7 feature row: `[1, wx, wy, wx^2, wy^2, wx*wy, look_x, look_y, blink, squint, brow]`.
-const CALIB_FEATURES: usize = 11;
+/// Current unified v8 feature row: `[1, wx, wy, wx^2, wy^2, wx*wy, look_x, look_y, blink,
+/// squint, brow, wy*blink, wy*squint, wy*brow]`. The quadratic slots stay zero in new v8 fits
+/// and are kept so v7 records map directly into the same layout.
+const CALIB_FEATURES: usize = 14;
+const CALIB_FEATURES_V7: usize = 11;
 const CALIB_FEATURES_V6: usize = 8;
+/// Active v8 columns: bias, 7 base features and the 3 vertical-eyelid interactions.
+const CALIB_ACTIVE_FEATURES: [usize; 11] = [0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13];
 pub const CALIB_BYTES: usize =
     4 + 2 + 2 + CALIB_FEATURES * 2 * 4 + 4 + CALIB_RANGE_FLOATS * 4 + 4;
+pub const CALIB_BYTES_V7: usize =
+    4 + 2 + 2 + CALIB_FEATURES_V7 * 2 * 4 + 4 + CALIB_RANGE_FLOATS * 4 + 4;
 pub const CALIB_BYTES_V6: usize =
     4 + 2 + 2 + CALIB_FEATURES_V6 * 2 * 4 + 4 + CALIB_RANGE_FLOATS * 4 + 4;
-/// Maps a legacy v6 weight row to the v7 feature order (quadratic slots stay zero).
-const V6_TO_V7_WEIGHTS: [usize; CALIB_FEATURES_V6] = [0, 1, 2, 6, 7, 8, 9, 10];
+/// Maps a legacy v7 weight row to the v8 layout (interaction slots stay zero).
+const V7_TO_V8_WEIGHTS: [usize; CALIB_FEATURES_V7] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+/// Maps a legacy v6 weight row to the v8 layout (quadratic and interaction slots stay zero).
+const V6_TO_V8_WEIGHTS: [usize; CALIB_FEATURES_V6] = [0, 1, 2, 6, 7, 8, 9, 10];
 
 #[derive(Copy, Clone, Debug)]
 pub struct CalibrationSample {
@@ -497,14 +509,15 @@ impl std::error::Error for CalibError {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GazeCalibration {
-    /// Format version this calibration was loaded/fitted as: 7 (quadratic) or 6 (legacy linear).
+    /// Format version this calibration was loaded/fitted as: 8 (vertical-eyelid interactions),
+    /// 7 (legacy quadratic) or 6 (legacy linear).
     format_version: u16,
-    /// Weights in v7 feature order. A legacy v6 record is mapped into this layout with zero
-    /// quadratic weights, so prediction has a single code path.
+    /// Weights in unified v8 feature order. Legacy v6/v7 records are mapped into this layout
+    /// with zero slots for features they do not use, so prediction has a single code path.
     weights: [[f32; 2]; CALIB_FEATURES],
     rms_residual: f32,
     /// Clamp range for the `[world_x, world_y, look_x, look_y, blink, squint, brow]` features;
-    /// keeps the affine map from extrapolating. Quadratic terms use the clamped world gaze.
+    /// keeps the affine map from extrapolating. Derived terms use the clamped base features.
     feat_min: [f32; CALIB_RAW_FEATURES],
     feat_max: [f32; CALIB_RAW_FEATURES],
 }
@@ -530,7 +543,8 @@ pub fn world_gaze_rad(gaze_raw_rad: [f32; 2], head_euler_deg: [f32; 3]) -> [f32;
     ]
 }
 
-/// v7 feature vector `[1, wx, wy, wx^2, wy^2, wx*wy, look_x, look_y, blink, squint, brow]`.
+/// v8 feature vector `[1, wx, wy, wx^2, wy^2, wx*wy, look_x, look_y, blink, squint, brow,
+/// wy*blink, wy*squint, wy*brow]`.
 fn feature_row(world: [f32; 2], blend: [f32; 5]) -> [f32; CALIB_FEATURES] {
     [
         1.0,
@@ -544,6 +558,9 @@ fn feature_row(world: [f32; 2], blend: [f32; 5]) -> [f32; CALIB_FEATURES] {
         blend[2],
         blend[3],
         blend[4],
+        world[1] * blend[2],
+        world[1] * blend[3],
+        world[1] * blend[4],
     ]
 }
 
@@ -599,7 +616,8 @@ fn solve_ridge(
 
 impl GazeCalibration {
     /// Fit `W = (X^T X + lambda I)^-1 X^T Y` in column-normalised coordinates over the
-    /// 11 v7 features `[1, wx, wy, wx^2, wy^2, wx*wy, look_x, look_y, blink, squint, brow]`.
+    /// 11 active v8 columns: bias, 7 base features and `wy*blink, wy*squint, wy*brow`.
+    /// The quadratic slots of the unified 14-slot layout stay zero in new fits.
     ///
     /// Ridge is applied to the unit-diagonal Gram matrix: the raw columns differ by orders of
     /// magnitude (bias 1, gaze ~0.1 rad, blendshapes ~0.3), so an unscaled `lambda I` would
@@ -623,7 +641,7 @@ impl GazeCalibration {
                 need: CALIB_MIN_SAMPLES,
             });
         }
-        let p = CALIB_FEATURES;
+        let p = CALIB_ACTIVE_FEATURES.len();
 
         // Reject sessions where the gaze never moved across the grid (e.g. the user was not
         // looking at the dots): the fit would otherwise save a map that predicts noise.
@@ -682,7 +700,11 @@ impl GazeCalibration {
                 feat_min[k] = feat_min[k].min(raw[k]);
                 feat_max[k] = feat_max[k].max(raw[k]);
             }
-            let f = feature_row(world, s.blend_gaze);
+            let full = feature_row(world, s.blend_gaze);
+            let mut f = [0.0f32; CALIB_FEATURES];
+            for (slot, &idx) in CALIB_ACTIVE_FEATURES.iter().enumerate() {
+                f[slot] = full[idx];
+            }
             for i in 0..p {
                 for j in 0..p {
                     xtx[i][j] += f[i] * f[j];
@@ -710,8 +732,8 @@ impl GazeCalibration {
 
         let scaled = solve_ridge(xtx, xty, p).ok_or(CalibError::Singular)?;
         let mut weights = [[0.0f32; 2]; CALIB_FEATURES];
-        for i in 0..p {
-            weights[i] = [scaled[i][0] / scale[i], scaled[i][1] / scale[i]];
+        for (slot, &idx) in CALIB_ACTIVE_FEATURES.iter().enumerate() {
+            weights[idx] = [scaled[slot][0] / scale[slot], scaled[slot][1] / scale[slot]];
         }
         let mut calib = Self {
             format_version: CALIB_FORMAT_VERSION,
@@ -738,10 +760,10 @@ impl GazeCalibration {
     }
 
     pub fn n_features(&self) -> usize {
-        if self.format_version == CALIB_FORMAT_VERSION_V6 {
-            CALIB_FEATURES_V6
-        } else {
-            CALIB_FEATURES
+        match self.format_version {
+            CALIB_FORMAT_VERSION_V6 => CALIB_FEATURES_V6,
+            CALIB_FORMAT_VERSION_V7 => CALIB_FEATURES_V7,
+            _ => CALIB_FEATURES,
         }
     }
 
@@ -799,7 +821,29 @@ impl GazeCalibration {
             out[4..6].copy_from_slice(&CALIB_FORMAT_VERSION_V6.to_le_bytes());
             out[6..8].copy_from_slice(&(CALIB_FEATURES_V6 as u16).to_le_bytes());
             let mut off = 8;
-            for i in V6_TO_V7_WEIGHTS {
+            for i in V6_TO_V8_WEIGHTS {
+                for v in self.weights[i] {
+                    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    off += 4;
+                }
+            }
+            out[off..off + 4].copy_from_slice(&self.rms_residual.to_le_bytes());
+            off += 4;
+            for v in self.feat_min.iter().chain(self.feat_max.iter()) {
+                out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                off += 4;
+            }
+            let crc = crc32(&out[..off]);
+            out[off..off + 4].copy_from_slice(&crc.to_le_bytes());
+            return out;
+        }
+        if self.format_version == CALIB_FORMAT_VERSION_V7 {
+            let mut out = vec![0u8; CALIB_BYTES_V7];
+            out[0..4].copy_from_slice(&CALIB_MAGIC);
+            out[4..6].copy_from_slice(&CALIB_FORMAT_VERSION_V7.to_le_bytes());
+            out[6..8].copy_from_slice(&(CALIB_FEATURES_V7 as u16).to_le_bytes());
+            let mut off = 8;
+            for i in V7_TO_V8_WEIGHTS {
                 for v in self.weights[i] {
                     out[off..off + 4].copy_from_slice(&v.to_le_bytes());
                     off += 4;
@@ -847,6 +891,7 @@ impl GazeCalibration {
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
         let (expected_len, expected_features) = match version {
             CALIB_FORMAT_VERSION_V6 => (CALIB_BYTES_V6, CALIB_FEATURES_V6),
+            CALIB_FORMAT_VERSION_V7 => (CALIB_BYTES_V7, CALIB_FEATURES_V7),
             CALIB_FORMAT_VERSION => (CALIB_BYTES, CALIB_FEATURES),
             _ => return Err(CalibError::BadFormat("version")),
         };
@@ -881,8 +926,12 @@ impl GazeCalibration {
         }
         let mut weights = [[0.0f32; 2]; CALIB_FEATURES];
         if version == CALIB_FORMAT_VERSION_V6 {
-            for (slot, v6_idx) in V6_TO_V7_WEIGHTS.iter().enumerate() {
-                weights[*v6_idx] = stored_weights[slot];
+            for (slot, v8_idx) in V6_TO_V8_WEIGHTS.iter().enumerate() {
+                weights[*v8_idx] = stored_weights[slot];
+            }
+        } else if version == CALIB_FORMAT_VERSION_V7 {
+            for (slot, v8_idx) in V7_TO_V8_WEIGHTS.iter().enumerate() {
+                weights[*v8_idx] = stored_weights[slot];
             }
         } else {
             weights = stored_weights;
@@ -1353,6 +1402,9 @@ mod tests {
             [0.1, 0.2],
             [-0.08, 0.06],
             [0.12, -0.05],
+            [0.2, -0.1],
+            [-0.15, 0.12],
+            [0.18, 0.08],
         ];
         let f = feature_row(world_gaze_rad(gaze, head), blend);
         let mut uv = [0.0f32; 2];
@@ -1376,7 +1428,7 @@ mod tests {
     #[test]
     fn calibration_recovers_a_linear_map_from_independent_features() {
         // Gaze, blendshape features and head pose vary independently over 4 affinely independent
-        // levels each, so all 11 columns (bias + 10 features) are identifiable.
+        // levels each, so all 11 active columns (bias + 10 features) are identifiable.
         let gazes = [[-0.2f32, 0.1], [0.0, -0.15], [0.2, 0.05], [0.1, -0.1]];
         let blends = [
             [-0.3f32, -0.2, 0.1, 0.2, 0.3],
@@ -1394,7 +1446,11 @@ mod tests {
             }
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        assert_eq!(calib.n_features(), 11);
+        assert_eq!(calib.format_version(), 8);
+        assert_eq!(calib.n_features(), 14);
+        assert_eq!(calib.weights()[3], [0.0, 0.0]);
+        assert_eq!(calib.weights()[4], [0.0, 0.0]);
+        assert_eq!(calib.weights()[5], [0.0, 0.0]);
         assert!(calib.rms_residual() < 0.01, "rms={}", calib.rms_residual());
 
         let probe_gaze = [0.1, -0.12];
@@ -1414,7 +1470,7 @@ mod tests {
                 sample(g, [0.0; 3], [0.1 * i as f32 - 0.2, 0.0, 0.1, 0.2, 0.3])
             })
             .collect();
-        assert_eq!(GazeCalibration::fit(&good).unwrap().n_features(), 11);
+        assert_eq!(GazeCalibration::fit(&good).unwrap().n_features(), 14);
 
         let four: Vec<_> = good.iter().take(4).copied().collect();
         assert!(matches!(
@@ -1425,8 +1481,8 @@ mod tests {
 
     #[test]
     fn five_point_fit_recovers_an_affine_map_without_ridge_bias() {
-        // 5 targets x 6 frames, exactly on an 11-feature affine map: the normalised ridge must
-        // not bias the fit away from the data.
+        // 5 targets x 6 frames, exactly on an 11-active-feature affine map: the normalised ridge
+        // must not bias the fit away from the data.
         let targets = [[0.1f32, 0.1], [0.9, 0.1], [0.5, 0.5], [0.1, 0.9], [0.9, 0.9]];
         let mut samples = Vec::new();
         for (t, &uv) in targets.iter().enumerate() {
@@ -1448,7 +1504,7 @@ mod tests {
             }
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        assert_eq!(calib.n_features(), 11);
+        assert_eq!(calib.n_features(), 14);
         assert!(
             calib.rms_residual() < 0.01,
             "exact affine data must fit, rms={}",
@@ -1511,7 +1567,7 @@ mod tests {
             });
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        assert_eq!(calib.n_features(), 11);
+        assert_eq!(calib.n_features(), 14);
         assert!(calib.rms_residual() < 0.05, "rms={}", calib.rms_residual());
     }
 
@@ -1530,12 +1586,13 @@ mod tests {
         let calib = GazeCalibration::fit(&samples).unwrap();
         let bytes = calib.to_bytes();
         assert_eq!(bytes.len(), CALIB_BYTES);
-        assert_eq!(CALIB_BYTES, 160);
+        assert_eq!(CALIB_BYTES, 184);
+        assert_eq!(CALIB_BYTES_V7, 160);
         assert_eq!(CALIB_BYTES_V6, 136);
-        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 7);
-        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 11);
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 8);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 14);
         let back = GazeCalibration::from_bytes(&bytes).unwrap();
-        assert_eq!(back.format_version(), 7);
+        assert_eq!(back.format_version(), 8);
         assert_eq!(back.n_features(), calib.n_features());
         assert_eq!(back.weights, calib.weights);
         assert_eq!(back.rms_residual, calib.rms_residual);
@@ -1591,7 +1648,7 @@ mod tests {
         let calib = GazeCalibration::from_bytes(&bytes).unwrap();
         assert_eq!(calib.format_version(), 6);
         assert_eq!(calib.n_features(), 8);
-        // Quadratic slots stay zero; linear slots are mapped to the v7 layout.
+        // Quadratic and interaction slots stay zero; linear slots map to the v8 layout.
         assert_eq!(calib.weights()[0], [0.5, 0.5]);
         assert_eq!(calib.weights()[1], [1.0, 0.0]);
         assert_eq!(calib.weights()[2], [0.0, -1.0]);
@@ -1600,6 +1657,12 @@ mod tests {
         assert_eq!(calib.weights()[5], [0.0, 0.0]);
         assert_eq!(calib.weights()[6], [0.1, 0.0]);
         assert_eq!(calib.weights()[7], [0.0, 0.2]);
+        assert_eq!(calib.weights()[8], [0.0, 0.0]);
+        assert_eq!(calib.weights()[9], [0.0, 0.0]);
+        assert_eq!(calib.weights()[10], [0.0, 0.0]);
+        assert_eq!(calib.weights()[11], [0.0, 0.0]);
+        assert_eq!(calib.weights()[12], [0.0, 0.0]);
+        assert_eq!(calib.weights()[13], [0.0, 0.0]);
 
         let got = calib.predict_unclamped([0.2, -0.1], [0.0; 3], [0.5, 0.3, 0.2, 0.1, 0.0]);
         assert!((got[0] - 0.75).abs() < 1e-5, "got={got:?}");
@@ -1624,8 +1687,113 @@ mod tests {
         assert!(GazeCalibration::from_bytes(&bytes[..8]).is_err());
     }
 
+    fn v7_record_bytes(weights: [[f32; 2]; 11], rms: f32, ranges: [f32; 14]) -> Vec<u8> {
+        let mut out = vec![0u8; CALIB_BYTES_V7];
+        out[0..4].copy_from_slice(&CALIB_MAGIC);
+        out[4..6].copy_from_slice(&CALIB_FORMAT_VERSION_V7.to_le_bytes());
+        out[6..8].copy_from_slice(&(CALIB_FEATURES_V7 as u16).to_le_bytes());
+        let mut off = 8;
+        for row in weights {
+            for v in row {
+                out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                off += 4;
+            }
+        }
+        out[off..off + 4].copy_from_slice(&rms.to_le_bytes());
+        off += 4;
+        for v in ranges {
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        let crc = crc32(&out[..off]);
+        out[off..off + 4].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
     #[test]
-    fn quadratic_world_gaze_terms_are_fitted_and_round_trip_as_v7() {
+    fn v8_interaction_features_clamp_base_before_deriving() {
+        let mut weights = [[0.0f32; 2]; CALIB_FEATURES];
+        weights[11] = [1.0, 0.0]; // wy*blink
+        let calib = GazeCalibration {
+            format_version: CALIB_FORMAT_VERSION,
+            weights,
+            rms_residual: 0.0,
+            feat_min: [-0.2, -0.2, -0.5, -0.5, 0.0, 0.0, 0.0],
+            feat_max: [0.2, 0.2, 0.5, 0.5, 1.0, 1.0, 1.0],
+        };
+        // Within range: wy = -0.1, blink = 0.5 -> interaction -0.05.
+        let in_range = calib.predict_unclamped([0.0, -0.1], [0.0; 3], [0.0, 0.0, 0.5, 0.0, 0.0]);
+        assert!((in_range[0] + 0.05).abs() < 1e-6, "in_range={in_range:?}");
+        // Far outside: base features clamp first, then the interaction is derived.
+        let far = calib.predict_unclamped([0.0, 2.0], [0.0; 3], [0.0, 0.0, 2.0, 0.0, 0.0]);
+        assert!((far[0] - 0.2).abs() < 1e-6, "far={far:?}");
+        assert_eq!(
+            far,
+            calib.predict_unclamped([0.0, 0.2], [0.0; 3], [0.0, 0.0, 1.0, 0.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn legacy_v7_quadratic_record_loads_predicts_and_reserializes_without_changing_bytes() {
+        // v7 feature order: [1, wx, wy, wx^2, wy^2, wx*wy, look_x, look_y, blink, squint, brow].
+        let weights = [
+            [0.5f32, 0.5],
+            [1.0, 0.0],
+            [0.0, -1.0],
+            [0.4, 0.0],
+            [0.0, -0.3],
+            [0.2, -0.1],
+            [0.1, 0.0],
+            [0.0, 0.2],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ];
+        let ranges = [
+            -0.5f32, -0.5, -1.0, -1.0, 0.0, 0.0, 0.0,
+            0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0,
+        ];
+        let bytes = v7_record_bytes(weights, 0.07, ranges);
+        assert_eq!(bytes.len(), 160);
+        let calib = GazeCalibration::from_bytes(&bytes).unwrap();
+        assert_eq!(calib.format_version(), 7);
+        assert_eq!(calib.n_features(), 11);
+        // Quadratic slots stay active; interaction slots are zero.
+        assert_eq!(calib.weights()[0], [0.5, 0.5]);
+        assert_eq!(calib.weights()[1], [1.0, 0.0]);
+        assert_eq!(calib.weights()[2], [0.0, -1.0]);
+        assert_eq!(calib.weights()[3], [0.4, 0.0]);
+        assert_eq!(calib.weights()[4], [0.0, -0.3]);
+        assert_eq!(calib.weights()[5], [0.2, -0.1]);
+        assert_eq!(calib.weights()[6], [0.1, 0.0]);
+        assert_eq!(calib.weights()[7], [0.0, 0.2]);
+        assert_eq!(calib.weights()[11], [0.0, 0.0]);
+        assert_eq!(calib.weights()[12], [0.0, 0.0]);
+        assert_eq!(calib.weights()[13], [0.0, 0.0]);
+
+        let got = calib.predict_unclamped([0.2, -0.1], [0.0; 3], [0.5, 0.3, 0.2, 0.1, 0.0]);
+        let want = [
+            0.5 + 1.0 * 0.2 + 0.4 * 0.04 + 0.2 * (-0.02) + 0.1 * 0.5,
+            0.5 - 1.0 * -0.1 - 0.3 * 0.01 - 0.1 * (-0.02) + 0.2 * 0.3,
+        ];
+        assert!((got[0] - want[0]).abs() < 1e-5, "got={got:?}");
+        assert!((got[1] - want[1]).abs() < 1e-5, "got={got:?}");
+
+        // A loaded legacy calibration keeps its v7 serialization (and drift fingerprint).
+        assert_eq!(calib.to_bytes(), bytes);
+        for pos in 0..CALIB_BYTES_V7 {
+            let mut mutated = bytes.clone();
+            mutated[pos] ^= 0x5A;
+            assert!(
+                GazeCalibration::from_bytes(&mutated).is_err(),
+                "v7 mutation at byte {pos} was accepted"
+            );
+        }
+        assert!(GazeCalibration::from_bytes(&bytes[..CALIB_BYTES_V7 - 1]).is_err());
+    }
+
+    #[test]
+    fn vertical_eyelid_interaction_terms_are_fitted_and_round_trip_as_v8() {
         let mut samples = Vec::new();
         for row in 0..3u8 {
             for col in 0..3u8 {
@@ -1634,18 +1802,19 @@ mod tests {
                     let jitter = k as f32 * 0.001;
                     let gx = (uv[0] - 0.5) * 0.5 + jitter;
                     let gy = (0.5 - uv[1]) * 0.4 - jitter;
-                    let mut s = sample([gx, gy], [0.0; 3], [gx * 0.5, gy * 0.5, 0.2, 0.3, 0.4]);
+                    let blend = [gx * 0.5, gy * 0.5, 0.2 + 0.1 * gy, 0.3 - 0.1 * gy, 0.4];
+                    let mut s = sample([gx, gy], [0.0; 3], blend);
                     s.target_uv = [
-                        0.5 + gx + 0.8 * gx * gx + 0.3 * gx * gy,
-                        0.5 - gy + 0.6 * gy * gy - 0.2 * gx * gy,
+                        0.5 + gx + 0.5 * gy * blend[2] - 0.3 * gy * blend[3],
+                        0.5 - gy + 0.4 * gy * blend[2] + 0.6 * gy * blend[3] + 0.2 * gy * blend[4],
                     ];
                     samples.push(s);
                 }
             }
         }
         let calib = GazeCalibration::fit(&samples).unwrap();
-        assert_eq!(calib.format_version(), 7);
-        assert_eq!(calib.n_features(), 11);
+        assert_eq!(calib.format_version(), 8);
+        assert_eq!(calib.n_features(), 14);
         assert!(calib.rms_residual() < 0.02, "rms={}", calib.rms_residual());
         for s in &samples {
             let got = calib.predict_unclamped(s.gaze_raw_rad, s.head_euler_deg, s.blend_gaze);
@@ -1657,10 +1826,10 @@ mod tests {
         }
         let bytes = calib.to_bytes();
         assert_eq!(bytes.len(), CALIB_BYTES);
-        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 7);
-        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 11);
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 8);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 14);
         let back = GazeCalibration::from_bytes(&bytes).unwrap();
-        assert_eq!(back.format_version(), 7);
+        assert_eq!(back.format_version(), 8);
         assert_eq!(back.weights, calib.weights);
         assert_eq!(back.rms_residual, calib.rms_residual);
         let probe = calib.predict([0.2, -0.15], [1.0, -1.0, 0.0], [0.1, -0.1, 0.2, 0.3, 0.4]);
@@ -1781,7 +1950,7 @@ mod tests {
 
         // Inverted feature range with a fixed-up CRC is rejected.
         let mut inv = valid;
-        // ranges start after 8 header bytes + 11*2*4 weight bytes + 4 residual bytes = 100.
+        // ranges start after 8 header bytes + 14*2*4 weight bytes + 4 residual bytes = 124.
         let range_at = 8 + CALIB_FEATURES * 2 * 4 + 4;
         inv[range_at..range_at + 4].copy_from_slice(&10.0f32.to_le_bytes());
         inv[range_at + CALIB_RAW_FEATURES * 4..range_at + CALIB_RAW_FEATURES * 4 + 4]

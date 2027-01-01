@@ -81,25 +81,29 @@ Origin at the bound display centre, millimetres:
 
 ## 7. Calibration
 
-- Calibration model (v1.2.0): 11-feature OGCL v7 affine model `[1, wx, wy, wx², wy², wx·wy, look_x,
-  look_y, blink, squint, brow]` where `world = eye-in-head gaze + 0.5 * head yaw/pitch` (physical
-  composition, never fitted head coefficients); fitted once there are >= 5 confident samples
-  (column-normalised ridge, lambda = 1e-3). The 7 base features `[wx, wy, look_x, look_y, blink,
-  squint, brow]` are clamped to their calibrated ranges, then the quadratic terms are derived from
-  the clamped world gaze (mirrored by `eval_gaze.py`). Legacy 8-feature OGCL v6
-  `[1, wx, wy, look_x, look_y, blink, squint, brow]` records still load: weights map into the v7
-  layout with zero quadratic slots, `n_features()` reports 8, and `to_bytes()` reserializes the
-  original 136-byte v6 record so the drift fingerprint is preserved.
-- Persist new fits as the 160-byte `OGCL` v7 binary record (magic + version + feature count + 11
-  weight rows + residual + 7 base-feature ranges + CRC32); v6 is the fixed 136-byte legacy record.
-  Bump the version whenever the feature definition changes (v6 = `HEAD_GAZE_GAIN = 0.5`, v7 =
-  quadratic world-gaze terms).
-- Store container `OGST` v4: header (magic + version + count) + per entry `key (8 B) + meta (16 B:
-  reference head euler [yaw,pitch,roll] + eye_distance_mm) + OGCL slot (160 B)` + CRC32; a loaded
-  v6 calibration is written as its 136-byte v6 record zero-padded to the slot and keeps its v6
-  header/fingerprint. v3 files (meta + 136-byte v6) and v2 files (no meta + 136-byte v6) still
-  load; non-finite meta or negative distance is rejected as corrupt. The reference posture is the
-  mean of the confident submitted samples' reference poses.
+- Calibration model (v1.3.0): OGCL v8 unified 14-slot layout `[1, wx, wy, wx², wy², wx·wy,
+  look_x, look_y, blink, squint, brow, wy·blink, wy·squint, wy·brow]` where `world =
+  eye-in-head gaze + 0.5 * head yaw/pitch` (physical composition, never fitted head
+  coefficients); fitted once there are >= 5 confident samples (column-normalised ridge,
+  lambda = 1e-3). New fits use the 11 active columns (bias + 7 base features + 3 vertical-eyelid
+  interactions); the quadratic slots stay zero so legacy v7 records map into the same layout.
+  The 7 base features `[wx, wy, look_x, look_y, blink, squint, brow]` are clamped to their
+  calibrated ranges, then all derived terms are recomputed from the clamped base (mirrored by
+  `eval_gaze.py`). Legacy OGCL v7 (160 B, quadratic weights in slots 0..10) and v6 (136 B, 8
+  linear weights mapped via `[0,1,2,6,7,8,9,10]`) records still load with zero slots for unused
+  features, and `to_bytes()` reserializes their original bytes so the drift fingerprint is
+  preserved. `format_version()` returns 8/7/6; `n_features()` returns 14/11/8.
+- Persist new fits as the 184-byte `OGCL` v8 binary record (magic + version + feature count + 14
+  weight rows + residual + 7 base-feature ranges + CRC32); v7 is the fixed 160-byte legacy record
+  and v6 the fixed 136-byte legacy record. Bump the version whenever the feature definition
+  changes (v6 = `HEAD_GAZE_GAIN = 0.5`, v7 = quadratic world-gaze terms, v8 = vertical-eyelid
+  interactions).
+- Store container `OGST` v5: header (magic + version + count) + per entry `key (8 B) + meta (16 B:
+  reference head euler [yaw,pitch,roll] + eye_distance_mm) + OGCL slot (184 B)` + CRC32; a loaded
+  v7/v6 calibration is written as its original record zero-padded to the slot and keeps its own
+  header/fingerprint. v4 (160-byte slot, v7/v6), v3 (meta + 136-byte v6) and v2 (no meta +
+  136-byte v6) files still load; non-finite meta or negative distance is rejected as corrupt.
+  The reference posture is the mean of the confident submitted samples' reference poses.
 - **Session drift correction (v1.1.9).** `GazeMapping` = base calibration `predict_unclamped` ->
   `DriftCorrection::apply` -> clamp [0,1]. `DriftCorrection` is per-axis stretch + offset
   (`x' = gain * x + offset`, 4 parameters), fitted by least squares only with >= 5 finite confident
@@ -147,11 +151,14 @@ Origin at the bound display centre, millimetres:
   only if `scripts/eval_gaze.py` shows it consistently better on >= 2 calibration runs and never
   worse on the 8-pair cross-session matrix, and it is reported with 3x3 region hits next to the
   percentage error. Rounds 2-3 closed with no candidate meeting the rule and kept base8 (OGCL v6,
-  k = 0.5, lambda = 1e-3). v1.2.0 implements OGCL v7 per the user's offline batch; its latest-session
-  cross-run results improve (calib_lm11 -> verify_lm6 9.8% -> 7.7%, verify_lm4 23.3% -> 16.1%,
-  both 9/9), but the full 8-pair matrix is still mixed (4/8 pairs worse, worst +8.3%, LOTO better on
-  only 1/4 runs). Do not claim v7 is globally better or live-verified; existing v6 calibrations
-  remain valid, and a fresh live calibration should be verified before relying on v7.
+  k = 0.5, lambda = 1e-3). v1.2.0 implemented OGCL v7 per the user's offline batch; its 8-pair
+  matrix was mixed (4/8 pairs worse, worst +8.3%, LOTO better on 1/4 runs). v1.3.0 implements
+  OGCL v8 (`base8 + wy*blink, wy*squint, wy*brow`): it meets the rule on the 8-pair matrix
+  (LOTO 4/4 better, 0/8 cross pairs worse, worst -0.06 pp, mean -1.91 pp, region hits 66/72 vs
+  base 59/72), but the 29-session broad check still has session-dependent regressions (worst
+  +13.4 pp vs base; v7 +15.4 pp) and interaction weights vary across sessions. Do not claim v7/v8
+  are globally better or live-verified; existing v6/v7 calibrations remain valid, and a fresh
+  live calibration + `--verify` is required before relying on v8.
 - **Verify reports regions.** `region_of` maps a normalised uv to a row-major 3x3 cell (floor,
   clamped to 0..2; non-finite -> 0); a target hits when the mean prediction lands in the target's
   cell. Every `--verify` run must print per-target `region=w->g hit=0/1` and the `region hits h/9`
@@ -251,10 +258,16 @@ Origin at the bound display centre, millimetres:
   consecutive misses (first miss still detects); `OPTIC_ORT_SHRINK=1` gave no gain on dark
   frames, `OPTIC_ORT_INTRA=2` saves ~0.3 MB / 2 threads, `OPTIC_ORT_ARENA=off` drops to ~37 MB
   but raises e2e p99 (~7.4 ms detect-only). Keep shared arena + 4 intra as default.
-- **OGCL v7 implemented offline (v1.2.0).** `CALIB_FEATURES` is 11 and `CALIB_BYTES` is 160
-  (`CALIB_BYTES_V6` = 136); new fits emit v7 and v6 loads/reserializes unchanged. The full 8-pair
-  offline matrix still rejects global adoption under the guardrail rule; keep the mixed-result
-  caveat and require live recalibration/verification before claiming v7 accuracy gains.
+- **OGCL v7 implemented offline (v1.2.0).** v7 uses 11 features / 160 B (`CALIB_BYTES_V6` =
+  136); it is now a legacy format read by v8 and reserializes unchanged. The full 8-pair offline
+  matrix rejected global adoption under the guardrail rule; keep the mixed-result caveat and
+  require live recalibration/verification before claiming v7 accuracy gains.
+- **OGCL v8 implemented offline (v1.3.0).** `CALIB_FEATURES` is 14 and `CALIB_BYTES` is 184
+  (`CALIB_BYTES_V7` = 160, `CALIB_BYTES_V6` = 136); new fits activate the 11 base+interaction
+  columns and leave the quadratic slots zero; v7/v6 load/reserialize unchanged; `OGST` v5 uses
+  a 184 B slot and reads v4/v3/v2. The 8-pair matrix passes the rule (`--adopt-check` ADOPT),
+  but broad 29-session validation shows worst +13.4 pp and interaction-weight variance; keep the
+  offline-only caveat and do not claim v8 is globally better or live-verified.
 
 ## 12. Round-7 rules (verified 2027-01-01)
 
@@ -319,3 +332,25 @@ Origin at the bound display centre, millimetres:
   still has one physical monitor; dual physical monitors remain unverified.
 
 
+
+
+## 15. Round-10 rules (verified 2027-01-01, offline batch)
+
+- **OGCL v8 format (v1.3.0).** Unified 14-slot layout (184 B; 11 active columns: bias + 7 base +
+  `wy*blink, wy*squint, wy*brow`), base features clamped before deriving interactions; v7 160 B
+  and v6 136 B load/reserialize byte-identically with zero slots for unused features; `OGST` v5
+  reads v4/v3/v2 and keeps inner record headers/fingerprints when upgrading. `eval_gaze.py`
+  mirrors the active feature set (`--features v8`) and `--adopt-check` prints ADOPT on the
+  8-pair matrix. Broad 29-session check: LOTO mean 15.75% -> 15.39%, 812 cross pairs mean 30.14%
+  -> 29.28%, hits 3499 -> 3655/7308, p95 +6.31 pp, worst +13.4 pp; interaction weights vary
+  across sessions. Existing v6/v7 calibrations remain valid; live v8 accuracy needs a fresh
+  user-present calibration + `--verify`.
+- **v1.2.0 live smoke (2027-01-01, before the user paused on-screen work).** One `optic-host
+  --sla 120` run passed: 120/120 valid, 30.0 fps, crop mean 100.2 / p99 416 us, e2e mean 2529.3
+  / p99 3939 us, gated 41 / detect 4 / landmark 116 / iris_fail 0 / gaps>50ms 0; existing v6
+  calibration unchanged. Log: `~/.capy/work/sla_v120_live.log`.
+- **User paused their part.** Until the user resumes, do not run live camera, recalibration,
+  GUI click or dual-monitor tests; keep offline/autonomous work only and leave the user's
+  `calibration.bin` untouched.
+- **Tests and gates (v1.3.0).** `cargo test --workspace` 202 passed, clippy `-D warnings` 0,
+  `eval_gaze.py --selftest`, host/demo/calibrate `--selftest` and `scripts/check.sh` green.

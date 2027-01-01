@@ -10,9 +10,10 @@ math in crates/optic-core/src/{geometry,vision}.rs:
     with the 2D fallback)
   * blendshape calibration features via models/face_blendshapes.onnx (`blendshape_calib_features`)
   * world gaze = raw + k * radians(head)  (k = HEAD_GAZE_GAIN = 0.5)
-  * 8-feature (OGCL v6) or 11-feature (OGCL v7 quadratic) column-normalised ridge fit,
-    feature clamping, output clamp to [0, 1]; v7 mirrors the host: the 7 base features are
-    clamped and wx^2, wy^2, wx*wy are derived from the clamped world gaze
+  * 8-feature (OGCL v6), 11-feature (OGCL v7 quadratic) or 11-active-feature (OGCL v8
+    vertical-eyelid interactions) column-normalised ridge fit, feature clamping, output clamp to
+    [0, 1]; v7/v8 mirror the host: the 7 base features are clamped and derived terms are
+    recomputed from the clamped base columns
 
 and reports:
 
@@ -27,6 +28,7 @@ Usage:
   python scripts/eval_gaze.py --calib calib_lm11.txt calib_trace11.log
   python scripts/eval_gaze.py --calib calib_lm11.txt --verify verify_lm6.txt
   python scripts/eval_gaze.py --calib calib_lm11.txt --verify verify_lm6.txt --features v7  (host OGCL v7 mirror)
+  python scripts/eval_gaze.py --calib calib_lm11.txt --verify verify_lm6.txt --features v8  (host OGCL v8 mirror)
   python scripts/eval_gaze.py --calib calib_lm9.txt --verify verify_lm4.txt --candidates
   python scripts/eval_gaze.py --matrix-calib calib_lm7.txt calib_lm8.txt calib_lm9.txt calib_lm11.txt \
                               --matrix-verify verify_lm4.txt verify_lm6.txt   (cross-session matrix)
@@ -77,7 +79,7 @@ POSE_MODEL_MM = np.array(
 POSE_MAX_RMS_PX = 12.0
 HEAD_GAZE_GAIN = 0.5
 CALIB_RIDGE_LAMBDA = 1e-3
-CALIB_FEATURES = 11
+CALIB_FEATURES = 14
 BS_INPUT_NAME = "serving_default_input_points:0"
 # blendshape indices used by blendshape_gaze / blendshape_calib_features
 BS_LOOK_IN_LEFT, BS_LOOK_IN_RIGHT, BS_LOOK_OUT_LEFT, BS_LOOK_OUT_RIGHT = 13, 14, 15, 16
@@ -355,6 +357,9 @@ def columns(run, names):
         "blink": run.blend[:, 2],
         "squint": run.blend[:, 3],
         "brow": run.blend[:, 4],
+        "wy*bl": run.world[:, 1] * run.blend[:, 2],
+        "wy*sq": run.world[:, 1] * run.blend[:, 3],
+        "wy*br": run.world[:, 1] * run.blend[:, 4],
         "wx2": run.world[:, 0] ** 2,
         "wy2": run.world[:, 1] ** 2,
         "wxwy": run.world[:, 0] * run.world[:, 1],
@@ -374,13 +379,17 @@ def matrix(run, names):
 
 V6_NAMES = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
 V7_NAMES = ["wx", "wy", "wx2", "wy2", "wxwy", "look_x", "look_y", "blink", "squint", "brow"]
-# Derived terms are recomputed from the clamped base columns, matching OGCL v7 predict.
+V8_NAMES = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow", "wy*bl", "wy*sq", "wy*br"]
+# Derived terms are recomputed from the clamped base columns, matching OGCL v7/v8 predict.
 DERIVED_FEATURES = {
     "wx2": ("wx", "wx"),
     "wy2": ("wy", "wy"),
     "wxwy": ("wx", "wy"),
     "look_x2": ("look_x", "look_x"),
     "look_y2": ("look_y", "look_y"),
+    "wy*bl": ("wy", "blink"),
+    "wy*sq": ("wy", "squint"),
+    "wy*br": ("wy", "brow"),
 }
 
 
@@ -556,6 +565,11 @@ CANDIDATES = [
     (
         "base8 + wx2,wy2,wxwy (OGCL v7)",
         V7_NAMES,
+        None,
+    ),
+    (
+        "base8 + wy*bl,wy*sq,wy*br (OGCL v8)",
+        V8_NAMES,
         None,
     ),
     ("gaze only (wx,wy)", ["wx", "wy"], None),
@@ -772,6 +786,77 @@ def selftest():
     want7 = np.array([[1.0, lo7[0], hi7[1], lo7[0] ** 2, hi7[1] ** 2, lo7[0] * hi7[1]]]) @ w7
     assert np.allclose(got7, np.clip(want7, 0.0, 1.0)), (got7, want7)
 
+    # OGCL v8 mirror: vertical-eyelid interaction columns are recomputed from the clamped
+    # base columns; only the 7 base columns contribute clamp ranges.
+    n8 = 30
+    wx8 = rng.uniform(-0.2, 0.2, n8)
+    wy8 = rng.uniform(-0.2, 0.2, n8)
+    lx8 = rng.uniform(-0.3, 0.3, n8)
+    ly8 = rng.uniform(-0.3, 0.3, n8)
+    bl8 = rng.uniform(0.0, 0.4, n8)
+    sq8 = rng.uniform(0.0, 0.4, n8)
+    br8 = rng.uniform(0.0, 0.4, n8)
+    Xv8 = np.column_stack(
+        [
+            np.ones(n8),
+            wx8,
+            wy8,
+            lx8,
+            ly8,
+            bl8,
+            sq8,
+            br8,
+            wy8 * bl8,
+            wy8 * sq8,
+            wy8 * br8,
+        ]
+    )
+    Yv8 = (
+        0.5
+        + 1.1 * wx8
+        - 0.7 * wy8
+        + 0.2 * lx8
+        - 0.15 * ly8
+        + 0.1 * bl8
+        - 0.08 * sq8
+        + 0.12 * br8
+        + 0.4 * wy8 * bl8
+        - 0.3 * wy8 * sq8
+        + 0.25 * wy8 * br8
+    )
+    w8, lo8, hi8 = fit(Xv8, Yv8[:, None], lam=1e-6, names=V8_NAMES)
+    assert lo8.shape == (7,) and hi8.shape == (7,), (lo8, hi8)
+    far8 = Xv8[:1].copy()
+    far8[0, 1] = lo8[0] - 1.0
+    far8[0, 2] = hi8[1] + 1.0
+    far8[0, 5] = lo8[4] - 1.0
+    far8[0, 6] = hi8[5] + 1.0
+    far8[0, 7] = hi8[6] + 1.0
+    got8 = predict(w8, lo8, hi8, far8, names=V8_NAMES)
+    clamped = np.array(
+        [
+            [
+                1.0,
+                lo8[0],
+                hi8[1],
+                Xv8[0, 3],
+                Xv8[0, 4],
+                lo8[4],
+                hi8[5],
+                hi8[6],
+            ]
+        ]
+    )
+    want8 = np.column_stack(
+        [
+            clamped,
+            clamped[:, 2] * clamped[:, 5],
+            clamped[:, 2] * clamped[:, 6],
+            clamped[:, 2] * clamped[:, 7],
+        ]
+    ) @ w8
+    assert np.allclose(got8, np.clip(want8, 0.0, 1.0)), (got8, want8)
+
     T = np.repeat(np.arange(9), 6)
     U = np.array([targets[t][0] for t in T])
     V = np.array([targets[t][1] for t in T])
@@ -788,7 +873,7 @@ def selftest():
     perfect = [(t, targets[t], targets[t], 0.0) for t in range(9)]
     assert per_target_hits(perfect) == (9, 9)
     assert region_tag(6, 9) == "region hits 6/9"
-    print("eval_gaze selftest ok: region_of 9 targets + edges, ridge fit/predict + clamp, v7 derived-feature clamp, region hits 6/9 and 9/9")
+    print("eval_gaze selftest ok: region_of 9 targets + edges, ridge fit/predict + clamp, v7/v8 derived-feature clamp, region hits 6/9 and 9/9")
 
 
 def main():
@@ -804,9 +889,9 @@ def main():
     ap.add_argument("--adopt-check", action="store_true", help="apply the model-adoption rule to every candidate on the matrix")
     ap.add_argument(
         "--features",
-        choices=["v6", "v7"],
+        choices=["v6", "v7", "v8"],
         default="v6",
-        help="feature set for --calib/--verify report (v6 base8 default; v7 mirrors host OGCL v7)",
+        help="feature set for --calib/--verify report (v6 base8 default; v7/v8 mirror host OGCL v7/v8)",
     )
     ap.add_argument("--selftest", action="store_true", help="numpy-only self-test of the region mapping and ridge fit")
     args = ap.parse_args()
@@ -847,7 +932,7 @@ def main():
         ver, trace = make_run("verify", args.verify, args.k)
         summarize(ver, trace)
 
-    names = V7_NAMES if args.features == "v7" else V6_NAMES
+    names = {"v6": V6_NAMES, "v7": V7_NAMES, "v8": V8_NAMES}[args.features]
     if cal is not None:
         X = matrix(cal, names)
         se, tm, tmax, preds = fit_predict_cv(cal.T, cal.U, cal.V, X, X, args.lam, names, names)

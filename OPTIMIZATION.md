@@ -511,6 +511,29 @@ Goal: complete six offline/no-user-presence tasks without camera or live calibra
 - Tests 193 -> **199**; clippy 0; `eval_gaze.py --selftest`, host/demo/calibrate `--selftest`,
   `scripts/check.sh` green.
 
+### P0-15. OGCL v8 vertical-eyelid interactions (v1.3.0)
+
+Goal: validate and, if the guardrail adoption rule passes, implement the next gaze-model
+candidate offline without camera or live calibration.
+
+- **Search**: offline replay over 29 recorded 9-target dumps under exact host semantics (clamp 7
+  base features, derive terms from clamped base). Candidates `base8 + wy*blink, wy*squint,
+  wy*brow` passed the 8-pair matrix rule (LOTO 4/4 better, 0/8 cross pairs worse, worst delta
+  -0.06 pp, mean -1.91 pp, region hits 66/72 vs base 59/72, LOTO 34/36 vs 32/36).
+- **Format**: OGCL v8 unified 14-slot layout (184 B; 11 active columns: bias + 7 base + 3
+  vertical-eyelid interactions; quadratic slots zero for v7 compatibility). `CALIB_BYTES_V7` =
+  160, `CALIB_BYTES_V6` = 136; v7/v6 load with zero slots for unused features and keep exact
+  original bytes on reserialization. `OGST` v5 uses a 184 B slot and reads v4/v3/v2.
+- **Offline results**: `calib_lm11 -> verify_lm6` 9.8% -> 8.9% (9/9), `verify_lm4` 23.3% (3/9)
+  -> 22.7% (5/9), `calib_lm8 -> verify_lm4` 23.0% (3/9) -> 12.6% (8/9). Broad 29-session
+  check: LOTO mean 15.75% -> 15.39% (hits 228 -> 231/261); 812 ordered cross pairs mean 30.14%
+  -> 29.28% (hits 3499 -> 3655/7308, p95 delta +6.31 pp, worst +13.4 pp; v7 mean 29.04%, worst
+  +15.4 pp). Interaction weights vary across sessions and some cross-session pairs regress;
+  v8 is not live-verified, existing v6/v7 calibrations stay valid, and a fresh user-present
+  calibration + `--verify` is required before relying on v8 accuracy.
+- **Gates**: tests 199 -> 202, clippy 0, `eval_gaze.py --selftest`, host/demo/calibrate
+  `--selftest`, `scripts/check.sh` green.
+
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 
 | Item | State | Notes |

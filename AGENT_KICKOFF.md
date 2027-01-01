@@ -147,3 +147,20 @@ HOLD/READY readiness + gate selftest, multi-monitor pure mapping + synthetic tes
 docs. Tests 199, clippy 0, `check.sh` green. See `VERIFICATION.md` section 20,
 `OPTIMIZATION.md` P0-14, `AGENT_GUARDRAILS.md` section 14, and workspace
 `OpticBus-交接全案-v1.2.0.md`.
+
+
+## Round 14 state (v1.3.0, 2027-01-01, offline batch)
+
+Offline-only continuation after the user paused their on-screen part. OGCL v8 vertical-eyelid
+interactions implemented: unified 14-slot layout (184 B; 11 active columns = bias + 7 base +
+`wy*blink, wy*squint, wy*brow`; quadratic slots zero for v7 compatibility), v7 160 B / v6 136 B
+load and reserialize unchanged, `OGST` v5 reads v4/v3/v2. `eval_gaze.py` mirrors v8
+(`--features v8`) and `--adopt-check` prints ADOPT on the 8-pair matrix (LOTO 4/4 better, 0/8
+cross pairs worse, worst -0.06 pp, mean -1.91 pp, region hits 66/72 vs base 59/72). Broad
+29-session validation: LOTO mean 15.75% -> 15.39%, 812 cross pairs mean 30.14% -> 29.28%, hits
+3499 -> 3655/7308, p95 +6.31 pp, worst +13.4 pp; interaction weights vary and some pairs regress,
+so v8 remains offline-only until a fresh user-present calibration + `--verify`. v1.2.0 had one
+live `--sla 120` PASS before the pause (120/120 valid, 30.0 fps, e2e 2529.3/3939 us, crop
+100.2/416 us; existing v6 calibration unchanged). Tests 202, clippy 0, `check.sh` green. See
+`VERIFICATION.md` section 21, `OPTIMIZATION.md` P0-15, `AGENT_GUARDRAILS.md` section 15, and
+workspace `OpticBus-交接全案-v1.3.0.md`.

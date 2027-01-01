@@ -1,7 +1,7 @@
 # OpticBus Verification Report
 
 All results below were produced on a Windows x86_64 laptop (i9-14900HX, rustc 1.100.1)
-on 2026-12-30. Nothing here is copied from a design document.
+on 2026-12-30, with the v1.3.0 offline update recorded on 2027-01-01. Nothing here is copied from a design document.
 
 ## 1. Test suite
 
@@ -9,16 +9,17 @@ Command: `cargo test --workspace`
 
 | Crate / target | Tests | Result |
 | --- | --- | --- |
-| `optic-protocol` (layout) | 3 | pass |
-| `optic-core` (pixel, filter, geometry, engine, models, vision; 63 without the feature, 64 when `ort-backend` is unified in from `optic-host`) | 64 | pass |
+| `optic-protocol` (layout) | 4 | pass |
+| `optic-core` (pixel, filter, geometry, engine, models, vision; workspace build) | 80 | pass |
 | `optic-core` integration: PnP head pose vs. 5 real 1280x720 landmark recordings | 1 | pass |
-| `optic-host` lib (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline, sched) | 63 | pass |
-| `optic-host` bin (`--status --json` formatting and escaping) | 3 | pass |
-| `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers, error paths, `wait_for_frame`) | 9 | pass |
-| `optic-parallax-demo` (parallax math + gaze region mapping/hysteresis) | 5 | pass |
-| `optic-gaze-calibrate` (calibration flow state machine, verify region statistics) | 7 | pass |
+| `optic-host` lib (lease, ipc_shm, ipc_pipe, power, camera_mf, calibration_store, power_notify, gaze_calib, sla, tray, display, pipeline, sched) | 79 | pass |
+| `optic-host` bin (`--status --json` formatting and escaping) | 4 | pass |
+| `optic-client` (RAII lease, preemption, telemetry reader, calibration helpers, error paths, `wait_for_frame`) | 11 | pass |
+| `optic-parallax-demo` (parallax math + gaze region mapping/hysteresis) | 7 | pass |
+| `optic-gaze-calibrate` (calibration flow state machine, verify region statistics) | 8 | pass |
+| `optic-ffi` (C ABI layout) | 2 | pass |
 | `opticbus-audit` (static gates + PE import scan) | 6 | pass |
-| **Total** | **161** (160 with `cargo test -p optic-core` standalone: no `ort_backend` test) | **pass** |
+| **Total** | **202** | **pass** |
 
 Highlights of what is covered by real OS calls rather than mocks:
 
@@ -1972,3 +1973,71 @@ Media Foundation capture; live soak numbers remain the v1.1.14 reference.
 - Release `--selftest` for host, demo, gaze-calibrate: all ok.
 - `bash scripts/check.sh`: see final release record (packaging/install/CI recorded in
   `RELEASE_NOTES.md` and the workspace handoff).
+
+
+## 21. Round-14: OGCL v8 vertical-eyelid interactions (v1.3.0, 2027-01-01, no camera)
+
+All work in this round was offline: no camera was opened, the user's
+`%LOCALAPPDATA%\OpticBus\calibration.bin` was not modified, and no live recalibration or GUI
+click stream was run (the user paused their on-screen part). v1.2.0's one live smoke before that
+pause was recorded separately: `optic-host --sla 120` PASS, 120/120 valid, 30.0 fps, crop mean
+100.2 / p99 416 us, e2e mean 2529.3 / p99 3939 us, gated 41 / detect 4 / landmark 116 /
+iris_fail 0 / gaps>50ms 0, existing v6 calibration unchanged (`~/.capy/work/sla_v120_live.log`).
+
+### 21.1 Model and format
+
+- **Feature set**: candidate search over recorded 9-target dumps (exact host semantics: clamp
+  the 7 base features, then derive terms) selected `base8 + wy*blink, wy*squint, wy*brow`:
+  vertical world gaze multiplied by the eyelid/brow blendshapes. On the 8-pair matrix this is
+  the only tested pair/triple family meeting the guardrail adoption rule with 0 worse pairs.
+- **Unified layout**: OGCL v8 stores 14 weight slots
+  `[1, wx, wy, wx², wy², wx·wy, look_x, look_y, blink, squint, brow, wy·blink, wy·squint, wy·brow]`
+  (184 bytes, `CALIB_BYTES`). New fits use the 11 active columns (bias + 7 base + 3
+  interactions); the quadratic slots stay zero so legacy v7 records map into the same layout.
+  The 7 base features are clamped to the calibrated range and all derived terms are recomputed
+  from the clamped base.
+- **Compatibility**: `from_bytes` reads v8 (184 B), v7 (160 B, weights map to slots 0..10,
+  interaction slots zero) and v6 (136 B, linear weights map via `[0,1,2,6,7,8,9,10]`). A loaded
+  v6/v7 record's `to_bytes` reproduces its original bytes (drift fingerprint preserved).
+  `format_version()` returns 8/7/6; `n_features()` returns 14/11/8. New constants:
+  `CALIB_FORMAT_VERSION_V7`, `CALIB_BYTES_V7`.
+- **Store**: `OGST` v5 uses a 184-byte slot; v4 (160 B slot, v7/v6 zero-padded), v3 (meta + v6)
+  and v2 (no meta + v6) still load. Upgrading a v4 store writes v5 while keeping each inner
+  record's original header/fingerprint.
+- **Tests**: `legacy_v7_quadratic_record_loads_predicts_and_reserializes_without_changing_bytes`,
+  `vertical_eyelid_interaction_terms_are_fitted_and_round_trip_as_v8`,
+  `v8_interaction_features_clamp_base_before_deriving`, updated v6/v8 roundtrip/fuzz/mutation
+  tests, and `legacy_v4_store_with_v7_records_loads_and_upgrades_to_v5`.
+
+### 21.2 Offline validation (exact host semantics, k=0.5, lambda=1e-3)
+
+- **8-pair matrix** (`calib_lm7/8/9/11` × `verify_lm4/6`): v8 is better on 4/4 LOTO runs
+  and worse on 0/8 cross-session pairs; worst delta -0.06 pp, mean delta -1.91 pp. Region hits
+  cross 66/72 (base8 59/72), LOTO 34/36 (base8 32/36). `eval_gaze.py --adopt-check` prints
+  `ADOPT` (better 4/4, cross worse 0/8, worst delta -0.1%, region LOTO 34/36 cross 66/72).
+- **Key cross-session pairs**: `calib_lm11 -> verify_lm6` base 9.8% -> **8.9%** (worst 24.8%,
+  9/9); `calib_lm11 -> verify_lm4` 23.3% (3/9) -> **22.7%** (5/9); `calib_lm8 -> verify_lm4`
+  23.0% (3/9) -> **12.6%** (8/9). LOTO on the four calibration dumps: [10.4, 13.6, 7.1, 13.4]%
+  vs base [11.1, 17.7, 8.4, 14.2]%.
+- **29 recorded 9-target sessions (broader check)**: LOTO mean target-mean 15.75% -> **15.39%**
+  (region hits 228 -> 231/261); all ordered cross-session pairs (812): mean 30.14% -> **29.28%**
+  (median 24.71% -> 23.90%, region hits 3499 -> 3655/7308, p95 delta +6.31 pp, worst delta
+  +13.4 pp, 13 pairs > +10 pp, 62 pairs > +5 pp). For comparison v7: mean 29.04%, p95 +6.31 pp,
+  worst +15.4 pp, hits 3632/7308.
+- **Risk note**: interaction coefficients vary substantially across calibration sessions
+  (e.g. `wy*blink` fitted weights range roughly -4.5..+5.0 on u across sessions), and the
+  broad check still contains session pairs that regress (worst `lm_verify_v119full -> calib_lm9`
+  +13.4 pp vs base). v8 is not live-verified; existing v6/v7 calibrations remain valid and a
+  fresh user-present calibration + `--verify` is required before relying on v8 accuracy.
+
+### 21.3 Gates
+
+- `cargo test --workspace`: **202 passed** (protocol 4, core 80 + PnP 1, ffi 2, host lib 79 +
+  bin 4, client 11, demo 7, gaze-calibrate 8, audit 6).
+- `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+- `python scripts/eval_gaze.py --selftest`: ok (region mapping, ridge fit/predict/clamp, v7/v8
+  derived-feature clamp, region hits).
+- `bash scripts/check.sh`: all steps passed (workspace tests, pixel/geometry benches, release
+  host/FFI build + PE network-import gate, host/demo/calibrate `--selftest`).
+- Release package `dist/OpticBus-v1.3.0.zip`, install, installed `--selftest`/`--check-models`,
+  and CI status are recorded in the workspace handoff and README acceptance record.

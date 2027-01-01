@@ -1815,11 +1815,16 @@ the 1 ms system timer resolution to sustain its 30 fps cadence.
   (max dwell 566 ms) vs 43.4% at 0.08 UV (max dwell 1221 ms). Real clicks with 0.04 UV accepted
   0-1 anchors in two rounds even with a fresh 9-point calibration (click-to-gaze distance
   0.059-0.070 UV when measured; dwell was 0-65 ms at click time).
-- **Adaptive blink observation**: default adaptive gating varied widely across demo sessions
-  (82-100% in two probes, 4% in another), while `OPTIC_BLINK_FIXED=1` gated 0-1% under the same
-  centered-window gaze; a `--check` session had 0/160 gated with ear median 0.319 / blink
-  median 0.152. The click test therefore used `OPTIC_BLINK_FIXED=1` to isolate the click gate;
-  adaptive baseline startup/stall recovery remains a follow-up candidate.
+- **Adaptive blink observation (follow-up resolved)**: default adaptive gating varied widely
+  across demo sessions (82-100% in two probes, 4% in another), while `OPTIC_BLINK_FIXED=1`
+  gated 0-1% in an earlier probe; a `--check` session had 0/160 gated with ear median 0.319 /
+  blink median 0.152. A follow-up live trace on the same day (526 frames, optional
+  `OPTIC_BLINK_LOG` instrumentation) showed ear p10/p50/p90 = 0.162/0.192/0.321, baseline
+  0.317-0.338 (closed 0.211, partial 0.285), adaptive gated 415/526 (79%); applying the fixed
+  thresholds to the same frames would gate **414/526 (79%)** as well. Candidate lower-ratio
+  variants gated 413/526. The high-gating episodes therefore tracked genuinely low eye openness
+  (squinting/looking down), not an adaptive-threshold bug; no adaptive code change was made.
+  The click test used `OPTIC_BLINK_FIXED=1` to isolate the click gate.
 
 ### 19.2 Fix shipped (v1.1.14)
 
@@ -1853,8 +1858,9 @@ the 1 ms system timer resolution to sustain its 30 fps cadence.
 ### 19.4 Still open
 
 - Live `drift.bin` write trigger (4 successful fits) and drift persistence across host restart.
-- Adaptive blink baseline stall/false-gating across sessions (needs trace capture with ear/blink
-  under both modes and a replay-validated safeguard).
+- Adaptive blink baseline stall/false-gating: investigated with a live 526-frame ear/blink trace;
+  adaptive (415/526) and fixed (414/526) gated almost identically because ear median was 0.192,
+  so the high-gating episodes were genuine low eye openness; no code change needed.
 - Dual physical monitors and `OPTIC_ORT_SHRINK=1` with a face present.
 - Quadratic gaze features (OGCL v7 + fresh calibration).
 

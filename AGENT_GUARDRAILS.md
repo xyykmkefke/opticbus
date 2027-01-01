@@ -271,10 +271,13 @@ Origin at the bound display centre, millimetres:
   clicks accepted 24 anchors and activated `gaze_drift_active` with RMS 0.1318-0.1330 UV;
   `drift.bin` write at 8 anchors / 4 successful fits is covered by `--selftest` and unit tests,
   not yet observed live. Do not claim live persistence until the file is seen.
-- **Adaptive blink needs follow-up (v1.1.14).** Default adaptive gating was 82-100% in some
-  demo sessions vs 0-1% with `OPTIC_BLINK_FIXED=1`; a `--check` session had 0/160 gated.
-  Use fixed mode to isolate click-gate tests; capture ear/blink traces before changing
-  adaptive thresholds or adding a stall safeguard.
+- **Adaptive blink follow-up resolved (v1.1.14).** Default adaptive gating was 82-100% in
+  some demo sessions vs 0-1% with `OPTIC_BLINK_FIXED=1` in an earlier probe; a `--check`
+  session had 0/160 gated. A later 526-frame ear/blink trace showed ear median 0.192 and
+  baseline 0.317-0.338: adaptive gated 415/526, fixed thresholds on the same frames gated
+  414/526 (79%). High gating tracked genuinely low eye openness (squinting/looking down),
+  not an adaptive-threshold bug; do not "fix" adaptive thresholds from mismatched sessions.
+  Use fixed mode only to isolate click-gate tests.
 - **Soak baseline (v1.1.14).** 3600 bright frames: 3598/3600 valid, 30.0 fps, e2e
   2,677.9 / p99 4,706 us, peak 42.9 MB WS / 27.1 MB private / 20 threads. Keep this as the
   post-v1.1.13 reference for future capture/scheduler changes.

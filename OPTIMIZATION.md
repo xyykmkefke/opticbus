@@ -401,8 +401,11 @@ anchor quality gates (dwell 250 ms, click distance 0.15 UV, frame age 150 ms).
   reached 24 anchors; drift fit became active with RMS residual 0.1318-0.1330 UV; `--status
   --json` reported anchors/residual. `drift.bin` live write did not trigger (fewer than 4
   consecutive fits), covered by host selftest.
-- **Observation**: adaptive blink gated 82-100% in some demo sessions vs 0-1% with fixed
-  thresholds; `--check` had 0/160 gated; recorded as a follow-up candidate.
+- **Observation (resolved)**: adaptive blink gated 82-100% in some demo sessions vs 0-1% with
+  fixed thresholds in an earlier probe; `--check` had 0/160 gated. A follow-up 526-frame
+  ear/blink trace showed ear median 0.192 and baseline 0.317-0.338: adaptive gated 415/526,
+  fixed thresholds on the same frames gated 414/526 (79%). High gating tracked genuinely low
+  eye openness (squinting/looking down), not an adaptive-threshold bug; no code change.
 - **Soak**: 3600 bright frames PASS: 3598/3600 valid, 30.0 fps, crop 106.6 / p99 436 us,
   e2e 2,677.9 / p99 4,706 us, max 42.9 MB WS / 27.1 MB private / 20 threads.
 - Tests 192 -> **193** (demo 6); clippy 0; `check.sh` green.

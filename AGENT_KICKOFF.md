@@ -149,6 +149,25 @@ docs. Tests 199, clippy 0, `check.sh` green. See `VERIFICATION.md` section 20,
 `OpticBus-交接全案-v1.2.0.md`.
 
 
+## Round 15 state (v1.3.0 post-release live validation, 2027-01-01, user present)
+
+The user returned and approved completing live validation. All live tests used a temporary
+profile (`LOCALAPPDATA=C:\Users\ASUS\.capy\work\live_v8_profile`) so the real
+`%LOCALAPPDATA%\OpticBus\calibration.bin` stayed untouched (174 B, 2026-12-31 21:33:03).
+- Fresh OGCL v8 9-point calibration (222 B, `OGST` v5, 14 features) + `--verify`: **9/9 region
+  hits, mean 13.3%, max 21.9%** (54 samples).
+- Real GUI click stream (`optic-parallax-demo --anchors`): 8 accepted anchors wrote 46 B
+  `drift.bin` (`OGDR` v1, residual 0.1104); 11 anchors updated memory only (0.1046, file
+  unchanged); 12 anchors rewrote the file (0.1264, x=(1.5396,-0.0293), y=(1.2616,-0.2091));
+  restarting the temp host and acquiring a HeadEye lease restored `gaze_drift_active`.
+- Installed `optic-host --sla 120`: **PASS**, 114/120 valid, 30.0 fps, crop 138.8/508 us, e2e
+  2749.3/4644 us (max 6652), gated 23 / invalid 6 / detect 19 / landmark 101 / iris_fail 18 /
+  gaps>50ms 0.
+- Dual physical monitors: only `\\.\DISPLAY1` detected; still unverified. Full 3-minute soak
+  not rerun (v1.1.14 soak remains the reference).
+- Evidence: `~/.capy/work/live_v130_validation.log`, `live_v8_verify_trace.log`,
+  `sla_v130_live.log`; repo docs updated in a docs follow-up without moving tag `v1.3.0`.
+
 ## Round 14 state (v1.3.0, 2027-01-01, offline batch)
 
 Offline-only continuation after the user paused their on-screen part. OGCL v8 vertical-eyelid

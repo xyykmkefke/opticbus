@@ -156,9 +156,11 @@ Origin at the bound display centre, millimetres:
   OGCL v8 (`base8 + wy*blink, wy*squint, wy*brow`): it meets the rule on the 8-pair matrix
   (LOTO 4/4 better, 0/8 cross pairs worse, worst -0.06 pp, mean -1.91 pp, region hits 66/72 vs
   base 59/72), but the 29-session broad check still has session-dependent regressions (worst
-  +13.4 pp vs base; v7 +15.4 pp) and interaction weights vary across sessions. Do not claim v7/v8
-  are globally better or live-verified; existing v6/v7 calibrations remain valid, and a fresh
-  live calibration + `--verify` is required before relying on v8.
+  +13.4 pp vs base; v7 +15.4 pp) and interaction weights vary across sessions. Post-release
+  live validation (2027-01-01, temp `LOCALAPPDATA`) completed one fresh 9-point v8 calibration +
+  `--verify` (9/9, mean 13.3%, max 21.9%), click-anchor `drift.bin` write/restart, and `--sla`
+  smoke (section 15 below). Do not claim v7/v8 are globally better or cross-session stable;
+  existing v6/v7 calibrations remain valid.
 - **Verify reports regions.** `region_of` maps a normalised uv to a row-major 3x3 cell (floor,
   clamped to 0..2; non-finite -> 0); a target hits when the mean prediction lands in the target's
   cell. Every `--verify` run must print per-target `region=w->g hit=0/1` and the `region hits h/9`
@@ -267,7 +269,8 @@ Origin at the bound display centre, millimetres:
   columns and leave the quadratic slots zero; v7/v6 load/reserialize unchanged; `OGST` v5 uses
   a 184 B slot and reads v4/v3/v2. The 8-pair matrix passes the rule (`--adopt-check` ADOPT),
   but broad 29-session validation shows worst +13.4 pp and interaction-weight variance; keep the
-  offline-only caveat and do not claim v8 is globally better or live-verified.
+  cross-session caveat and do not claim v8 is globally better. One live v8 calibration +
+  `--verify` passed after release (9/9, 13.3%/21.9%, temp profile; section 15).
 
 ## 12. Round-7 rules (verified 2027-01-01)
 
@@ -283,8 +286,9 @@ Origin at the bound display centre, millimetres:
   `opticbus.dll`: `optic_abi_version()=1`, `sizeof(OpticTelemetrySummary)=80`, offsets
   `timestamp_us=8`, `face_count=20`, `face_confidence=24`, `status_flags=72`; keep
   `include/opticbus.h` in sync with the Rust `#[repr(C)]` struct.
-- **Still unexercised (v1.1.13).** Real GUI click stream (`--anchors`), dual physical
-  monitors, and `OPTIC_ORT_SHRINK=1` with a face present; do not claim them as live-verified.
+- **Still unexercised (updated v1.3.0).** Dual physical monitors and `OPTIC_ORT_SHRINK=1` with a
+  face present; real GUI click stream is now live-verified (v1.1.14 fit; v1.3.0 `drift.bin`
+  write/rewrite/restart in a temp profile). Do not claim dual monitors as live-verified.
 
 ## 13. Round-8 rules (verified 2027-01-01)
 
@@ -293,10 +297,12 @@ Origin at the bound display centre, millimetres:
   unchanged. Evidence: live jitter reset 0.04 UV every ~100 ms (ready 1.3-5.8%); recorded
   trace ready 13.9% at 0.04 vs 43.4% at 0.08. The window paints `WAIT` / green `READY click`
   when `--anchors` is active; keep that indicator synchronized with `ClickAnchorGate::ready`.
-- **Click anchors live-verified to fit, not to live `drift.bin` write (v1.1.14).** Real GUI
-  clicks accepted 24 anchors and activated `gaze_drift_active` with RMS 0.1318-0.1330 UV;
-  `drift.bin` write at 8 anchors / 4 successful fits is covered by `--selftest` and unit tests,
-  not yet observed live. Do not claim live persistence until the file is seen.
+- **Click anchors and `drift.bin` live-verified (v1.1.14 fit, v1.3.0 persistence).** v1.1.14
+  accepted 24 real GUI anchors and activated `gaze_drift_active` (RMS 0.1318-0.1330 UV); v1.3.0
+  (2027-01-01, temp `LOCALAPPDATA`) observed 8 anchors writing a 46 B `drift.bin`, 11 anchors
+  updating memory only (0.1046) without rewriting, 12 anchors rewriting it (0.1264), and a host
+  restart restoring `gaze_drift_active` after the HeadEye lease opened the device key. The real
+  user calibration was untouched. Do not claim dual-monitor live verification.
 - **Adaptive blink follow-up resolved (v1.1.14).** Default adaptive gating was 82-100% in
   some demo sessions vs 0-1% with `OPTIC_BLINK_FIXED=1` in an earlier probe; a `--check`
   session had 0/160 gated. A later 526-frame ear/blink trace showed ear median 0.192 and
@@ -343,14 +349,22 @@ Origin at the bound display centre, millimetres:
   mirrors the active feature set (`--features v8`) and `--adopt-check` prints ADOPT on the
   8-pair matrix. Broad 29-session check: LOTO mean 15.75% -> 15.39%, 812 cross pairs mean 30.14%
   -> 29.28%, hits 3499 -> 3655/7308, p95 +6.31 pp, worst +13.4 pp; interaction weights vary
-  across sessions. Existing v6/v7 calibrations remain valid; live v8 accuracy needs a fresh
-  user-present calibration + `--verify`.
+  across sessions. Existing v6/v7 calibrations remain valid. Post-release live validation
+  (2027-01-01, user present, temp `LOCALAPPDATA`): fresh 9-point v8 calibration + `--verify`
+  gave 9/9 region hits, mean 13.3% / max 21.9%; real GUI click anchors wrote `drift.bin` at 8
+  anchors, kept it unchanged at 11, rewrote it at 12, and restored `gaze_drift_active` after a
+  host restart; `--sla 120` PASS (114/120 valid, 30.0 fps, e2e 2749.3/4644 us). The user's real
+  `calibration.bin` (174 B) was not modified. Dual physical monitors remain unavailable (only
+  `\\.\DISPLAY1` detected). Logs: `~/.capy/work/live_v130_validation.log`,
+  `~/.capy/work/live_v8_verify_trace.log`, `~/.capy/work/sla_v130_live.log`.
 - **v1.2.0 live smoke (2027-01-01, before the user paused on-screen work).** One `optic-host
   --sla 120` run passed: 120/120 valid, 30.0 fps, crop mean 100.2 / p99 416 us, e2e mean 2529.3
   / p99 3939 us, gated 41 / detect 4 / landmark 116 / iris_fail 0 / gaps>50ms 0; existing v6
   calibration unchanged. Log: `~/.capy/work/sla_v120_live.log`.
-- **User paused their part.** Until the user resumes, do not run live camera, recalibration,
-  GUI click or dual-monitor tests; keep offline/autonomous work only and leave the user's
-  `calibration.bin` untouched.
+- **User resumed and live validation completed (2027-01-01).** The user returned, approved live
+  v8 calibration/verify, click/drift, and SLA smoke; all live tests used a temporary
+  `LOCALAPPDATA` so the user's real `calibration.bin` stayed untouched. Dual physical monitors
+  remain untestable on this single-screen laptop. Do not rerun live camera/calibration tests
+  without telling the user first.
 - **Tests and gates (v1.3.0).** `cargo test --workspace` 202 passed, clippy `-D warnings` 0,
   `eval_gaze.py --selftest`, host/demo/calibrate `--selftest` and `scripts/check.sh` green.

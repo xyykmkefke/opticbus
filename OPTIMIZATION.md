@@ -529,8 +529,12 @@ candidate offline without camera or live calibration.
   check: LOTO mean 15.75% -> 15.39% (hits 228 -> 231/261); 812 ordered cross pairs mean 30.14%
   -> 29.28% (hits 3499 -> 3655/7308, p95 delta +6.31 pp, worst +13.4 pp; v7 mean 29.04%, worst
   +15.4 pp). Interaction weights vary across sessions and some cross-session pairs regress;
-  v8 is not live-verified, existing v6/v7 calibrations stay valid, and a fresh user-present
-  calibration + `--verify` is required before relying on v8 accuracy.
+  existing v6/v7 calibrations stay valid. Post-release live validation (2027-01-01, temp
+  `LOCALAPPDATA`, real calibration untouched): fresh 9-point v8 calibration + `--verify` gave
+  9/9 region hits, mean 13.3% / max 21.9%; real GUI click anchors wrote/refreshed `drift.bin`
+  (8 anchors write, 11 memory-only, 12 rewrite) and restored `gaze_drift_active` after restart;
+  `--sla 120` PASS (114/120 valid, 30.0 fps, e2e 2749.3/4644 us). Cross-session regression risk
+  remains; see `VERIFICATION.md` section 22.
 - **Gates**: tests 199 -> 202, clippy 0, `eval_gaze.py --selftest`, host/demo/calibrate
   `--selftest`, `scripts/check.sh` green.
 

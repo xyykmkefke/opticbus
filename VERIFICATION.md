@@ -1975,11 +1975,12 @@ Media Foundation capture; live soak numbers remain the v1.1.14 reference.
   `RELEASE_NOTES.md` and the workspace handoff).
 
 
-## 21. Round-14: OGCL v8 vertical-eyelid interactions (v1.3.0, 2027-01-01, no camera)
+## 21. Round-14: OGCL v8 vertical-eyelid interactions (v1.3.0, 2027-01-01, offline batch)
 
 All work in this round was offline: no camera was opened, the user's
 `%LOCALAPPDATA%\OpticBus\calibration.bin` was not modified, and no live recalibration or GUI
-click stream was run (the user paused their on-screen part). v1.2.0's one live smoke before that
+click stream was run (the user had paused their on-screen part). The post-release live
+validation after the user returned is recorded in section 22. v1.2.0's one live smoke before the
 pause was recorded separately: `optic-host --sla 120` PASS, 120/120 valid, 30.0 fps, crop mean
 100.2 / p99 416 us, e2e mean 2529.3 / p99 3939 us, gated 41 / detect 4 / landmark 116 /
 iris_fail 0 / gaps>50ms 0, existing v6 calibration unchanged (`~/.capy/work/sla_v120_live.log`).
@@ -2027,8 +2028,9 @@ iris_fail 0 / gaps>50ms 0, existing v6 calibration unchanged (`~/.capy/work/sla_
 - **Risk note**: interaction coefficients vary substantially across calibration sessions
   (e.g. `wy*blink` fitted weights range roughly -4.5..+5.0 on u across sessions), and the
   broad check still contains session pairs that regress (worst `lm_verify_v119full -> calib_lm9`
-  +13.4 pp vs base). v8 is not live-verified; existing v6/v7 calibrations remain valid and a
-  fresh user-present calibration + `--verify` is required before relying on v8 accuracy.
+  +13.4 pp vs base). In the offline batch v8 was not live-verified; section 22 records one
+  post-release live 9-point calibration + `--verify` (9/9, mean 13.3%, max 21.9%). The broad
+  cross-session regression risk remains; existing v6/v7 calibrations remain valid.
 
 ### 21.3 Gates
 
@@ -2041,3 +2043,68 @@ iris_fail 0 / gaps>50ms 0, existing v6 calibration unchanged (`~/.capy/work/sla_
   host/FFI build + PE network-import gate, host/demo/calibrate `--selftest`).
 - Release package `dist/OpticBus-v1.3.0.zip`, install, installed `--selftest`/`--check-models`,
   and CI status are recorded in the workspace handoff and README acceptance record.
+
+## 22. Round-15: v1.3.0 post-release live validation (2027-01-01, user present)
+
+All live tests used a temporary profile (`LOCALAPPDATA=C:\Users\ASUS\.capy\work\live_v8_profile`)
+so the user's real `%LOCALAPPDATA%\OpticBus\calibration.bin` stayed untouched (174 B, mtime
+2026-12-31 21:33:03, sha256 `474f6ee9db68e45c65fa2594a2104952b609ab291d9f9720373e7f88c6b32dcb`).
+Installed binaries from `%LOCALAPPDATA%\OpticBus\app` were used; no code, tests, or release zip
+changed (tag `v1.3.0` remains on `a7527ca`; live results are recorded in a docs follow-up).
+Consolidated evidence: `~/.capy/work/live_v130_validation.log`.
+
+### 22.1 OGCL v8 live calibration and verify
+
+- Fresh 9-point calibration in the temp profile: `calibration.bin` 222 B, `OGST` v5 with inner
+  `OGCL` v8 (14 features), sha256 `e3807c3b495b6a82a3c2e76f3b1712d987addd1bb57f100e26824869adfb8e0c`.
+- `--verify` result: **9/9 region hits, mean 13.3%, max 21.9%** over 54 samples
+  (`~/.capy/work/live_v8_verify_trace.log`, last line
+  `VERIFY summary points=9 region_hits=9/9 mean_err=0.133 max_err=0.219`). This is one live
+  calibration/session; it confirms the v8 format/path works end to end but does not remove the
+  broad 29-session cross-session regression risk noted in section 21.
+
+### 22.2 Real GUI click stream, `drift.bin` write cadence, restart restore
+
+Host `--status --json` snapshots and `drift.bin` observations (temp profile):
+
+| Step | `gaze.anchors` | `residual_uv` | `drift.bin` |
+| --- | --- | --- | --- |
+| Before clicks | 0 | null | absent |
+| 8 accepted anchors | 8 | 0.1104 | 46 B written, mtime 18:24:32, sha256 `610a4cfce0f7701beca83b502abf0dbacc9d272eb742e473bb9ecfb90c8c82ac`; flags include `gaze_drift_active` |
+| 11 accepted anchors | 11 | 0.1046 | unchanged (same mtime/hash) — in-memory update only, matching `ANCHOR_SAVE_EVERY=4` |
+| 12 accepted anchors | 12 | 0.1264 | 46 B rewritten, mtime 18:26:41, sha256 `ebdb4dacacee1e1ffff22c15b23cca7ad1906265c982e0e50f8286a66881c7d0` |
+
+The final record decodes as `OGDR` v1: key `0xdba396b5ab9b657e`, calibration fingerprint
+`0x58c01349`, drift x=(1.5395838, -0.029309612), y=(1.2615933, -0.20908763), saved
+`1798799201` (2027-01-01 18:26:41), CRC32 `0x9563a1d2`. The temp calibration stayed at 222 B /
+sha256 `e3807c3b...`.
+
+After stopping demo and host and restarting the temp host: idle status before any lease had no
+flags (camera/device key not open yet); starting the demo to acquire a HeadEye lease produced
+`flags=["gaze_calibrated","gaze_drift_active","gaze_pose_offset"]`, `gaze.anchors=0`,
+`residual_uv=null`, `fps=30.26`, `face_valid=1`, `face_conf=1.000`, `gaze_uv=[0.500,0.500]`.
+This confirms `drift.bin` was restored within the 30-minute TTL and applied to the live mapping.
+
+### 22.3 v1.3.0 live SLA smoke
+
+Installed `optic-host.exe --sla 120` (temp profile, bright light, face present): negotiated
+1280x720 @60fps NV12 auto exposure; 19 detect / 101 landmark frames; valid telemetry 114/120;
+crop mean 138.8 / p50 85 / p99 508 / max 812 us (PASS <= 400 mean); e2e mean 2749.3 / p50 2548 /
+p99 4644 / max 6652 us (PASS mean < 10000, p99 < 14000); interval mean 33327.0 us (30.0 fps);
+capture valid 114 / gated 23 / invalid 6 / detect 19 / landmark 101 / iris_fail 18 / gaps>50ms 0;
+verdict PASS. Log: `~/.capy/work/sla_v130_live.log`. A full 3-minute soak was not rerun in this
+round; the v1.1.14 3600-frame soak remains the live soak reference.
+
+### 22.4 Dual physical monitors
+
+`System.Windows.Forms.Screen.AllScreens` reports only `\\.\DISPLAY1` (primary, 1707x1067).
+No second physical monitor is available on this laptop, so dual-monitor behavior remains
+unverified live; the pure coordinate-mapping and synthetic-rectangle tests from v1.2.0 continue
+to cover the code path.
+
+### 22.5 Gates and packaging
+
+No source or test files changed in this round. Existing gates remain: 202 tests, clippy 0,
+`scripts/check.sh` green, `eval_gaze.py --selftest` green. Release zip `dist/OpticBus-v1.3.0.zip`
+(30 files, 22,780,581 B, sha256 `b048c9f12867b48b40431a58c526f0242a7df9f0f5f782aae9c8ae5934a0aca8`)
+and its `.sha256` are unchanged; installed binaries unchanged.

@@ -31,6 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WIN_W: i32 = 520;
 const WIN_H: i32 = 320;
 const COLOR_KEY: u32 = 0x00FF_00FF; // magenta key -> transparent
+/// Live gaze jitter resets a 0.04 UV dwell window roughly every 100 ms (ready frames 1-6%),
+/// so the demo accepts a fixation that stays inside 0.08 UV for the full 250 ms dwell.
+const CLICK_DWELL_RADIUS_UV: f32 = 0.08;
 
 /// Three card layers; `k` is how strongly each layer reacts to head motion.
 #[derive(Copy, Clone, Debug)]
@@ -295,9 +298,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 hwnd,
                 GWLP_USERDATA,
             ) as *const AppState;
-            let (mode, offsets, e2e, frames, region_cell, gaze_uv, anchors) = if ptr.is_null() {
-                (DemoMode::Parallax, [[0.0f32; 2]; 3], 0u32, 0u64, None, None, 0u64)
+            let (mode, offsets, e2e, frames, region_cell, gaze_uv, anchors, anchor_ready) = if ptr.is_null() {
+                (DemoMode::Parallax, [[0.0f32; 2]; 3], 0u32, 0u64, None, None, 0u64, None)
             } else {
+                let ready = (*ptr).click_anchors
+                    && (*ptr).anchor_gate.ready((*ptr).last_ts_us).is_some();
                 (
                     (*ptr).mode,
                     (*ptr).offsets,
@@ -306,6 +311,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     (*ptr).region.cell(),
                     (*ptr).gaze_uv,
                     (*ptr).anchors_sent,
+                    (*ptr).click_anchors.then_some(ready),
                 )
             };
 
@@ -373,6 +379,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             };
 
             let _ = SetBkMode(hdc, TRANSPARENT);
+            if let Some(ready) = anchor_ready {
+                let (label, color) = if ready {
+                    ("READY  click", 0x0000_FF66u32)
+                } else {
+                    ("WAIT", 0x0080_8080u32)
+                };
+                let _ = SetTextColor(hdc, COLORREF(color));
+                let hint: Vec<u16> = label.encode_utf16().collect();
+                let _ = TextOutW(hdc, 12, 10, &hint);
+            }
             let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
             let wide: Vec<u16> = text.encode_utf16().collect();
             let _ = TextOutW(hdc, 12, WIN_H - 28, &wide);
@@ -456,7 +472,7 @@ fn run_window(mode: DemoMode, click_anchors: bool) -> Result<(), String> {
         dropped: 0,
         ticks: 0,
         click_anchors,
-        anchor_gate: ClickAnchorGate::new(250, 0.04, 0.15),
+        anchor_gate: ClickAnchorGate::new(250, CLICK_DWELL_RADIUS_UV, 0.15),
         left_down: false,
         anchors_sent: 0,
         anchors_rejected: 0,
@@ -588,6 +604,18 @@ mod tests {
         assert_eq!(region_cell([-1.0, -1.0]), 0);
         assert_eq!(region_cell([2.0, 2.0]), 8);
         assert_eq!(region_cell([f32::INFINITY, 0.5]), 5);
+    }
+
+    #[test]
+    fn click_anchor_gate_accepts_live_jitter_within_dwell_radius() {
+        let mut gate = ClickAnchorGate::new(250, CLICK_DWELL_RADIUS_UV, 0.15);
+        gate.observe(Some([0.5, 0.5]), 1_000_000);
+        gate.observe(Some([0.56, 0.5]), 1_260_000);
+        assert_eq!(gate.accept_click([0.56, 0.5], 1_260_000), Some(([0.56, 0.5], 1_260_000)));
+        let mut tight = ClickAnchorGate::new(250, 0.04, 0.15);
+        tight.observe(Some([0.5, 0.5]), 1_000_000);
+        tight.observe(Some([0.56, 0.5]), 1_260_000);
+        assert!(tight.accept_click([0.56, 0.5], 1_260_000).is_none());
     }
 
     #[test]

@@ -2,6 +2,36 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.1.14 — 2027-01-01
+
+### Fixed
+
+- **演示点击锚点停留半径与 READY 指示**：实景诊断发现 `ClickAnchorGate` 的 0.04 UV 停留半径
+  对真实注视抖动过严（10–12 s 内稳定窗口重置 111–129 次，ready 帧仅 1.3–5.8%；录制的
+  `--check` 轨迹上 0.04 UV ready 13.9%，0.08 UV 43.4%），导致演示 `--anchors` 连续点击
+  基本无法通过门控。`optic-parallax-demo` 将停留半径调到 **0.08 UV**（250 ms 停留、
+  0.15 UV 点击距离、150 ms 帧龄不变），并在窗口左上角显示 `WAIT` / 绿色 `READY click`
+  指示；新增单测验证 0.06 UV 抖动在 0.08 半径下通过、在 0.04 半径下被拒。
+
+### Verified
+
+- **3600 帧亮光浸泡（通过）**：125.4 s，3598/3600 有效（99.94%），30.0 fps（interval 均值
+  33,332.1 µs），crop 106.6 / p99 436 µs，e2e 均值 2,677.9 / p99 4,706 µs，gated 1361 /
+  invalid 2 / detect 127 / landmark 3473 / iris_fail 14 / gaps>50ms 1，PASS；内存峰值
+  42.9 MB 工作集 / 27.1 MB 私有 / 20 线程，工作集 42.6→41.0 MB，无泄漏迹象。
+- **真实 GUI 点击流（通过到漂移拟合）**：在临时 LOCALAPPDATA 中重新完成 9 点标定
+  （`COMMIT ok`，真实标定未改动）；固定眨眼阈值 `OPTIC_BLINK_FIXED=1` 下，演示
+  `--anchors` 使用 `READY click` 指示完成真实桌面点击，累计接受 **24 个锚点**，漂移拟合
+  生效（`gaze_drift_active`，RMS 残差 **0.1318–0.1330 UV**），`--status --json` 输出
+  `gaze.anchors=24` 与 `residual_uv`；修复前 0.04 UV 半径两轮点击仅接受 0–1 个。
+  `drift.bin` 实时写盘因拟合成功次数未凑满 4 次未触发，持久化路径由宿主 `--selftest`
+  与单元测试覆盖（临时目录内完成 9 锚点拟合、写盘、清除）。
+- **观察**：默认自适应眨眼在部分演示会话中出现 82–100% 门控（固定阈值 0–1%），但
+  `--check` 会话为 0/160 门控（ear 中位 0.319 / blink 0.152）；点击实景测试使用
+  `OPTIC_BLINK_FIXED=1` 以隔离门控，自适应基线启动/停滞恢复列为下一候选。
+- `cargo test --workspace` **193 通过**（demo 5→6）；clippy `-D warnings` 0；
+  `bash scripts/check.sh` 全绿。
+
 ## v1.1.13 — 2027-01-01
 
 ### Fixed
@@ -57,6 +87,7 @@
   - `optic-client` 新增 `query_gaze_stats` 与 `ClickAnchorGate`（250 ms 停留、0.04 UV 稳定
     半径、点击与注视距离 ≤0.15 UV、帧龄 ≤150 ms，停留/新鲜度校验）；`optic-parallax-demo`
     新增 `--anchors`：轮询全局左键，把屏幕点击映射为主显示器 UV 并提交在线锚点。
+    **（v1.1.14 修正：演示停留半径调到 0.08 UV 并增加 READY/WAIT 指示，见上。）**
 - **SLA 采集诊断**：`SlaReport` 新增 `SlaCounts`（valid / gated / invalid / detect / landmark /
   iris_fail / gaps>50 ms），`--sla` 输出 `capture` 行；`--frames`/托盘宿主同样可观察无效帧来源。
   启动时只读探测当前电源方案 USB 选择性暂停值（AC/DC）并打印提示，不修改系统设置。

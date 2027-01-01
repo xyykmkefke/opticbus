@@ -384,6 +384,29 @@ calibration format.
   `verify_lm4` 23.9% -> 16.9% (3/9 -> 9/9) but require OGCL v7 + recalibration; not adopted.
 - Tests 182 -> **192**; clippy 0; `check.sh` green.
 
+### P0-13. Live click-anchor dwell radius + READY indicator (v1.1.14)
+
+Goal: make the online click-anchor demo usable with real gaze jitter without weakening the
+anchor quality gates (dwell 250 ms, click distance 0.15 UV, frame age 150 ms).
+
+- **Evidence**: live probes staring at the cursor: 0.04 UV dwell reset 111-129 times in 10-12 s,
+  ready frames 1.3-5.8%, max dwell 368-560 ms; recorded `check_v1112check.log` open frames ready
+  13.9% at 0.04 UV vs 43.4% at 0.08 UV (max dwell 566 -> 1221 ms). Real clicks with 0.04 UV
+  accepted 0-1 anchors in two rounds despite fresh calibration (click-to-gaze distance
+  0.059-0.070 UV when measured).
+- **Fix**: demo uses `CLICK_DWELL_RADIUS_UV = 0.08` (client `ClickAnchorGate` remains
+  parameterized); window shows `WAIT` / green `READY click` when `--anchors` is active; new demo
+  test checks 0.06 UV jitter passes at 0.08 and fails at 0.04.
+- **Live result**: with `OPTIC_BLINK_FIXED=1` and fresh temp calibration, real desktop clicks
+  reached 24 anchors; drift fit became active with RMS residual 0.1318-0.1330 UV; `--status
+  --json` reported anchors/residual. `drift.bin` live write did not trigger (fewer than 4
+  consecutive fits), covered by host selftest.
+- **Observation**: adaptive blink gated 82-100% in some demo sessions vs 0-1% with fixed
+  thresholds; `--check` had 0/160 gated; recorded as a follow-up candidate.
+- **Soak**: 3600 bright frames PASS: 3598/3600 valid, 30.0 fps, crop 106.6 / p99 436 us,
+  e2e 2,677.9 / p99 4,706 us, max 42.9 MB WS / 27.1 MB private / 20 threads.
+- Tests 192 -> **193** (demo 6); clippy 0; `check.sh` green.
+
 ### P0-12. Restore 1 ms timer for Media Foundation capture (v1.1.13)
 
 Goal: fix the capture-rate regression introduced by P0-11's timer change without dropping the

@@ -219,7 +219,9 @@ Origin at the bound display centre, millimetres:
   `QueryGazeStats=12` returns anchor count in `lease_id` and residual micro-UV in
   `frame_timestamp_us` (0 = none); `--status --json` exposes `gaze.anchors/residual_uv`.
   Client `ClickAnchorGate` requires 250 ms dwell, 0.04 UV radius, <=0.15 UV click distance and
-  <=150 ms frame age. Never weaken these to make a click test pass.
+  <=150 ms frame age. Never weaken these to make a click test pass. **(v1.1.14: the demo uses
+  0.08 UV dwell radius because live gaze jitter resets a 0.04 UV window every ~100 ms; dwell,
+  click distance and frame age are unchanged; see §13.)**
 - **Protocol ops 1..=12 (v1.1.12).** `QueryGazeStats=12` is read-only and does not require a
   lease; unknown ops 13/255 are rejected. Frozen struct sizes stay 40 B request / 24 B response.
 - **Pipe and timer hardening (v1.1.12 / corrected v1.1.13).** Named pipe uses
@@ -257,5 +259,24 @@ Origin at the bound display centre, millimetres:
   `include/opticbus.h` in sync with the Rust `#[repr(C)]` struct.
 - **Still unexercised (v1.1.13).** Real GUI click stream (`--anchors`), dual physical
   monitors, and `OPTIC_ORT_SHRINK=1` with a face present; do not claim them as live-verified.
+
+## 13. Round-8 rules (verified 2027-01-01)
+
+- **Demo click dwell radius is 0.08 UV (v1.1.14).** `CLICK_DWELL_RADIUS_UV = 0.08` in
+  `optic-parallax-demo`; 250 ms dwell, 0.15 UV click distance and 150 ms frame age are
+  unchanged. Evidence: live jitter reset 0.04 UV every ~100 ms (ready 1.3-5.8%); recorded
+  trace ready 13.9% at 0.04 vs 43.4% at 0.08. The window paints `WAIT` / green `READY click`
+  when `--anchors` is active; keep that indicator synchronized with `ClickAnchorGate::ready`.
+- **Click anchors live-verified to fit, not to live `drift.bin` write (v1.1.14).** Real GUI
+  clicks accepted 24 anchors and activated `gaze_drift_active` with RMS 0.1318-0.1330 UV;
+  `drift.bin` write at 8 anchors / 4 successful fits is covered by `--selftest` and unit tests,
+  not yet observed live. Do not claim live persistence until the file is seen.
+- **Adaptive blink needs follow-up (v1.1.14).** Default adaptive gating was 82-100% in some
+  demo sessions vs 0-1% with `OPTIC_BLINK_FIXED=1`; a `--check` session had 0/160 gated.
+  Use fixed mode to isolate click-gate tests; capture ear/blink traces before changing
+  adaptive thresholds or adding a stall safeguard.
+- **Soak baseline (v1.1.14).** 3600 bright frames: 3598/3600 valid, 30.0 fps, e2e
+  2,677.9 / p99 4,706 us, peak 42.9 MB WS / 27.1 MB private / 20 threads. Keep this as the
+  post-v1.1.13 reference for future capture/scheduler changes.
 
 

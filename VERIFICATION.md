@@ -1791,11 +1791,73 @@ the 1 ms system timer resolution to sustain its 30 fps cadence.
 
 - Real GUI click stream with `optic-parallax-demo --anchors` (requires manual desktop clicks;
   `ClickAnchorGate`, anchor freshness, `QueryGazeStats` are covered by unit/pipe tests).
+  **Resolved in §19 for anchor acceptance and drift fit (24 anchors, residual 0.1318-0.1330 UV);
+  live drift.bin write was not triggered because fewer than 4 consecutive fits succeeded.**
 - Multi-monitor with two physical monitors (this laptop has one; primary/virtual rects and
   fallback key are unit-tested).
 - `OPTIC_ORT_SHRINK=1` with a face present.
 - Quadratic gaze features (`base8 + wx2,wy2,wxwy`) remain a candidate requiring OGCL v7 and
   fresh calibration.
+
+## 19. Round-12: live click-anchor fix, READY indicator and 3600-frame soak (v1.1.14, 2027-01-01)
+
+### 19.1 Findings from the v1.1.13 wrap-up soak / click test
+
+- **3600-frame bright-room soak (PASS)**: 125.4 s, 3598/3600 valid (99.94%), 30.0 fps
+  (interval mean 33,332.1 us, p50 32,034, p99 48,308, max 50,510), crop 106.6 / p99 436 /
+  max 1695 us, e2e 2,677.9 / p50 2,541 / p99 4,706 / max 11,650 us, capture valid 3598 /
+  gated 1361 / invalid 2 / detect 127 / landmark 3473 / iris_fail 14 / gaps>50ms 1; memory
+  max 42.9 MB WS / 27.1 MB private / 20 threads (WS 42.6 -> 41.0 MB, private 26.8 -> 27.1 MB);
+  CSV in `~/.capy/work/soak_v1113.csv`.
+- **Click-anchor gate radius**: live probes while staring at the cursor showed 0.04 UV dwell
+  resets 111-129 times in 10-12 s, ready frames 1.3-5.8% (4/301, 21/361), max dwell 368-560 ms.
+  On the recorded `check_v1112check.log` open frames, ready fraction at 0.04 UV was 13.9%
+  (max dwell 566 ms) vs 43.4% at 0.08 UV (max dwell 1221 ms). Real clicks with 0.04 UV accepted
+  0-1 anchors in two rounds even with a fresh 9-point calibration (click-to-gaze distance
+  0.059-0.070 UV when measured; dwell was 0-65 ms at click time).
+- **Adaptive blink observation**: default adaptive gating varied widely across demo sessions
+  (82-100% in two probes, 4% in another), while `OPTIC_BLINK_FIXED=1` gated 0-1% under the same
+  centered-window gaze; a `--check` session had 0/160 gated with ear median 0.319 / blink
+  median 0.152. The click test therefore used `OPTIC_BLINK_FIXED=1` to isolate the click gate;
+  adaptive baseline startup/stall recovery remains a follow-up candidate.
+
+### 19.2 Fix shipped (v1.1.14)
+
+- `apps/optic-parallax-demo/src/main.rs`: `CLICK_DWELL_RADIUS_UV = 0.08` (was 0.04) passed to
+  `ClickAnchorGate::new(250, CLICK_DWELL_RADIUS_UV, 0.15)`; dwell 250 ms, click distance
+  0.15 UV and frame age 150 ms unchanged. Window paints `WAIT` or green `READY click` at the
+  top-left when `--anchors` is active.
+- New test `click_anchor_gate_accepts_live_jitter_within_dwell_radius` (demo 5 -> 6 tests,
+  workspace 192 -> 193): a 0.06 UV jitter after 260 ms is accepted at 0.08 radius and rejected
+  at 0.04 radius.
+
+### 19.3 Live verification after the fix (temp LOCALAPPDATA, real calibration untouched)
+
+- Fresh 9-point calibration in the temp profile: `COMMIT ok` (temp `calibration.bin` updated;
+  real `%LOCALAPPDATA%\OpticBus\calibration.bin` remained the 2026-12-31 21:33 174 B file).
+- With `OPTIC_BLINK_FIXED=1` and the READY indicator, real desktop clicks were accepted:
+  anchors 0 -> 1 -> 4 -> 8 -> 13 -> 18 -> 22 -> 24. At 8 anchors the fit was still rejected
+  (span < `DRIFT_MIN_SPAN` 0.25); after clicking across the whole desktop (blank areas while
+  the small window served as the READY indicator) the fit succeeded:
+  `flags=[gaze_calibrated, gaze_drift_active, gaze_pose_offset]`,
+  `gaze={"anchors":18,"residual_uv":0.1330}` then `{"anchors":22,"residual_uv":0.1318}`
+  (final `anchors=24`, residual 0.1318 UV). `--status` text printed
+  `gaze: 22 online anchors, last fit residual 0.1318 uv`.
+- `drift.bin` was not created in the temp profile during the live run: successful fits were
+  intermittent, so `anchors_since_save` did not reach 4 after the first fit (save at 8 anchors
+  only applies when the 8th anchor itself fits). Persistence at 8 spread anchors is covered by
+  the host `--selftest` (which asserts the file exists, clears, and removes it) and unit tests.
+- Tests: `cargo test --workspace` **193 passed** (demo 6), clippy `-D warnings` 0,
+  `bash scripts/check.sh` all green.
+
+### 19.4 Still open
+
+- Live `drift.bin` write trigger (4 successful fits) and drift persistence across host restart.
+- Adaptive blink baseline stall/false-gating across sessions (needs trace capture with ear/blink
+  under both modes and a replay-validated safeguard).
+- Dual physical monitors and `OPTIC_ORT_SHRINK=1` with a face present.
+- Quadratic gaze features (OGCL v7 + fresh calibration).
+
 
 
 

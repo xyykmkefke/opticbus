@@ -10,7 +10,9 @@ math in crates/optic-core/src/{geometry,vision}.rs:
     with the 2D fallback)
   * blendshape calibration features via models/face_blendshapes.onnx (`blendshape_calib_features`)
   * world gaze = raw + k * radians(head)  (k = HEAD_GAZE_GAIN = 0.5)
-  * 8-feature column-normalised ridge fit, feature clamping, output clamp to [0, 1]
+  * 8-feature (OGCL v6) or 11-feature (OGCL v7 quadratic) column-normalised ridge fit,
+    feature clamping, output clamp to [0, 1]; v7 mirrors the host: the 7 base features are
+    clamped and wx^2, wy^2, wx*wy are derived from the clamped world gaze
 
 and reports:
 
@@ -24,6 +26,7 @@ and reports:
 Usage:
   python scripts/eval_gaze.py --calib calib_lm11.txt calib_trace11.log
   python scripts/eval_gaze.py --calib calib_lm11.txt --verify verify_lm6.txt
+  python scripts/eval_gaze.py --calib calib_lm11.txt --verify verify_lm6.txt --features v7  (host OGCL v7 mirror)
   python scripts/eval_gaze.py --calib calib_lm9.txt --verify verify_lm4.txt --candidates
   python scripts/eval_gaze.py --matrix-calib calib_lm7.txt calib_lm8.txt calib_lm9.txt calib_lm11.txt \
                               --matrix-verify verify_lm4.txt verify_lm6.txt   (cross-session matrix)
@@ -74,7 +77,7 @@ POSE_MODEL_MM = np.array(
 POSE_MAX_RMS_PX = 12.0
 HEAD_GAZE_GAIN = 0.5
 CALIB_RIDGE_LAMBDA = 1e-3
-CALIB_FEATURES = 8
+CALIB_FEATURES = 11
 BS_INPUT_NAME = "serving_default_input_points:0"
 # blendshape indices used by blendshape_gaze / blendshape_calib_features
 BS_LOOK_IN_LEFT, BS_LOOK_IN_RIGHT, BS_LOOK_OUT_LEFT, BS_LOOK_OUT_RIGHT = 13, 14, 15, 16
@@ -369,8 +372,33 @@ def matrix(run, names):
 
 # ---- ridge fit / predict (mirrors GazeCalibration::fit / predict) ----
 
+V6_NAMES = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
+V7_NAMES = ["wx", "wy", "wx2", "wy2", "wxwy", "look_x", "look_y", "blink", "squint", "brow"]
+# Derived terms are recomputed from the clamped base columns, matching OGCL v7 predict.
+DERIVED_FEATURES = {
+    "wx2": ("wx", "wx"),
+    "wy2": ("wy", "wy"),
+    "wxwy": ("wx", "wy"),
+    "look_x2": ("look_x", "look_x"),
+    "look_y2": ("look_y", "look_y"),
+}
 
-def fit(X, Y, lam=CALIB_RIDGE_LAMBDA):
+
+def _raw_indices(names):
+    return [i for i, n in enumerate(names) if n not in DERIVED_FEATURES]
+
+
+def _derive(z, names):
+    for j, n in enumerate(names):
+        bases = DERIVED_FEATURES.get(n)
+        if bases and all(b in names for b in bases):
+            vals = np.ones(z.shape[0])
+            for b in bases:
+                vals = vals * z[:, 1 + names.index(b)]
+            z[:, 1 + j] = vals
+
+
+def fit(X, Y, lam=CALIB_RIDGE_LAMBDA, names=None):
     xtx = X.T @ X
     xty = X.T @ Y
     scale = np.sqrt(np.diag(xtx))
@@ -378,26 +406,38 @@ def fit(X, Y, lam=CALIB_RIDGE_LAMBDA):
     a = xtx / np.outer(scale, scale)
     a[np.diag_indices_from(a)] += lam
     w = np.linalg.solve(a, xty / scale[:, None]) / scale[:, None]
-    lo = X[:, 1:].min(0)
-    hi = X[:, 1:].max(0)
+    if names is None:
+        lo = X[:, 1:].min(0)
+        hi = X[:, 1:].max(0)
+    else:
+        raw = _raw_indices(names)
+        cols = [1 + i for i in raw]
+        lo = X[:, cols].min(0) if cols else X[:, 1:].min(0)
+        hi = X[:, cols].max(0) if cols else X[:, 1:].max(0)
     return w, lo, hi
 
 
-def predict(w, lo, hi, X):
+def predict(w, lo, hi, X, names=None):
     z = X.copy()
-    z[:, 1:] = np.clip(z[:, 1:], lo, hi)
+    if names is None:
+        z[:, 1:] = np.clip(z[:, 1:], lo, hi)
+    else:
+        cols = [1 + i for i in _raw_indices(names)]
+        if cols:
+            z[:, cols] = np.clip(z[:, cols], lo, hi)
+        _derive(z, names)
     return np.clip(z @ w, 0.0, 1.0)
 
 
-def fit_predict_cv(T, U, V, Xu, Xv, lam=CALIB_RIDGE_LAMBDA):
+def fit_predict_cv(T, U, V, Xu, Xv, lam=CALIB_RIDGE_LAMBDA, names_u=None, names_v=None):
     """Leave-one-target-out CV; Xu for the u output, Xv for the v output."""
     preds = np.zeros((len(T), 2))
     for t in np.unique(T):
         te = T == t
-        wu, lou, hiu = fit(Xu[~te], U[~te, None], lam)
-        wv, lov, hiv = fit(Xv[~te], V[~te, None], lam)
-        preds[te, 0] = predict(wu, lou, hiu, Xu[te])[:, 0]
-        preds[te, 1] = predict(wv, lov, hiv, Xv[te])[:, 0]
+        wu, lou, hiu = fit(Xu[~te], U[~te, None], lam, names_u)
+        wv, lov, hiv = fit(Xv[~te], V[~te, None], lam, names_v)
+        preds[te, 0] = predict(wu, lou, hiu, Xu[te], names_u)[:, 0]
+        preds[te, 1] = predict(wv, lov, hiv, Xv[te], names_v)[:, 0]
     se = np.hypot(preds[:, 0] - U, preds[:, 1] - V)
     tmean = []
     for t in np.unique(T):
@@ -412,10 +452,10 @@ def cross_run(cal, ver, names_u, names_v=None, lam=CALIB_RIDGE_LAMBDA, k=None):
     ck, vk = _with_k(cal, k), _with_k(ver, k)
     Xu_c, Xv_c = matrix(ck, names_u), matrix(ck, names_v)
     Xu_v, Xv_v = matrix(vk, names_u), matrix(vk, names_v)
-    wu, lou, hiu = fit(Xu_c, ck.U[:, None], lam)
-    wv, lov, hiv = fit(Xv_c, ck.V[:, None], lam)
-    pu = predict(wu, lou, hiu, Xu_v)[:, 0]
-    pv = predict(wv, lov, hiv, Xv_v)[:, 0]
+    wu, lou, hiu = fit(Xu_c, ck.U[:, None], lam, names_u)
+    wv, lov, hiv = fit(Xv_c, ck.V[:, None], lam, names_v)
+    pu = predict(wu, lou, hiu, Xu_v, names_u)[:, 0]
+    pv = predict(wv, lov, hiv, Xv_v, names_v)[:, 0]
     return pu, pv
 
 
@@ -514,8 +554,8 @@ CANDIDATES = [
     ("base8 (current)", ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"], None),
     ("base8 + wx2,wy2", ["wx", "wy", "wx2", "wy2", "look_x", "look_y", "blink", "squint", "brow"], None),
     (
-        "base8 + wx2,wy2,wxwy",
-        ["wx", "wy", "wx2", "wy2", "wxwy", "look_x", "look_y", "blink", "squint", "brow"],
+        "base8 + wx2,wy2,wxwy (OGCL v7)",
+        V7_NAMES,
         None,
     ),
     ("gaze only (wx,wy)", ["wx", "wy"], None),
@@ -541,8 +581,9 @@ def report_candidates(cal, ver, lam):
     for label, names_u, names_v in CANDIDATES:
         cu = _with_k(cal, 0.0) if label.startswith("nohead") else cal
         k = 0.0 if label.startswith("nohead") else None
-        Xu, Xv = matrix(cu, names_u), matrix(cu, names_v if names_v else names_u)
-        se, tm, tmax, preds = fit_predict_cv(cu.T, cu.U, cu.V, Xu, Xv, lam)
+        names_v = names_v or names_u
+        Xu, Xv = matrix(cu, names_u), matrix(cu, names_v)
+        se, tm, tmax, preds = fit_predict_cv(cu.T, cu.U, cu.V, Xu, Xv, lam, names_u, names_v)
         hits, total = target_region_hits(cu.T, cu.U, cu.V, preds[:, 0], preds[:, 1])
         line = (
             f"  {label:46s} LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)} "
@@ -565,7 +606,7 @@ def report_k_sweep(cal, ver, lam):
     for k in [0.0, 0.25, 0.5, 0.75, 1.0]:
         ck = _with_k(cal, k)
         X = matrix(ck, names)
-        se, tm, tmax, preds = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam)
+        se, tm, tmax, preds = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam, names, names)
         hits, total = target_region_hits(ck.T, ck.U, ck.V, preds[:, 0], preds[:, 1])
         line = (
             f"  k={k:4.2f}  LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)} "
@@ -588,7 +629,7 @@ def report_lambda_sweep(cal, ver, k):
     ck = _with_k(cal, k)
     X = matrix(ck, names)
     for lam in [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]:
-        se, tm, tmax, preds = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam)
+        se, tm, tmax, preds = fit_predict_cv(ck.T, ck.U, ck.V, X, X, lam, names, names)
         hits, total = target_region_hits(ck.T, ck.U, ck.V, preds[:, 0], preds[:, 1])
         line = (
             f"  lambda={lam:7.0e}  LOTO sample {pct(se)} target-mean {pct(tm)} worst {pct(tmax)} "
@@ -651,8 +692,9 @@ def adopt_check(cal_runs, ver_runs, lam):
     """
     def loto(run, names_u, names_v, k):
         cu = _with_k(run, k) if k is not None else run
-        Xu, Xv = matrix(cu, names_u), matrix(cu, names_v if names_v else names_u)
-        _se, tm, _tmax, preds = fit_predict_cv(cu.T, cu.U, cu.V, Xu, Xv, lam)
+        names_v = names_v or names_u
+        Xu, Xv = matrix(cu, names_u), matrix(cu, names_v)
+        _se, tm, _tmax, preds = fit_predict_cv(cu.T, cu.U, cu.V, Xu, Xv, lam, names_u, names_v)
         hits, total = target_region_hits(cu.T, cu.U, cu.V, preds[:, 0], preds[:, 1])
         return tm, hits, total
 
@@ -714,6 +756,22 @@ def selftest():
     ref = predict(w, lo, hi, np.array([[1.0, lo[0], hi[1], hi[2]]]))
     assert np.allclose(clamped, ref), (clamped, ref)
 
+    # OGCL v7 mirror: quadratic columns are recomputed from clamped wx/wy; only the
+    # 7 base columns contribute clamp ranges.
+    n7 = 30
+    wx = rng.uniform(-0.2, 0.2, n7)
+    wy = rng.uniform(-0.2, 0.2, n7)
+    Xv7 = np.column_stack([np.ones(n7), wx, wy, wx * wx, wy * wy, wx * wy])
+    Yv7 = 0.5 + 1.1 * wx - 0.7 * wy + 0.9 * wx * wx - 0.4 * wy * wy + 0.6 * wx * wy
+    w7, lo7, hi7 = fit(Xv7, Yv7[:, None], lam=1e-6, names=V7_NAMES[:5])
+    assert lo7.shape == (2,) and hi7.shape == (2,), (lo7, hi7)
+    far7 = Xv7[:1].copy()
+    far7[0, 1] = lo7[0] - 1.0
+    far7[0, 2] = hi7[1] + 1.0
+    got7 = predict(w7, lo7, hi7, far7, names=V7_NAMES[:5])
+    want7 = np.array([[1.0, lo7[0], hi7[1], lo7[0] ** 2, hi7[1] ** 2, lo7[0] * hi7[1]]]) @ w7
+    assert np.allclose(got7, np.clip(want7, 0.0, 1.0)), (got7, want7)
+
     T = np.repeat(np.arange(9), 6)
     U = np.array([targets[t][0] for t in T])
     V = np.array([targets[t][1] for t in T])
@@ -730,7 +788,7 @@ def selftest():
     perfect = [(t, targets[t], targets[t], 0.0) for t in range(9)]
     assert per_target_hits(perfect) == (9, 9)
     assert region_tag(6, 9) == "region hits 6/9"
-    print("eval_gaze selftest ok: region_of 9 targets + edges, ridge fit/predict + clamp, region hits 6/9 and 9/9")
+    print("eval_gaze selftest ok: region_of 9 targets + edges, ridge fit/predict + clamp, v7 derived-feature clamp, region hits 6/9 and 9/9")
 
 
 def main():
@@ -744,6 +802,12 @@ def main():
     ap.add_argument("--matrix-calib", nargs="+", default=None, help="calibration landmark dumps for the cross-session matrix")
     ap.add_argument("--matrix-verify", nargs="+", default=None, help="verify landmark dumps for the cross-session matrix")
     ap.add_argument("--adopt-check", action="store_true", help="apply the model-adoption rule to every candidate on the matrix")
+    ap.add_argument(
+        "--features",
+        choices=["v6", "v7"],
+        default="v6",
+        help="feature set for --calib/--verify report (v6 base8 default; v7 mirrors host OGCL v7)",
+    )
     ap.add_argument("--selftest", action="store_true", help="numpy-only self-test of the region mapping and ridge fit")
     args = ap.parse_args()
     if args.selftest:
@@ -783,16 +847,16 @@ def main():
         ver, trace = make_run("verify", args.verify, args.k)
         summarize(ver, trace)
 
-    names = ["wx", "wy", "look_x", "look_y", "blink", "squint", "brow"]
+    names = V7_NAMES if args.features == "v7" else V6_NAMES
     if cal is not None:
         X = matrix(cal, names)
-        se, tm, tmax, preds = fit_predict_cv(cal.T, cal.U, cal.V, X, X, args.lam)
+        se, tm, tmax, preds = fit_predict_cv(cal.T, cal.U, cal.V, X, X, args.lam, names, names)
         hits, total = target_region_hits(cal.T, cal.U, cal.V, preds[:, 0], preds[:, 1])
         print(
             f"\nLOTO CV (calib, k={args.k}, lambda={args.lam:g}): sample err {pct(se)} "
             f"target-mean {pct(tm)} worst target {pct(tmax)} {region_tag(hits, total)}"
         )
-        w, lo, hi = fit(X, np.column_stack([cal.U, cal.V]), args.lam)
+        w, lo, hi = fit(X, np.column_stack([cal.U, cal.V]), args.lam, names)
         print("  weights u:", np.round(w[1:, 0], 3).tolist())
         print("  weights v:", np.round(w[1:, 1], 3).tolist())
         print("  feature clamp lo:", np.round(lo, 3).tolist(), "hi:", np.round(hi, 3).tolist())

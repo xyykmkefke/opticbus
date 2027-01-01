@@ -670,7 +670,7 @@ mod tests {
             s.submit(i, &f, [0.5 + gx, 0.52]).unwrap();
         }
         let calib = s.commit().expect("fit");
-        assert_eq!(calib.n_features(), 8);
+        assert_eq!(calib.n_features(), 11);
         assert!(s.active().is_some());
         let loaded = CalibrationStore::load(&path).unwrap();
         assert!(loaded.get(key).is_some());
@@ -966,6 +966,127 @@ mod tests {
         s.clear_drift();
         assert_eq!(s.anchor_stats(), (0, None));
         assert!(s.active_drift().is_identity());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn online_anchor_persistence_e2e_write_cadence_restart_ttl_mismatch_and_clear() {
+        let path = temp_path("anchor_persist_e2e");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let key = device_key("cam-ap", 11);
+        let mut s = GazeCalibrationSession::new();
+        fit_linear_calib(&mut s, &path, key);
+        let calib = s.active().unwrap().clone();
+        let drift_file = path.parent().unwrap().join(DRIFT_FILE_NAME);
+        assert!(!drift_file.exists());
+
+        let pts = [
+            (-0.3f32, -0.3f32),
+            (0.0, -0.3),
+            (0.3, -0.3),
+            (-0.3, 0.0),
+            (0.0, 0.0),
+            (0.3, 0.0),
+            (-0.3, 0.3),
+            (0.0, 0.3),
+            (0.3, 0.3),
+        ];
+        let anchor = |i: usize| {
+            let (gx, gy) = pts[i % pts.len()];
+            let f = frame(1000 + i as u64, [gx, gy], [0.0; 3], 1.0, 1);
+            let p = calib.predict_unclamped([gx, gy], [0.0; 3], [0.0; 5]);
+            let target = [
+                (0.9 * p[0] + 0.05).clamp(0.0, 1.0),
+                (1.3 * p[1] - 0.15).clamp(0.0, 1.0),
+            ];
+            (f, target)
+        };
+
+        // 8 anchors: the minimum writes drift.bin once; earlier anchors stay in memory only.
+        for i in 0..ANCHOR_MIN_SAMPLES {
+            let (f, target) = anchor(i);
+            let got = s.submit_anchor(&f, target).expect("anchor");
+            if i + 1 < ANCHOR_MIN_SAMPLES {
+                assert!(got.is_none());
+                assert!(!drift_file.exists(), "drift.bin written too early at anchor {i}");
+            } else {
+                assert!(got.is_some());
+                assert!(drift_file.is_file(), "drift.bin missing after {ANCHOR_MIN_SAMPLES} anchors");
+            }
+        }
+        let first_drift = s.active_drift();
+        assert!(!first_drift.is_identity());
+        let first_bytes = fs::read(&drift_file).unwrap();
+
+        // A fresh session (host restart) restores the drift from drift.bin.
+        let mut restarted = GazeCalibrationSession::new();
+        restarted.configure(Some(path.clone()), key);
+        assert_eq!(restarted.active_drift(), first_drift);
+        assert_eq!(restarted.anchor_stats(), (0, None));
+
+        // Saving is throttled: anchors 9..11 update in memory but do not rewrite drift.bin.
+        for i in ANCHOR_MIN_SAMPLES..ANCHOR_MIN_SAMPLES + ANCHOR_SAVE_EVERY - 1 {
+            let (f, target) = anchor(i);
+            assert!(s.submit_anchor(&f, target).expect("anchor").is_some());
+            assert_eq!(
+                fs::read(&drift_file).unwrap(),
+                first_bytes,
+                "anchor {i} rewrote drift.bin before the save cadence"
+            );
+        }
+        // The 4th new anchor after the minimum rewrites the file with the refreshed drift.
+        let (f, target) = anchor(ANCHOR_MIN_SAMPLES + ANCHOR_SAVE_EVERY - 1);
+        assert!(s.submit_anchor(&f, target).expect("anchor").is_some());
+        let second_drift = s.active_drift();
+        let second_bytes = fs::read(&drift_file).unwrap();
+        assert_ne!(second_bytes, first_bytes, "4th new anchor must refresh drift.bin");
+        assert_eq!(decode_drift(&second_bytes).unwrap().2, second_drift);
+
+        // TTL: a record stamped 1801 s ago is ignored; the exact boundary is still fresh.
+        let stale = encode_drift(key, calib_fingerprint(&calib), second_drift, 1_000);
+        fs::write(&drift_file, &stale).unwrap();
+        let mut stale_session = GazeCalibrationSession::new();
+        stale_session.configure(Some(path.clone()), key);
+        assert!(stale_session.active_drift().is_identity());
+        let mut boundary = GazeCalibrationSession::new();
+        boundary.configure(Some(path.clone()), key);
+        boundary.load_drift_at(1_000 + DRIFT_TTL_SECS);
+        assert_eq!(boundary.active_drift(), second_drift);
+        boundary.drift = DriftCorrection::identity();
+        boundary.load_drift_at(1_000 + DRIFT_TTL_SECS + 1);
+        assert!(boundary.active_drift().is_identity());
+
+        // Calibration fingerprint mismatch: a fresh drift record for the old calibration is
+        // ignored after a different calibration is committed under the same key.
+        fs::write(
+            &drift_file,
+            encode_drift(key, calib_fingerprint(&calib), second_drift, unix_now()),
+        )
+        .unwrap();
+        let mut re = GazeCalibrationSession::new();
+        re.configure(Some(path.clone()), key);
+        re.start();
+        for i in 0..7u8 {
+            let gx = i as f32 * 0.05 - 0.15;
+            let f = frame(2000 + i as u64, [gx, 0.02], [0.0; 3], 1.0, 1);
+            re.submit(i, &f, [0.55 + gx, 0.55]).unwrap();
+        }
+        re.commit().expect("second calibration");
+        assert_ne!(calib_fingerprint(re.active().unwrap()), calib_fingerprint(&calib));
+        let mut mismatch = GazeCalibrationSession::new();
+        mismatch.configure(Some(path.clone()), key);
+        assert!(mismatch.active_drift().is_identity());
+
+        // Clear removes both the in-memory drift and drift.bin.
+        mismatch.drift = second_drift;
+        mismatch.save_drift_at(unix_now());
+        assert!(drift_file.is_file());
+        let mut cleared = GazeCalibrationSession::new();
+        cleared.configure(Some(path.clone()), key);
+        assert_eq!(cleared.active_drift(), second_drift);
+        cleared.clear_drift();
+        assert!(cleared.active_drift().is_identity());
+        assert!(!drift_file.exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

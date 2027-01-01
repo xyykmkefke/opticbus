@@ -81,17 +81,25 @@ Origin at the bound display centre, millimetres:
 
 ## 7. Calibration
 
-- Fixed 8-feature affine model `[1, world_x, world_y, look_x, look_y, blink, squint, brow]` where
-  `world = eye-in-head gaze + head yaw/pitch` (physical composition, never fitted head coefficients);
-  fitted once there are ≥ 5 confident samples (column-normalised ridge, λ = 1e-3); every feature is
-  clamped to its calibrated range before prediction.
-- Persist as the fixed 136-byte `OGCL` v6 binary record (magic + version + feature count + weights +
-  residual + feature ranges + CRC32); bump the version whenever the feature definition changes
-  (v6 = `HEAD_GAZE_GAIN = 0.5`).
-- Store container `OGST` v3: header (magic + version + count) + per entry `key (8 B) + meta (16 B:
-  reference head euler [yaw,pitch,roll] + eye_distance_mm) + OGCL (136 B)` + CRC32; v2 files (no
-  meta) still load; non-finite meta or negative distance is rejected as corrupt. The reference
-  posture is the mean of the confident submitted samples' reference poses.
+- Calibration model (v1.2.0): 11-feature OGCL v7 affine model `[1, wx, wy, wx², wy², wx·wy, look_x,
+  look_y, blink, squint, brow]` where `world = eye-in-head gaze + 0.5 * head yaw/pitch` (physical
+  composition, never fitted head coefficients); fitted once there are >= 5 confident samples
+  (column-normalised ridge, lambda = 1e-3). The 7 base features `[wx, wy, look_x, look_y, blink,
+  squint, brow]` are clamped to their calibrated ranges, then the quadratic terms are derived from
+  the clamped world gaze (mirrored by `eval_gaze.py`). Legacy 8-feature OGCL v6
+  `[1, wx, wy, look_x, look_y, blink, squint, brow]` records still load: weights map into the v7
+  layout with zero quadratic slots, `n_features()` reports 8, and `to_bytes()` reserializes the
+  original 136-byte v6 record so the drift fingerprint is preserved.
+- Persist new fits as the 160-byte `OGCL` v7 binary record (magic + version + feature count + 11
+  weight rows + residual + 7 base-feature ranges + CRC32); v6 is the fixed 136-byte legacy record.
+  Bump the version whenever the feature definition changes (v6 = `HEAD_GAZE_GAIN = 0.5`, v7 =
+  quadratic world-gaze terms).
+- Store container `OGST` v4: header (magic + version + count) + per entry `key (8 B) + meta (16 B:
+  reference head euler [yaw,pitch,roll] + eye_distance_mm) + OGCL slot (160 B)` + CRC32; a loaded
+  v6 calibration is written as its 136-byte v6 record zero-padded to the slot and keeps its v6
+  header/fingerprint. v3 files (meta + 136-byte v6) and v2 files (no meta + 136-byte v6) still
+  load; non-finite meta or negative distance is rejected as corrupt. The reference posture is the
+  mean of the confident submitted samples' reference poses.
 - **Session drift correction (v1.1.9).** `GazeMapping` = base calibration `predict_unclamped` ->
   `DriftCorrection::apply` -> clamp [0,1]. `DriftCorrection` is per-axis stretch + offset
   (`x' = gain * x + offset`, 4 parameters), fitted by least squares only with >= 5 finite confident
@@ -138,8 +146,12 @@ Origin at the bound display centre, millimetres:
 - **Model / feature-set adoption rule.** A candidate (feature set, k, lambda, model) is adopted
   only if `scripts/eval_gaze.py` shows it consistently better on >= 2 calibration runs and never
   worse on the 8-pair cross-session matrix, and it is reported with 3x3 region hits next to the
-  percentage error. Round 2 and round 3 both closed with no candidate meeting the rule; the model
-  stays `base8` (OGCL v6, k = 0.5, lambda = 1e-3).
+  percentage error. Rounds 2-3 closed with no candidate meeting the rule and kept base8 (OGCL v6,
+  k = 0.5, lambda = 1e-3). v1.2.0 implements OGCL v7 per the user's offline batch; its latest-session
+  cross-run results improve (calib_lm11 -> verify_lm6 9.8% -> 7.7%, verify_lm4 23.3% -> 16.1%,
+  both 9/9), but the full 8-pair matrix is still mixed (4/8 pairs worse, worst +8.3%, LOTO better on
+  only 1/4 runs). Do not claim v7 is globally better or live-verified; existing v6 calibrations
+  remain valid, and a fresh live calibration should be verified before relying on v7.
 - **Verify reports regions.** `region_of` maps a normalised uv to a row-major 3x3 cell (floor,
   clamped to 0..2; non-finite -> 0); a target hits when the mean prediction lands in the target's
   cell. Every `--verify` run must print per-target `region=w->g hit=0/1` and the `region hits h/9`
@@ -239,9 +251,10 @@ Origin at the bound display centre, millimetres:
   consecutive misses (first miss still detects); `OPTIC_ORT_SHRINK=1` gave no gain on dark
   frames, `OPTIC_ORT_INTRA=2` saves ~0.3 MB / 2 threads, `OPTIC_ORT_ARENA=off` drops to ~37 MB
   but raises e2e p99 (~7.4 ms detect-only). Keep shared arena + 4 intra as default.
-- **Offline gaze features are not adopted yet (v1.1.12).** `base8 + wx2,wy2,wxwy` improved
-  verify_lm6/lm4 cross-session but needs OGCL v7 and fresh calibration; do not change
-  `CALIB_FEATURES`/`CALIB_BYTES` without a live recalibration and matrix check.
+- **OGCL v7 implemented offline (v1.2.0).** `CALIB_FEATURES` is 11 and `CALIB_BYTES` is 160
+  (`CALIB_BYTES_V6` = 136); new fits emit v7 and v6 loads/reserializes unchanged. The full 8-pair
+  offline matrix still rejects global adoption under the guardrail rule; keep the mixed-result
+  caveat and require live recalibration/verification before claiming v7 accuracy gains.
 
 ## 12. Round-7 rules (verified 2027-01-01)
 
@@ -281,5 +294,28 @@ Origin at the bound display centre, millimetres:
 - **Soak baseline (v1.1.14).** 3600 bright frames: 3598/3600 valid, 30.0 fps, e2e
   2,677.9 / p99 4,706 us, peak 42.9 MB WS / 27.1 MB private / 20 threads. Keep this as the
   post-v1.1.13 reference for future capture/scheduler changes.
+
+## 14. Round-9 rules (verified 2027-01-01, offline batch)
+
+- **Offline replay soak reference (v1.2.0).** `soak.ps1 -Replay exp_auto.nv12` 6000 frames with a
+  face present (`face_valid=1`, no Media Foundation stack): 14.2 s, process mean 2232 / p99
+  3955 us, peak 31.2 MB WS / 23.6 MB private / 7 threads, drift 31.0 -> 31.2 / 23.4 -> 23.6 MB.
+  Do not compare these numbers directly to live soak memory/thread counts (which include capture).
+- **ORT knobs on a face-present replay (v1.2.0).** 4000-frame A/B: default 31.2/23.7 MB, 7 threads,
+  2238/4018 us; `OPTIC_ORT_SHRINK=1` no gain; `OPTIC_ORT_INTRA=2` 30.8/23.2 MB, 5 threads,
+  2406/4472 us; `OPTIC_ORT_ARENA=off` 28.8/23.5 MB, 2749/8073 us (p99 doubles). Keep shared arena
+  + 4 intra as default.
+- **`drift.bin` persistence e2e (v1.2.0).** Offline unit test covers 8-anchor first write, 9-11
+  no rewrite, 12th rewrite (every 4 new anchors), restart reload, TTL boundary/expiry, calibration
+  fingerprint mismatch, and clear; host `--selftest` sends 12 anchors and reloads the store before
+  clearing. Live click-triggered write is still not observed; do not claim it without seeing the
+  file live.
+- **Demo click readiness (v1.2.0).** `ClickAnchorGate::dwell_progress` drives a small top-left
+  `WAIT` / `HOLD xx%` / `READY click` hint; no extra window/animation. Secondary-monitor clicks
+  are rejected by `primary_uv_from_point`. Selftest and unit tests cover progress/accept/far/stale.
+- **Multi-monitor mapping helpers (v1.2.0).** Pure functions in `display.rs` (`point_in_monitor`,
+  `primary_uv_from_point`, `virtual_screen_rect_from_monitors`, `monitor_index_at`) are covered by
+  synthetic-rect tests (negative origins, secondary rejection, virtual desktop bounds). This laptop
+  still has one physical monitor; dual physical monitors remain unverified.
 
 

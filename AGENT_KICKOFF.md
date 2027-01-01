@@ -133,3 +133,17 @@ the camera. Where things live:
   worst-case improvement.
 - Tests: 159 (`cargo test --workspace`), clippy clean, both CI jobs green; release package
   `dist/OpticBus-v1.1.3.zip` with a `.sha256` sidecar.
+
+
+## Round 13 state (v1.2.0, 2027-01-01, offline batch)
+
+Six offline/no-user-presence tasks completed without opening the camera or touching the user's
+calibration: OGCL v7 quadratic world-gaze features (160 B; v6 136 B compatibility + `OGST` v4),
+offline evaluation mirror and matrix results (latest lm11 improves, full 8-pair matrix still
+mixed), `drift.bin` end-to-end persistence test/selftest (12 anchors + reload), offline replay
+soak (6000 frames: 31.2 MB WS / 23.6 MB private / 7 threads, 2232/3955 us) and ORT A/B (default
+wins; SHRINK no gain, INTRA=2 saves 0.4-0.5 MB / 2 threads, ARENA=off doubles p99), demo
+HOLD/READY readiness + gate selftest, multi-monitor pure mapping + synthetic tests, and handoff
+docs. Tests 199, clippy 0, `check.sh` green. See `VERIFICATION.md` section 20,
+`OPTIMIZATION.md` P0-14, `AGENT_GUARDRAILS.md` section 14, and workspace
+`OpticBus-交接全案-v1.2.0.md`.

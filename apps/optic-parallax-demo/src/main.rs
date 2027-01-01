@@ -35,6 +35,17 @@ const COLOR_KEY: u32 = 0x00FF_00FF; // magenta key -> transparent
 /// so the demo accepts a fixation that stays inside 0.08 UV for the full 250 ms dwell.
 const CLICK_DWELL_RADIUS_UV: f32 = 0.08;
 
+/// Small top-left readiness hint for click anchors: no extra window, no animation.
+fn anchor_hint(ready: bool, gaze_ok: bool, progress: f32) -> (String, u32) {
+    if ready {
+        ("READY  click".to_string(), 0x0000_FF66u32)
+    } else if gaze_ok && progress >= 0.05 {
+        (format!("HOLD {:>3.0}%", progress * 100.0), 0x0000_CCFFu32)
+    } else {
+        ("WAIT".to_string(), 0x0080_8080u32)
+    }
+}
+
 /// Three card layers; `k` is how strongly each layer reacts to head motion.
 #[derive(Copy, Clone, Debug)]
 pub struct ParallaxModel {
@@ -174,6 +185,7 @@ struct AppState {
     offsets: [[f32; 2]; 3],
     region: RegionTracker,
     gaze_uv: Option<[f32; 2]>,
+    gaze_ok: bool,
     last_e2e_us: u32,
     last_ts_us: u64,
     frames: u64,
@@ -207,6 +219,7 @@ impl AppState {
                 let valid = face.valid != 0 && face.gaze_screen_uv.iter().all(|v| v.is_finite());
                 let gaze_ok = valid && face.gaze_confidence >= 0.5;
                 let gaze_uv = if gaze_ok { Some(face.gaze_screen_uv) } else { None };
+                self.gaze_ok = gaze_ok;
                 self.anchor_gate.observe(gaze_uv, t.timestamp_us);
                 if self.mode == DemoMode::Region {
                     self.gaze_uv = gaze_uv;
@@ -237,22 +250,19 @@ impl AppState {
             self.anchors_rejected += 1;
             return;
         }
-        let (left, top, w, h) = match optic_host::display::primary_monitor_rect() {
-            Some([l, t, r, b]) if r > l && b > t => (l, t, r - l, b - t),
+        let primary = match optic_host::display::primary_monitor_rect() {
+            Some(rect) if rect[2] > rect[0] && rect[3] > rect[1] => rect,
             _ => {
                 let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
                 let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-                (0, 0, w, h)
+                [0, 0, w, h]
             }
         };
-        if w <= 0 || h <= 0 {
+        // Clicks on a secondary monitor are rejected: calibration and gaze UV are primary-only.
+        let Some(click_uv) = optic_host::display::primary_uv_from_point([pt.x, pt.y], primary) else {
             self.anchors_rejected += 1;
             return;
-        }
-        let click_uv = [
-            (pt.x - left) as f32 / w as f32,
-            (pt.y - top) as f32 / h as f32,
-        ];
+        };
         let Some((target, frame_ts)) = self.anchor_gate.accept_click(click_uv, self.last_ts_us) else {
             self.anchors_rejected += 1;
             return;
@@ -303,6 +313,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             } else {
                 let ready = (*ptr).click_anchors
                     && (*ptr).anchor_gate.ready((*ptr).last_ts_us).is_some();
+                let progress = (*ptr).anchor_gate.dwell_progress((*ptr).last_ts_us);
                 (
                     (*ptr).mode,
                     (*ptr).offsets,
@@ -311,7 +322,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     (*ptr).region.cell(),
                     (*ptr).gaze_uv,
                     (*ptr).anchors_sent,
-                    (*ptr).click_anchors.then_some(ready),
+                    (*ptr).click_anchors.then_some((ready, (*ptr).gaze_ok, progress)),
                 )
             };
 
@@ -379,12 +390,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             };
 
             let _ = SetBkMode(hdc, TRANSPARENT);
-            if let Some(ready) = anchor_ready {
-                let (label, color) = if ready {
-                    ("READY  click", 0x0000_FF66u32)
-                } else {
-                    ("WAIT", 0x0080_8080u32)
-                };
+            if let Some((ready, gaze_ok, progress)) = anchor_ready {
+                let (label, color) = anchor_hint(ready, gaze_ok, progress);
                 let _ = SetTextColor(hdc, COLORREF(color));
                 let hint: Vec<u16> = label.encode_utf16().collect();
                 let _ = TextOutW(hdc, 12, 10, &hint);
@@ -466,6 +473,7 @@ fn run_window(mode: DemoMode, click_anchors: bool) -> Result<(), String> {
         offsets: [[0.0; 2]; 3],
         region: RegionTracker::new(6),
         gaze_uv: None,
+        gaze_ok: false,
         last_e2e_us: 0,
         last_ts_us: 0,
         frames: 0,
@@ -536,9 +544,24 @@ fn run_selftest() {
     assert_eq!(tracker.update(Some([0.5, 0.5])), Some(8));
     assert_eq!(tracker.update(Some([0.5, 0.5])), Some(4));
 
+    // Click-anchor readiness: dwell progress, acceptance and stale/off-target rejection.
+    let mut gate = ClickAnchorGate::new(250, CLICK_DWELL_RADIUS_UV, 0.15);
+    assert_eq!(gate.dwell_progress(0), 0.0);
+    gate.observe(Some([0.5, 0.5]), 1_000_000);
+    assert!(gate.ready(1_100_000).is_none());
+    assert!((gate.dwell_progress(1_125_000) - 0.5).abs() < 1e-5);
+    assert_eq!(anchor_hint(false, true, gate.dwell_progress(1_125_000)).0, "HOLD  50%");
+    gate.observe(Some([0.56, 0.5]), 1_260_000);
+    assert_eq!(gate.ready(1_260_000), Some([0.5, 0.5]));
+    assert_eq!(anchor_hint(true, true, gate.dwell_progress(1_260_000)).0, "READY  click");
+    assert_eq!(gate.accept_click([0.56, 0.5], 1_260_000), Some(([0.56, 0.5], 1_260_000)));
+    assert_eq!(gate.accept_click([0.9, 0.9], 1_260_000), None, "far click rejected");
+    assert_eq!(gate.accept_click([0.56, 0.5], 1_500_000), None, "stale frame rejected");
+    assert_eq!(anchor_hint(false, false, 0.0).0, "WAIT");
+
     let reader = TelemetryReader::open().ok();
     println!(
-        "parallax selftest ok: offsets right={:?} up={:?} jitter={:.4}px region 0/4/8={} reader={}",
+        "parallax selftest ok: offsets right={:?} up={:?} jitter={:.4}px region 0/4/8={} click_gate=ready reader={}",
         right[2],
         up[2],
         jitter,
@@ -604,6 +627,15 @@ mod tests {
         assert_eq!(region_cell([-1.0, -1.0]), 0);
         assert_eq!(region_cell([2.0, 2.0]), 8);
         assert_eq!(region_cell([f32::INFINITY, 0.5]), 5);
+    }
+
+    #[test]
+    fn anchor_hint_shows_wait_hold_and_ready_without_extra_ui() {
+        assert_eq!(anchor_hint(false, false, 0.0).0, "WAIT");
+        assert_eq!(anchor_hint(false, true, 0.0).0, "WAIT");
+        assert_eq!(anchor_hint(false, true, 0.5).0, "HOLD  50%");
+        assert_eq!(anchor_hint(true, true, 1.0).0, "READY  click");
+        assert_ne!(anchor_hint(false, true, 0.5).1, anchor_hint(true, true, 1.0).1);
     }
 
     #[test]

@@ -67,6 +67,53 @@ pub fn primary_monitor_rect() -> Option<[i32; 4]> {
     Some([r.left, r.top, r.right, r.bottom])
 }
 
+/// True when `point` lies inside `rect` (`[left, top, right, bottom]`, right/bottom exclusive).
+/// Monitor rectangles tile the virtual desktop, so an edge point belongs to the next monitor.
+pub fn point_in_monitor(point: [i32; 2], rect: [i32; 4]) -> bool {
+    let [left, top, right, bottom] = rect;
+    right > left
+        && bottom > top
+        && point[0] >= left
+        && point[0] < right
+        && point[1] >= top
+        && point[1] < bottom
+}
+
+/// Map a virtual-screen pixel to primary-monitor UV, rejecting points on other monitors.
+/// Returns `None` for an invalid primary rect or a point outside it (e.g. a secondary display).
+pub fn primary_uv_from_point(point: [i32; 2], primary_rect: [i32; 4]) -> Option<[f32; 2]> {
+    let [left, top, right, bottom] = primary_rect;
+    if right <= left || bottom <= top || !point_in_monitor(point, primary_rect) {
+        return None;
+    }
+    Some([
+        (point[0] - left) as f32 / (right - left) as f32,
+        (point[1] - top) as f32 / (bottom - top) as f32,
+    ])
+}
+
+/// Bounding virtual-desktop rectangle `[left, top, width, height]` for a set of monitor rects.
+/// Invalid rects (non-positive width/height) are ignored; `None` when no monitor is valid.
+pub fn virtual_screen_rect_from_monitors(rects: &[[i32; 4]]) -> Option<[i32; 4]> {
+    let mut valid = rects
+        .iter()
+        .filter(|r| r[2] > r[0] && r[3] > r[1]);
+    let first = *valid.next()?;
+    let (mut left, mut top, mut right, mut bottom) = (first[0], first[1], first[2], first[3]);
+    for r in valid {
+        left = left.min(r[0]);
+        top = top.min(r[1]);
+        right = right.max(r[2]);
+        bottom = bottom.max(r[3]);
+    }
+    Some([left, top, right - left, bottom - top])
+}
+
+/// Index of the monitor rectangle containing `point`, if any.
+pub fn monitor_index_at(point: [i32; 2], rects: &[[i32; 4]]) -> Option<usize> {
+    rects.iter().position(|&r| point_in_monitor(point, r))
+}
+
 /// Virtual desktop rectangle `[left, top, width, height]` across all monitors.
 pub fn virtual_screen_rect() -> [i32; 4] {
     unsafe {
@@ -126,6 +173,74 @@ mod tests {
         if let Some(p) = primary_monitor_rect() {
             assert!(p[2] > p[0] && p[3] > p[1], "primary rect {p:?}");
         }
+    }
+
+    #[test]
+    fn primary_uv_maps_only_the_primary_monitor_with_negative_origins() {
+        let primary = [0, 0, 1920, 1080];
+        assert_eq!(primary_uv_from_point([0, 0], primary), Some([0.0, 0.0]));
+        let center = primary_uv_from_point([960, 540], primary).unwrap();
+        assert!((center[0] - 0.5).abs() < 1e-6 && (center[1] - 0.5).abs() < 1e-6);
+        let corner = primary_uv_from_point([1919, 1079], primary).unwrap();
+        assert!(corner[0] > 0.999 && corner[0] < 1.0 && corner[1] > 0.999 && corner[1] < 1.0);
+        // Right/bottom edges are exclusive; the secondary monitor to the right is rejected.
+        assert_eq!(primary_uv_from_point([1920, 540], primary), None);
+        assert_eq!(primary_uv_from_point([960, 1080], primary), None);
+        assert_eq!(primary_uv_from_point([1921, 100], primary), None);
+        assert_eq!(primary_uv_from_point([-1, 100], primary), None);
+
+        // Primary on the right of a secondary monitor (negative left origin).
+        let primary_right = [-1920, 0, 0, 1080];
+        let uv = primary_uv_from_point([-960, 540], primary_right).unwrap();
+        assert!((uv[0] - 0.5).abs() < 1e-6 && (uv[1] - 0.5).abs() < 1e-6);
+        assert_eq!(primary_uv_from_point([-1920, 0], primary_right), Some([0.0, 0.0]));
+        assert_eq!(primary_uv_from_point([0, 540], primary_right), None);
+        assert_eq!(primary_uv_from_point([-1921, 540], primary_right), None);
+
+        // Primary above a secondary monitor (negative top origin).
+        let primary_top = [0, -1080, 1920, 0];
+        let uv = primary_uv_from_point([960, -540], primary_top).unwrap();
+        assert!((uv[0] - 0.5).abs() < 1e-6 && (uv[1] - 0.5).abs() < 1e-6);
+        assert_eq!(primary_uv_from_point([960, 0], primary_top), None);
+
+        // Degenerate rectangles are rejected instead of dividing by zero.
+        assert_eq!(primary_uv_from_point([0, 0], [0, 0, 0, 1080]), None);
+        assert_eq!(primary_uv_from_point([0, 0], [0, 0, 1920, 0]), None);
+        assert_eq!(primary_uv_from_point([0, 0], [100, 100, 0, 0]), None);
+    }
+
+    #[test]
+    fn virtual_screen_and_monitor_lookup_handle_multi_monitor_layouts() {
+        let side_by_side = [[0, 0, 1920, 1080], [1920, 0, 3840, 1080]];
+        assert_eq!(
+            virtual_screen_rect_from_monitors(&side_by_side),
+            Some([0, 0, 3840, 1080])
+        );
+        assert_eq!(monitor_index_at([10, 10], &side_by_side), Some(0));
+        assert_eq!(monitor_index_at([1920, 10], &side_by_side), Some(1));
+        assert_eq!(monitor_index_at([3840, 10], &side_by_side), None);
+
+        // Mixed negative origins and different resolutions, plus an invalid rect to ignore.
+        let mixed = [
+            [-1920, -200, 0, 880],
+            [0, 0, 2560, 1440],
+            [2560, -400, 4480, 680],
+            [5, 5, 5, 50],
+        ];
+        assert_eq!(
+            virtual_screen_rect_from_monitors(&mixed),
+            Some([-1920, -400, 6400, 1840])
+        );
+        assert_eq!(monitor_index_at([-100, -100], &mixed), Some(0));
+        assert_eq!(monitor_index_at([1000, 1000], &mixed), Some(1));
+        assert_eq!(monitor_index_at([3000, -300], &mixed), Some(2));
+        assert_eq!(monitor_index_at([-5000, 0], &mixed), None);
+        assert_eq!(virtual_screen_rect_from_monitors(&[]), None);
+        assert_eq!(virtual_screen_rect_from_monitors(&[[0, 0, 0, 0]]), None);
+        assert_eq!(
+            virtual_screen_rect_from_monitors(&[[10, 20, 110, 220]]),
+            Some([10, 20, 100, 200])
+        );
     }
 
     #[test]

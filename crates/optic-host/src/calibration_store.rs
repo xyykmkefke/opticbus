@@ -1,23 +1,28 @@
 //! On-disk calibration store: `%LOCALAPPDATA%\OpticBus\calibration.bin`.
 //!
 //! Container layout (little-endian):
-//! magic "OGST" | version u16 | count u32 | { key u64, meta (16 B), OGCL record (136 B) } * count | crc32 u32
+//! magic "OGST" | version u16 | count u32 | { key u64, meta (16 B), OGCL record (160 B slot) } * count | crc32 u32
 //!
-//! Version 3 adds the 16-byte reference block (mean head pose during calibration + mean eye
-//! distance) used to warn when the live posture drifts away from the calibrated one. Version 2
-//! files (key + OGCL only) still load and simply carry no reference metadata.
+//! Version 4 stores OGCL v7 records (quadratic world-gaze features) in a 160-byte slot. A legacy
+//! v6 record (136 B) loaded into a v4 store keeps its v6 header/fingerprint and is zero-padded to
+//! the slot. Version 3 adds the 16-byte reference block (mean head pose during calibration + mean
+//! eye distance) used to warn when the live posture drifts away from the calibrated one; v3 and v2
+//! files contain 136-byte OGCL v6 records. Version 2 files (key + OGCL only) still load and simply
+//! carry no reference metadata.
 
-use optic_core::geometry::{CalibError, GazeCalibration, CALIB_BYTES};
+use optic_core::geometry::{CalibError, GazeCalibration, CALIB_BYTES, CALIB_BYTES_V6};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const STORE_MAGIC: [u8; 4] = *b"OGST";
-pub const STORE_VERSION: u16 = 3;
+pub const STORE_VERSION: u16 = 4;
+pub const STORE_VERSION_V3: u16 = 3;
 pub const STORE_VERSION_LEGACY: u16 = 2;
 const HEADER_LEN: usize = 4 + 2 + 4;
 const META_LEN: usize = 16;
 const ENTRY_LEN: usize = 8 + META_LEN + CALIB_BYTES;
-const ENTRY_LEN_LEGACY: usize = 8 + CALIB_BYTES;
+const ENTRY_LEN_V3: usize = 8 + META_LEN + CALIB_BYTES_V6;
+const ENTRY_LEN_LEGACY: usize = 8 + CALIB_BYTES_V6;
 
 /// Reference posture captured while calibrating; live telemetry is compared against it.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -165,7 +170,9 @@ impl CalibrationStore {
             for v in meta.head_euler_deg.iter().chain([&meta.eye_distance_mm]) {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            out.extend_from_slice(&entry.calib.to_bytes());
+            let record = entry.calib.to_bytes();
+            out.extend_from_slice(&record);
+            out.resize(out.len() + (CALIB_BYTES - record.len()), 0);
         }
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -180,12 +187,12 @@ impl CalibrationStore {
             return Err(StoreError::Corrupt("magic"));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let entry_len = match version {
-            STORE_VERSION => ENTRY_LEN,
-            STORE_VERSION_LEGACY => ENTRY_LEN_LEGACY,
+        let (entry_len, has_meta, record_len) = match version {
+            STORE_VERSION => (ENTRY_LEN, true, CALIB_BYTES),
+            STORE_VERSION_V3 => (ENTRY_LEN_V3, true, CALIB_BYTES_V6),
+            STORE_VERSION_LEGACY => (ENTRY_LEN_LEGACY, false, CALIB_BYTES_V6),
             _ => return Err(StoreError::Corrupt("version")),
         };
-        let has_meta = version == STORE_VERSION;
         let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
         let expected = count
             .checked_mul(entry_len)
@@ -227,8 +234,8 @@ impl CalibrationStore {
                     eye_distance_mm: vals[3],
                 });
             }
-            let calib = GazeCalibration::from_bytes(&bytes[off..off + CALIB_BYTES])?;
-            off += CALIB_BYTES;
+            let calib = GazeCalibration::from_bytes(&bytes[off..off + record_len])?;
+            off += record_len;
             store.insert(key, calib);
             if let Some(m) = meta {
                 store.set_meta(key, m);
@@ -253,7 +260,45 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use optic_core::geometry::CalibrationSample;
+    use optic_core::geometry::{CalibrationSample, CALIB_BYTES_V6};
+
+    fn legacy_v6_record() -> Vec<u8> {
+        // v6 feature order: [1, wx, wy, look_x, look_y, blink, squint, brow].
+        let weights = [
+            [0.5f32, 0.5],
+            [1.0, 0.0],
+            [0.0, -1.0],
+            [0.1, 0.0],
+            [0.0, 0.2],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ];
+        let ranges = [
+            -0.5f32, -0.5, -1.0, -1.0, 0.0, 0.0, 0.0,
+            0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0,
+        ];
+        let mut out = vec![0u8; CALIB_BYTES_V6];
+        out[0..4].copy_from_slice(b"OGCL");
+        out[4..6].copy_from_slice(&6u16.to_le_bytes());
+        out[6..8].copy_from_slice(&8u16.to_le_bytes());
+        let mut off = 8;
+        for row in weights {
+            for v in row {
+                out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                off += 4;
+            }
+        }
+        out[off..off + 4].copy_from_slice(&0.05f32.to_le_bytes());
+        off += 4;
+        for v in ranges {
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        let crc = crc32(&out[..off]);
+        out[off..off + 4].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
 
     fn sample_calib(offset: f32) -> GazeCalibration {
         let samples: Vec<CalibrationSample> = (0..7)
@@ -460,20 +505,47 @@ mod tests {
         assert_eq!(loaded.get_meta(k), Some(&meta));
         assert!(loaded.get(k).is_some());
 
-        // Hand-build a version-2 file from the same entry: key + OGCL record, no meta block.
-        let calib = sample_calib(0.0);
+        // Hand-build a version-2 file: key + legacy 136-byte OGCL v6 record, no meta block.
+        let v6 = legacy_v6_record();
+        let legacy_calib = GazeCalibration::from_bytes(&v6).unwrap();
         let mut v2 = Vec::new();
         v2.extend_from_slice(&STORE_MAGIC);
         v2.extend_from_slice(&STORE_VERSION_LEGACY.to_le_bytes());
         v2.extend_from_slice(&1u32.to_le_bytes());
         v2.extend_from_slice(&k.to_le_bytes());
-        v2.extend_from_slice(&calib.to_bytes());
+        v2.extend_from_slice(&v6);
         v2.extend_from_slice(&[0u8; 4]);
         let v2 = with_crc(v2);
         let legacy = CalibrationStore::from_bytes(&v2).unwrap();
         assert_eq!(legacy.len(), 1);
-        assert_eq!(legacy.get(k).unwrap().weights(), calib.weights());
+        assert_eq!(legacy.get(k).unwrap().format_version(), 6);
+        assert_eq!(legacy.get(k).unwrap().weights(), legacy_calib.weights());
         assert!(legacy.get_meta(k).is_none());
+
+        // Hand-build a version-3 file (meta + 136-byte OGCL v6 record) and upgrade it to v4.
+        let mut v3 = Vec::new();
+        v3.extend_from_slice(&STORE_MAGIC);
+        v3.extend_from_slice(&STORE_VERSION_V3.to_le_bytes());
+        v3.extend_from_slice(&1u32.to_le_bytes());
+        v3.extend_from_slice(&k.to_le_bytes());
+        for v in meta.head_euler_deg.iter().chain([&meta.eye_distance_mm]) {
+            v3.extend_from_slice(&v.to_le_bytes());
+        }
+        v3.extend_from_slice(&v6);
+        v3.extend_from_slice(&[0u8; 4]);
+        let v3 = with_crc(v3);
+        let old_v3 = CalibrationStore::from_bytes(&v3).unwrap();
+        assert_eq!(old_v3.len(), 1);
+        assert_eq!(old_v3.get_meta(k), Some(&meta));
+        assert_eq!(old_v3.get(k).unwrap().format_version(), 6);
+        let mut upgraded = old_v3.clone();
+        upgraded.set_meta(k, meta);
+        let upgraded_bytes = upgraded.to_bytes();
+        assert_eq!(u16::from_le_bytes([upgraded_bytes[4], upgraded_bytes[5]]), STORE_VERSION);
+        let reloaded = CalibrationStore::from_bytes(&upgraded_bytes).unwrap();
+        assert_eq!(reloaded.get(k).unwrap().format_version(), 6);
+        assert_eq!(reloaded.get(k).unwrap().weights(), legacy_calib.weights());
+        assert_eq!(reloaded.get_meta(k), Some(&meta));
 
         // Non-finite or negative metadata is rejected.
         let mut bad = store.to_bytes();

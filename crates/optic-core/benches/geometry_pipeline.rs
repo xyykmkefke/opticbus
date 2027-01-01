@@ -158,7 +158,7 @@ fn main() {
         world_gaze_rad(gaze, euler)
     });
     let blend = [gaze[0], gaze[1], 0.2, 0.3, 0.4];
-    let (predict_mean, _) = bench("GazeCalibration::predict (8 features)", || {
+    let (predict_mean, _) = bench("GazeCalibration::predict (11 features)", || {
         calib.predict(gaze, euler, blend)
     });
 

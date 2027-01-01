@@ -1867,3 +1867,108 @@ the 1 ms system timer resolution to sustain its 30 fps cadence.
 
 
 
+
+
+## 20. Round-13: offline closure batch (v1.2.0, 2027-01-01, no camera)
+
+All items in this round ran without opening the camera, without changing the user's
+`%LOCALAPPDATA%\OpticBus\calibration.bin`, and without live GUI clicks or recalibration.
+
+### 20.1 OGCL v7 quadratic world-gaze features
+
+- **Format**: 11 features `[1, wx, wy, wx², wy², wx·wy, look_x, look_y, blink, squint, brow]`,
+  160 bytes (`CALIB_BYTES`); the 7 base features are clamped to the calibrated range and the
+  quadratic terms are derived from the clamped world gaze. `GazeCalibration::fit` emits v7;
+  `from_bytes` still reads v6 (136 bytes, `CALIB_BYTES_V6`) by mapping the 8 v6 weights into the
+  v7 layout with zero quadratic weights, and `to_bytes` reserializes a loaded v6 record to its
+  original 136 bytes (so the `drift.bin` fingerprint is unchanged). New accessor
+  `format_version()` reports 6 or 7; `n_features()` reports 8 for v6 and 11 for v7.
+- **Store**: `OGST` v4 uses a 160-byte slot; a v6 record is written as 136 bytes + 24 zero padding
+  while keeping its v6 header/fingerprint. v3 (meta + v6) and v2 (no meta + v6) files still load.
+- **Tests**: `legacy_v6_record_loads_predicts_and_reserializes_without_changing_bytes` (v6
+  mapping, clamping, byte-identical reserialization, all single-byte mutations rejected),
+  `quadratic_world_gaze_terms_are_fitted_and_round_trip_as_v7`, v7 fuzz/mutation tests, and
+  `calibration_store::tests::meta_round_trips_and_legacy_v2_files_still_load` (v2 + v3 fixtures
+  and v4 upgrade).
+- **`eval_gaze.py`**: mirrors v7 feature order and the base-clamp/derive-quadratic semantics;
+  `--features v6|v7` (default v6 preserves historical reports); selftest includes the v7
+  derived-feature clamp check.
+- **Offline validation (existing recorded dumps, k=0.5, lambda=1e-3)**:
+  - `calib_lm11 -> verify_lm6`: base8 cross target-mean 9.8% (worst 24.8%, 9/9) vs v7
+    **7.7%** (worst 12.6%, 9/9); LOTO target-mean 14.2% -> 14.3%.
+  - `calib_lm11 -> verify_lm4`: base8 23.3% (3/9) vs v7 **16.1%** (9/9).
+  - Full 8-pair matrix (`calib_lm7/8/9/11` x `verify_lm4/6`): v7 is better on 1/4 LOTO runs and
+    worse on 4/8 cross-session pairs (worst delta +8.3%); the old adoption rule still rejects it.
+    Existing v6 calibrations remain valid; new fits emit v7, and live accuracy after a fresh
+    calibration still needs verification. (The v7 candidate row on the matrix reports region
+    hits 62/72 vs base8 59/72, LOTO 32/36 both.)
+
+### 20.2 drift.bin persistence end-to-end (no camera)
+
+- New test `gaze_calib::tests::online_anchor_persistence_e2e_write_cadence_restart_ttl_mismatch_and_clear`:
+  8 anchors write `drift.bin` once; anchors 9-11 update memory without rewriting the file; the
+  12th anchor (4th after the minimum, `ANCHOR_SAVE_EVERY=4`) rewrites it with the refreshed
+  drift; a new `GazeCalibrationSession` reloads the drift from disk; a record stamped 1800 s old
+  is accepted at the boundary and 1801 s old is ignored; a fresh record for an old calibration
+  under the same device key is ignored after a different calibration is committed; clear removes
+  both memory drift and the file.
+- Host `--selftest` now sends 12 online anchors over the real pipe, reloads the calibration
+  store/key (`configure_calibration`) and checks the persisted drift is restored before clearing
+  it. Release run: `selftest ok: lease acquire/publish/read/release` and
+  `calibration selftest ok: 5 samples paired, committed, persisted, drift-corrected, anchored and cleared`.
+- Live click-triggered `drift.bin` write is still not observed; the offline e2e/selftest covers
+  the code path without claiming live persistence.
+
+### 20.3 Offline replay soak and ORT resource A/B (recorded face frame, no camera)
+
+Frame: `~/.capy/work/exp_auto.nv12` (1280x720, face detected every replay frame:
+`faces 1 face_valid 1`), host release binary, `scripts/soak.ps1 -Replay`.
+
+- **6000-frame replay soak (default ORT)**: 14.2 s, exit 0, 14 samples; `process: mean 2232 /
+  p50 2178 / p99 3955 / max 6058 us over 6000 frames`; memory peak **31.2 MB WS / 23.6 MB
+  private / 7 threads**, drift 31.0 -> 31.2 MB WS / 23.4 -> 23.6 MB private (no leak); replay
+  verdict DONE. CSV `~/.capy/work/soak_replay_v120_default.csv`.
+- **4000-frame A/B (same frame, interval 1 s)**:
+
+| Config | Peak WS / private / threads | WS drift | process mean / p99 | CSV |
+| --- | --- | --- | --- | --- |
+| default (shared arena, 4 intra) | 31.2 / 23.7 MB / 7 | 31.0 -> 31.2 / 23.4 -> 23.7 | 2238 / 4018 us | `soak_replay_v120_default4000.csv` |
+| `OPTIC_ORT_SHRINK=1` | 31.2 / 23.7 MB / 7 | 30.9 -> 31.2 / 23.3 -> 23.7 | 2255 / 3973 us | `soak_replay_v120_shrink.csv` |
+| `OPTIC_ORT_INTRA=2` | 30.8 / 23.2 MB / 5 | 30.6 -> 30.8 / 23.0 -> 23.2 | 2406 / 4472 us | `soak_replay_v120_intra2.csv` |
+| `OPTIC_ORT_ARENA=off` | 28.8 / 23.5 MB / 7 | 26.3 -> 26.8 / 18.8 -> 19.4 | 2749 / 8073 us | `soak_replay_v120_arena_off.csv` |
+
+Conclusion: keep default shared arena + 4 intra. `OPTIC_ORT_SHRINK=1` gives no gain with a face
+present (previously only dark frames were measured); `INTRA=2` saves 0.4-0.5 MB / 2 threads at
+higher p99; `ARENA=off` saves ~2.4 MB WS but doubles p99. Replay memory/thread counts exclude
+Media Foundation capture; live soak numbers remain the v1.1.14 reference.
+
+### 20.4 Demo click readiness and testability
+
+- `ClickAnchorGate::dwell_progress(ts_us)` returns 0..1 (0 when no stable fixation or stale
+  frame, 1 at/after the dwell); client test asserts 0.4/0.9/1.0 and stale=0.
+- Demo top-left hint is `WAIT` / `HOLD xx%` / green `READY click` (single small text line, no
+  extra window/animation); `anchor_hint` has a unit test and demo `--selftest` now exercises
+  gate progress, accept, far-click rejection and stale-frame rejection. Release selftest:
+  `parallax selftest ok: ... click_gate=ready reader=no host`.
+- Secondary-monitor clicks are rejected via `primary_uv_from_point` (the demo no longer maps
+  arbitrary cursor positions into primary UV).
+
+### 20.5 Multi-monitor mapping helpers
+
+- `display.rs` adds `point_in_monitor`, `primary_uv_from_point`,
+  `virtual_screen_rect_from_monitors`, `monitor_index_at`; tests cover primary at [0,0,1920,1080],
+  primary with negative left origin, primary above a secondary monitor, exclusive right/bottom
+  edges, degenerate rects, mixed-resolution virtual desktop bounds, invalid-rect filtering and
+  monitor lookup. No physical second monitor was available; dual physical monitors remain
+  unverified.
+
+### 20.6 Tests and gates
+
+- `cargo test --workspace`: **199 passed** (core 78 + PnP 1, host lib 78 + bin 4, demo 7,
+  client 11, gaze-calibrate 8, ffi 2, protocol 4, audit 6).
+- `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings.
+- `python scripts/eval_gaze.py --selftest`: ok (region mapping, ridge fit/predict/clamp, v7
+  derived-feature clamp, region hits).
+- Release `--selftest` for host, demo, gaze-calibrate: all ok.
+- `bash scripts/check.sh`: see final release record (packaging/install/CI recorded in
+  `RELEASE_NOTES.md` and the workspace handoff).

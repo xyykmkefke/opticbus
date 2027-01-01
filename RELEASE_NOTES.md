@@ -1,52 +1,58 @@
-# OpticBus v1.1.14 发布说明
+# OpticBus v1.2.0 发布说明
 
-2027-01-01 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。本版在 v1.1.13 基础上修复**演示点击锚点的停留门控对真实注视抖动过严**的问题，并补上 `READY/WAIT` 指示；同时完成 v1.1.13 的 3600 帧亮光浸泡与真实 GUI 点击流实景复验。
+2027-01-01 · Windows x86_64 本地视觉传感器总线中间件（零网络符号、纯 CPU）。本版为**纯离线/无需用户在场**的六项收口批次：OGCL v7 二次世界注视特征与离线验证、`drift.bin` 端到端持久化测试/自检、离线回放浸泡 + ORT 资源 A/B、演示点击就绪体验与可测试性、多显示器纯坐标映射与测试、交接文档收口。未开摄像头、未做真实 GUI 点击或重新标定。
 
-## 本版修复（相对 v1.1.13）
+## 本版变更（相对 v1.1.14）
 
 | 主题 | 内容 |
 | --- | --- |
-| 演示停留半径 | 实景诊断：0.04 UV 停留半径下真实注视抖动约每 100 ms 重置一次稳定窗口，ready 帧仅 1.3–5.8%（10–12 s 重置 111–129 次）；录制 `--check` 轨迹上 ready 13.9%（0.04）vs 43.4%（0.08）。演示 `--anchors` 改用 **0.08 UV** 停留半径，250 ms 停留、0.15 UV 点击距离、150 ms 帧龄不变 |
-| READY 指示 | 演示窗左上角显示 `WAIT` / 绿色 `READY click`，用户只在停留满足时点击 |
-| 测试 | 新增单测：0.06 UV 抖动在 0.08 半径下通过、在 0.04 半径下被拒；测试 192 → **193**（demo 5→6） |
+| OGCL v7 | 11 特征 `[1, wx, wy, wx², wy², wx·wy, look_x, look_y, blink, squint, brow]`，160 B；7 个基础特征限幅、二次项由限幅后的世界注视导出；`fit` 默认 v7，`from_bytes` 兼容 v6（136 B，权重映射到 v7 槽位、二次权重为 0），已加载 v6 的 `to_bytes` 保持原字节/漂移指纹；新增 `format_version()`、`CALIB_BYTES_V6`、v6/v7 往返与 fuzz 测试 |
+| 标定容器 | `OGST` v4：160 B 槽位（v6 记录零填充并保留 v6 头/指纹）；仍读取 v3（meta + v6）与 v2（无 meta + v6）文件 |
+| 离线评估 | `eval_gaze.py` 同步 v7 特征顺序与「基础列限幅→二次项重算」语义，新增 `--features v6\|v7`、v7 selftest、v7 候选标签 |
+| 漂移持久化 | 新增无相机 e2e 单测：8 锚点写盘、9–11 不重写、12（每 4 个新锚点）重写、重启恢复、TTL 边界/过期、标定指纹不匹配、清除；宿主 `--selftest` 发 12 锚点并重载标定库验证恢复 |
+| 演示点击体验 | `ClickAnchorGate::dwell_progress`；左上角小字 `WAIT` / `HOLD xx%` / 绿色 `READY click`（无新增窗口/动画）；selftest 与单测覆盖门控进度/接受/拒绝；副屏点击经主屏 UV 映射拒绝 |
+| 多显示器 | `display.rs` 新增 `point_in_monitor` / `primary_uv_from_point` / `virtual_screen_rect_from_monitors` / `monitor_index_at`，合成矩形测试负原点主屏、副屏拒绝、虚拟桌面包围盒与索引 |
+| 测试 | 193 → **199**（core +2、host lib +3、demo +1；client 既有门控测试补进度断言） |
 
-## 实景复验（2027-01-01，用户在场）
+## 离线验证结果
 
-- **3600 帧亮光浸泡（通过）**：125.4 s，3598/3600 有效（99.94%），30.0 fps（interval 均值 33,332.1 µs），crop 106.6 / p99 436 µs，e2e 均值 **2,677.9** / p99 **4,706** µs，gated 1361 / invalid 2 / detect 127 / landmark 3473 / iris_fail 14 / gaps>50ms 1，PASS；内存峰值 **42.9 MB 工作集 / 27.1 MB 私有 / 20 线程**，工作集 42.6→41.0 MB（无泄漏迹象）。
-- **真实 GUI 点击流（通过到漂移拟合）**：在临时 `LOCALAPPDATA` 中完成新 9 点标定（`COMMIT ok`，真实 `calibration.bin` 未改动）；使用 `OPTIC_BLINK_FIXED=1` 隔离门控，演示 `--anchors` 配合 `READY click` 在真实桌面点击，累计接受 **24 个锚点**，漂移拟合生效（`gaze_drift_active`，RMS 残差 **0.1318–0.1330 UV**），`--status --json` 输出 `gaze.anchors=24` 与 `residual_uv`；修复前 0.04 UV 半径两轮点击仅接受 0–1 个。`drift.bin` 实时写盘因成功拟合次数未凑满 4 次未触发；写盘/清除路径由宿主 `--selftest` 与单元测试覆盖。
-- **观察（已复核，非自适应 bug）**：默认自适应眨眼在部分演示会话中出现 82–100% 门控（早先固定阈值对照 0–1%），但 `--check` 会话为 0/160 门控（ear 中位 0.319 / blink 0.152）。随后 526 帧实时 ear/blink 轨迹显示 ear 中位仅 0.192、baseline 0.317–0.338，自适应门控 415/526（79%），同一批帧套用固定阈值也门控 414/526（79%）；高门控来自真实低睁眼开度（眯眼/向下看），不是自适应阈值问题，未改自适应代码。点击测试使用固定阈值隔离。
-- **测试 / 门禁**：`cargo test --workspace` **193 通过**；clippy `-D warnings` 0；`bash scripts/check.sh` 全绿。
+- **回放浸泡（6000 帧，`exp_auto.nv12` 1280×720，有人脸）**：14.2 s，`process: mean 2232 / p50 2178 / p99 3955 / max 6058 µs`；峰值 **31.2 MB 工作集 / 23.6 MB 私有 / 7 线程**，2 s 后漂移 31.0→31.2 / 23.4→23.6 MB，无泄漏迹象；`replay verdict: DONE`。
+- **ORT A/B（4000 帧，有人脸）**：
+
+| 配置 | 峰值 WS / 私有 / 线程 | process 均值 / p99 | 结论 |
+| --- | --- | --- | --- |
+| 默认（shared arena + 4 intra） | 31.2 / 23.7 MB / 7 | 2238 / 4018 µs | 保持默认 |
+| `OPTIC_ORT_SHRINK=1` | 31.2 / 23.7 MB / 7 | 2255 / 3973 µs | 无收益 |
+| `OPTIC_ORT_INTRA=2` | 30.8 / 23.2 MB / 5 | 2406 / 4472 µs | 省 0.4–0.5 MB / 2 线程，p99 变差 |
+| `OPTIC_ORT_ARENA=off` | 28.8 / 23.5 MB / 7（漂移 26.3→26.8 / 18.8→19.4） | 2749 / 8073 µs | p99 翻倍 |
+
+- **OGCL v7 离线验证**：`calib_lm11 -> verify_lm6` 跨会话目标均值 9.8%（最差 24.8%）→ **7.7%**（最差 12.6%），区域 9/9；`calib_lm11 -> verify_lm4` 23.3%（3/9）→ **16.1%**（9/9）；LOTO 14.2% → 14.3%。完整 8 组矩阵上 v7 在 4/8 组变差（最差 +8.3%，仅 1/4 标定 LOTO 改善），未满足旧采纳规则；既有 v6 标定继续可用，新标定使用 v7 前建议重新标定并实景复核。
+- **门禁**：`cargo test --workspace` **199 通过**；clippy `-D warnings` 0；`eval_gaze.py --selftest` 通过；宿主/演示/标定 release `--selftest` 通过；`scripts/check.sh` 全绿。
 
 ## 交付内容
 
 | 组件 | 说明 |
 | --- | --- |
-| `optic-host.exe` | 单实例托盘宿主：Media Foundation 相机（AVP 默认关闭、30 唯一帧/秒）、ORT CPU 推理（YuNet / FaceMesh 192 + 经典虹膜 + 自适应眨眼门控 / blendshapes / palm / hand）、调度加固（1 ms 定时器 + 高分辨率等待定时器）、几何与滤波、标定 + 漂移 + 在线锚点、Seqlock 共享内存、命名管道租约（ops 1..=12）、崩溃回收、电源通知、`--selftest` / `--status [--json]` / `--frames` / `--sla` / `--check-models` / `--probe-models` / `--nv12` / `--yuy2` / `--camera-formats` |
-| `opticbus.dll` + `include/opticbus.h` | C ABI v1：`optic_reader_*` / `optic_client_*`（含 `optic_client_submit_anchor` / `optic_client_query_gaze_stats`） |
+| `optic-host.exe` | 单实例托盘宿主：Media Foundation 采集（AVP 默认关闭、1 ms 定时器 + 每线程高分辨率等待定时器）、ORT CPU 推理（YuNet / FaceMesh 192 + 经典虹膜 + 自适应眨眼门控 / blendshapes / palm / hand）、几何/滤波/标定（OGCL v7 默认 + v6 兼容）、`OGST` v4 标定库、漂移 + 在线锚点、Seqlock 共享内存、命名管道租约（ops 1..=12）、`--selftest` / `--status [--json]` / `--frames` / `--sla` / `--check-models` / `--probe-models` / `--nv12` / `--yuy2` / `--camera-formats` |
+| `opticbus.dll` + `include/opticbus.h` | C ABI v1：`optic_reader_*` / `optic_client_*`（含 `submit_anchor` / `query_gaze_stats`） |
 | `onnxruntime.dll` | 极简 ORT 1.22.1（3,211,264 B，只加载 `.ort`） |
 | `models/` | 6 个 ONNX + 6 个 `.ort`（权重不入库，按 `models/README.md` 自备） |
-| `crates/optic-core` | AVX2 裁剪、模型解码、经典虹膜、`eye_openness` / `eye_aspect_ratio` / `BlinkBaseline` / `blink_gated_adaptive`、PnP 头姿、8 特征岭回归、`DriftCorrection`（`fit` / `fit_robust`）、一欧元滤波、无脸降频状态机、基准 |
-| `crates/optic-client` | RAII 租约 + 无锁读取器、`submit_gaze_anchor`、`query_gaze_stats`、`ClickAnchorGate`、`acquire_lease_id` / `heartbeat_lease` / `release_lease` |
-| `apps/optic-parallax-demo` | 透明 3 层视差卡片窗；`--region` 3×3 注视区域；`--anchors` 全局左键点击锚点（主屏 UV + 0.08 UV 停留/0.15 UV 点击距离门控 + `READY/WAIT` 指示） |
-| `apps/optic-gaze-calibrate` | 9 点 / `--dense` / `--drift` / `--drift-clear` / `--verify` / `--check`；轨迹含 `gconf / blink / ear / ear2` |
-| `scripts/` | `check.sh`、`install.ps1`、`uninstall.ps1`、`soak.ps1`、`eval_gaze.py`、`package.ps1`（含 FFI 产物） |
+| `crates/optic-core` | AVX2 裁剪、模型解码、经典虹膜、自适应眨眼、PnP 头姿、11 特征 OGCL v7 岭回归（v6 兼容）、`DriftCorrection`、一欧元滤波、无脸降频、基准 |
+| `crates/optic-client` | RAII 租约 + 无锁读取器、`submit_gaze_anchor`、`query_gaze_stats`、`ClickAnchorGate`（含 `dwell_progress`）、`acquire_lease_id` / `heartbeat_lease` / `release_lease` |
+| `apps/optic-parallax-demo` | 透明 3 层视差卡片窗；`--region` 3×3 注视区域；`--anchors` 全局左键点击锚点（主屏 UV + 0.08 UV 停留/0.15 UV 点击距离 + `WAIT/HOLD/READY click` 小字） |
+| `apps/optic-gaze-calibrate` | 9 点 / `--dense` / `--drift` / `--drift-clear` / `--verify` / `--check`；v7 拟合 + v6 兼容读取 |
+| `scripts/` | `check.sh`、`install.ps1`、`uninstall.ps1`、`soak.ps1`、`eval_gaze.py`（v6/v7）、`package.ps1`（含 FFI 产物） |
 
-安装：`powershell -ExecutionPolicy Bypass -File scripts\install.ps1`（装到 `%LOCALAPPDATA%\OpticBus\app`，
-可选 `-Autostart`），或解压 zip 后运行 `scripts\install.ps1`。
+安装：`powershell -ExecutionPolicy Bypass -File scripts\install.ps1`（装到 `%LOCALAPPDATA%\OpticBus\app`，可选 `-Autostart`），或解压 zip 后运行 `scripts\install.ps1`。
 
 ## 已知限制
 
-- 真实 GUI 点击流已能稳定接受锚点并拟合漂移，但 `drift.bin` 实时写盘（每 4 次成功拟合）在本轮
-  未凑满，仅由 selftest/单元测试覆盖；拟合 RMS 残差约 0.13 UV，锚点质量受标定/姿态偏移影响。
-- 默认自适应眨眼在低睁眼开度（眯眼/向下看）时门控比例高；526 帧轨迹复核显示自适应
-  415/526 与固定阈值 414/526 几乎一致，属于真实闭眼/半闭判定，不是自适应阈值 bug；
-  `OPTIC_BLINK_FIXED=1` 仍可回退固定阈值。
-- 多显示器仅实现主显示器识别与虚拟桌面矩形（本机单屏，未做双物理屏验证）；副屏点击会被拒绝。
-- `OPTIC_ORT_SHRINK=1` 有脸场景未复测；`OPTIC_ORT_ARENA=off` 可降到约 37 MB 但 e2e p99 升到约 7.4 ms。
-- 二次项注视特征需 OGCL v7 与重新标定，尚未实现；垂直精度仍是物理短板。
-- USB 选择性暂停仍为启用（仅提示，未改系统设置）；长浸泡若遇采集卡顿可优先排查该项。
+- 本轮未开摄像头：OGCL v7 新标定的实景精度、真实点击流触发 `drift.bin` 实时写盘需用户在场时复核；用户现有 `calibration.bin`（v3/v6）保持可读且未改动。离线 8 组矩阵对 v7 仍混合（lm11 改善、lm8→lm6 变差），建议重新标定后再决定是否长期使用 v7。
+- 多显示器仅有纯映射与合成矩形测试（本机单屏），第二物理显示器未验证；副屏点击会被拒绝。
+- 离线回放内存/线程（31 MB / 7 线程）不含 Media Foundation 采集栈，实景仍以 v1.1.14 浸泡的 42.9 MB / 27.1 MB / 20 线程为准。
+- 默认自适应眨眼在低睁眼开度时门控偏高，526 帧轨迹复核为真实眯眼/向下看（自适应 415/526 vs 固定 414/526），`OPTIC_BLINK_FIXED=1` 可回退。
+- USB 选择性暂停仍为启用（仅提示，未改系统设置）。
 
 ## 校验
 
-`scripts/package.ps1` 生成 `dist/OpticBus-v1.1.14.zip`（30 个文件，22,768,009 B，sha256 `657f92c06e6c7336e9d8789637741033e114034d1e2156701fcbda2586c05f60`）并在旁边写入 `OpticBus-v1.1.14.zip.sha256`；
-重新校验：`certutil -hashfile OpticBus-v1.1.14.zip SHA256` 或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.1.14.zip`。
+`scripts/package.ps1` 生成 `dist/OpticBus-v1.2.0.zip`（30 个文件，22,776,215 B，sha256 `48008e4b761a51592ff98b8f29e1c20ab4e328b9fffc91177470dc3f7d7f6431`）并在旁边写入 `OpticBus-v1.2.0.zip.sha256`；重新校验：`certutil -hashfile OpticBus-v1.2.0.zip SHA256` 或 `Get-FileHash -Algorithm SHA256 dist\OpticBus-v1.2.0.zip`。已安装到 `%LOCALAPPDATA%\OpticBus\app` 并通过安装后 `--selftest` / `--check-models`。

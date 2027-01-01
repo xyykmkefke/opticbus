@@ -115,6 +115,23 @@ impl ClickAnchorGate {
         Some(uv)
     }
 
+    /// Progress of the current stable fixation toward the dwell threshold in `0..=1`.
+    /// Returns `0.0` when no valid fixation is held or the latest frame is stale; `1.0` means
+    /// the gate is ready to accept a nearby click.
+    pub fn dwell_progress(&self, ts_us: u64) -> f32 {
+        if self.stable_uv.is_none()
+            || self.last_frame_us == 0
+            || ts_us.saturating_sub(self.last_frame_us) > self.max_frame_age_us
+        {
+            return 0.0;
+        }
+        if self.dwell_us == 0 {
+            return 1.0;
+        }
+        let elapsed = ts_us.saturating_sub(self.stable_since_us);
+        (elapsed as f32 / self.dwell_us as f32).clamp(0.0, 1.0)
+    }
+
     /// Validate a click at screen UV `click_uv` and time `ts_us`. Returns the anchor target
     /// (the click UV) and the telemetry frame timestamp to pair it with.
     pub fn accept_click(&mut self, click_uv: [f32; 2], ts_us: u64) -> Option<([f32; 2], u64)> {
@@ -742,11 +759,16 @@ mod tests {
     fn click_anchor_gate_requires_dwell_fresh_frame_and_nearby_click() {
         let mut g = ClickAnchorGate::new(250, 0.04, 0.15);
         assert_eq!(g.accept_click([0.5, 0.5], 100_000), None);
+        assert_eq!(g.dwell_progress(100_000), 0.0);
         g.observe(Some([0.50, 0.50]), 0);
+        assert_eq!(g.dwell_progress(0), 0.0);
         g.observe(Some([0.51, 0.50]), 100_000);
         assert_eq!(g.ready(100_000), None);
+        assert!((g.dwell_progress(100_000) - 0.4).abs() < 1e-5);
+        assert!((g.dwell_progress(225_000) - 0.9).abs() < 1e-5);
         assert_eq!(g.accept_click([0.50, 0.50], 100_000), None);
         g.observe(Some([0.50, 0.50]), 300_000);
+        assert_eq!(g.dwell_progress(300_000), 1.0);
         assert_eq!(g.ready(300_000), Some([0.50, 0.50]));
         assert_eq!(g.accept_click([0.50, 0.50], 320_000), Some(([0.50, 0.50], 300_000)));
         // A click far from where the user was looking is rejected.
@@ -760,6 +782,7 @@ mod tests {
         // A stale frame cannot anchor a click even after the dwell elapsed.
         g.observe(Some([0.50, 0.50]), 1_000_000);
         assert_eq!(g.ready(1_500_000), None);
+        assert_eq!(g.dwell_progress(1_500_000), 0.0, "stale frame reports no progress");
     }
 
     #[test]

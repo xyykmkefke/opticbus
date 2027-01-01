@@ -293,8 +293,9 @@ Goal: make screen-region gaze reliable across sessions/postures after the v1.1.8
   quadratic/interaction terms, gaze-only, gaze+look, gaze+lids, explicit yaw/pitch, per-axis sets
   and k=0 are rejected (worst deltas +4.1%..+23.8%). k sweep 0-1 and lambda sweep 1e-6-1 show no
   consistent winner; log-level 3D rotation / roll / head-term variants also do not dominate
-  (lower gain helps drifted runs but loses same-posture hits). Keep `base8` (OGCL v6, k=0.5,
-  lambda=1e-3); posture drift is handled by A instead of a global feature change.
+  (lower gain helps drifted runs but loses same-posture hits). At v1.1.9 the decision was to keep
+  `base8` (OGCL v6, k=0.5, lambda=1e-3); v1.2.0 implements OGCL v7 (see P0-14) while preserving
+  v6 loading. Posture drift is still handled by A instead of a global feature change.
 - **Offline evidence (D, appearance models).** MobileGaze MobileOne S0 ONNX (4.97 MB) on two
   labelled 108-frame calibration captures (crop scales 1.0-2.5, YuNet crop, ridge yaw/pitch->uv):
   target-mean error 31.8-50.8%, region hits 0-3/9 (vs geometric 8-14% / 8-9 hits), latency
@@ -381,7 +382,8 @@ calibration format.
   calibrations loading after the monitor hash becomes available.
 - **Offline accuracy candidate**: quadratic world-gaze features (`wx2,wy2,wxwy`) improve
   `calib_lm11 -> verify_lm6` cross-session 11.5% -> 9.2% (worst 24.8% -> 12.8%) and
-  `verify_lm4` 23.9% -> 16.9% (3/9 -> 9/9) but require OGCL v7 + recalibration; not adopted.
+  `verify_lm4` 23.9% -> 16.9% (3/9 -> 9/9); implemented as OGCL v7 in v1.2.0 (see P0-14),
+  with the mixed full-matrix caveat recorded there.
 - Tests 182 -> **192**; clippy 0; `check.sh` green.
 
 ### P0-13. Live click-anchor dwell radius + READY indicator (v1.1.14)
@@ -471,6 +473,43 @@ centroid; no native format visibility; drift still manual; iris alternatives unt
 - **USB selective suspend** is enabled (0x1 AC/DC) in the current power scheme; left unchanged
   (documented as a possible source of long-soak capture stalls). FrameServer registry toggle not
   touched. Tests 178 -> 182.
+
+### P0-14. Offline closure batch: OGCL v7, drift e2e, replay A/B, demo readiness, multi-monitor (v1.2.0)
+
+Goal: complete six offline/no-user-presence tasks without camera or live calibration tests.
+
+- **OGCL v7 quadratic world-gaze features**: 11 features `[1, wx, wy, wx², wy², wx·wy, look_x,
+  look_y, blink, squint, brow]` (160 B); the 7 base features are clamped to their calibrated
+  ranges and quadratic terms are derived from the clamped world gaze. `fit` emits v7; `from_bytes`
+  reads legacy v6 (136 B, weights mapped with zero quadratic slots, `n_features()=8`), and a
+  loaded v6 record reserializes to its original v6 bytes so the drift fingerprint is unchanged.
+  `OGST` store v4 uses a 160 B slot (legacy v6 zero-padded) and still reads v3/v2 files.
+  `eval_gaze.py` mirrors the feature order and clamping (`--features v6|v7`, v7 selftest).
+  Offline: `calib_lm11 -> verify_lm6` 9.8% -> 7.7% target-mean (worst 24.8% -> 12.6%, 9/9),
+  `verify_lm4` 23.3% -> 16.1% (3/9 -> 9/9), LOTO 14.2% -> 14.3%. Full 8-pair matrix: v7 better on
+  1/4 LOTO runs and worse on 4/8 cross-session pairs (worst +8.3%), so it still fails the old
+  adoption rule; v6 calibrations remain valid and live v7 accuracy still needs a fresh
+  recalibration + verification.
+- **`drift.bin` e2e persistence (no camera)**: new test covers 8-anchor first write, 9-11 no
+  rewrite, 12th rewrite (every 4 new anchors), restart reload, TTL boundary/expiry, calibration
+  fingerprint mismatch and clear; host `--selftest` sends 12 anchors and reloads the store,
+  checking the persisted drift before clearing.
+- **Offline replay soak + ORT A/B**: `exp_auto.nv12` 6000 frames with a face (`face_valid=1`):
+  14.2 s, mean 2232 / p99 3955 us, peak 31.2 MB WS / 23.6 MB private / 7 threads, drift flat
+  (31.0 -> 31.2 / 23.4 -> 23.6 MB). 4000-frame A/B: default 31.2/23.7 MB, 7 threads,
+  2238/4018 us; `OPTIC_ORT_SHRINK=1` 31.2/23.7 MB, 2255/3973 us (no gain);
+  `OPTIC_ORT_INTRA=2` 30.8/23.2 MB, 5 threads, 2406/4472 us; `OPTIC_ORT_ARENA=off`
+  28.8/23.5 MB, 2749/8073 us. Keep default shared arena + 4 intra.
+- **Demo click readiness**: `ClickAnchorGate::dwell_progress` (0..1) drives a small top-left
+  `WAIT` / `HOLD xx%` / `READY click` hint (no extra window/animation); selftest and unit tests
+  cover progress, accept, far-click and stale-frame rejection. Secondary-monitor clicks are
+  rejected by `primary_uv_from_point`.
+- **Multi-monitor mapping**: pure helpers `point_in_monitor`, `primary_uv_from_point`,
+  `virtual_screen_rect_from_monitors`, `monitor_index_at` with synthetic tests for negative
+  origins, secondary rejection, virtual desktop bounds and monitor lookup (no physical second
+  monitor on this laptop).
+- Tests 193 -> **199**; clippy 0; `eval_gaze.py --selftest`, host/demo/calibrate `--selftest`,
+  `scripts/check.sh` green.
 
 ## 3. P1 — correctness/robustness work (cheap, verifiable now)
 

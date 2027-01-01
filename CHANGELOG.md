@@ -2,6 +2,62 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；版本号对应 Git 标签。
 
+## v1.2.0 — 2027-01-01
+
+### Added
+
+- **OGCL v7 二次世界注视特征（离线实现与验证）**：`geometry.rs` 新增 11 特征 v7 记录
+  `[1, wx, wy, wx², wy², wx·wy, look_x, look_y, blink, squint, brow]`（160 B；7 个基础特征
+  仍按标定范围限幅，二次项由限幅后的世界注视导出）。`GazeCalibration::fit` 默认产出 v7；
+  `from_bytes` 继续读取 v6 的 136 B 记录并按 v6 特征顺序映射（二次权重为 0），`to_bytes`
+  对已加载的 v6 记录保持 v6 字节与漂移指纹不变；新增 `format_version()`、`CALIB_BYTES_V6`
+  与 v6 往返/单字节变异/二次拟合测试。标定容器升级为 `OGST` v4（160 B 槽位；旧 v6 记录
+  零填充到槽位并保留 v6 头/指纹），兼容读取 v3（meta + v6）与 v2（无 meta + v6）文件。
+  `scripts/eval_gaze.py` 同步 v7 特征顺序与「基础列限幅→二次项重算」语义，新增
+  `--features v6|v7`、v7 selftest 与 v7 候选标签。
+- **drift.bin 端到端持久化测试**：新增
+  `online_anchor_persistence_e2e_write_cadence_restart_ttl_mismatch_and_clear`（无相机）：
+  8 个锚点首次写盘、9–11 个锚点不重写、第 12 个（每 4 个新锚点）重写；新会话模拟重启恢复
+  漂移；TTL 边界与过期忽略；同一设备键下更换标定后指纹不匹配忽略；清除删除内存与文件。
+  宿主 `--selftest` 改为发送 12 个在线锚点并重新加载标定库，验证 `drift.bin` 跨重载恢复
+  后再清除。
+- **演示点击就绪体验（低周边视觉负担）**：`ClickAnchorGate::dwell_progress` 提供 0..1 停留
+  进度；演示窗左上角小字从两态扩展为 `WAIT` / `HOLD xx%` / 绿色 `READY click`，不新增
+  窗口或动画；`--selftest` 与单测覆盖进度、接受、远点击拒绝、过期帧拒绝；副屏点击通过
+  主屏 UV 映射拒绝。
+- **多显示器纯坐标映射准备**：`display.rs` 新增 `point_in_monitor`、
+  `primary_uv_from_point`、`virtual_screen_rect_from_monitors`、`monitor_index_at`，并用
+  合成矩形测试负原点主屏、副屏拒绝、多屏虚拟桌面包围盒与显示器索引（无第二物理屏）。
+
+### Verified
+
+- **离线回放浸泡（无相机）**：`exp_auto.nv12` 1280×720 6000 帧（有人脸，`face_valid=1`）
+  14.2 s；`process: mean 2232 / p50 2178 / p99 3955 / max 6058 µs`；内存峰值 **31.2 MB
+  工作集 / 23.6 MB 私有 / 7 线程**，2 s 后漂移 31.0→31.2 MB / 23.4→23.6 MB（无泄漏迹象）；
+  CSV `~/.capy/work/soak_replay_v120_default.csv`。
+- **ORT 资源 A/B（离线回放 4000 帧，均有人脸）**：默认 31.2/23.7 MB/7 线程、均值 2238 /
+  p99 4018 µs；`OPTIC_ORT_SHRINK=1` 31.2/23.7 MB/7 线程、2255 / 3973 µs（无收益）；
+  `OPTIC_ORT_INTRA=2` 30.8/23.2 MB/5 线程、2406 / 4472 µs；`OPTIC_ORT_ARENA=off`
+  28.8/23.5 MB/7 线程（漂移 26.3→26.8 / 18.8→19.4 MB）、2749 / 8073 µs（p99 翻倍）。
+  保持默认共享 arena + 4 intra；有脸离线回放补齐了 `OPTIC_ORT_SHRINK=1` 有脸场景观察。
+- **OGCL v7 离线验证（现有录制数据）**：`calib_lm11 -> verify_lm6` 跨会话目标均值误差
+  base8 9.8%（最差 24.8%）→ v7 **7.7%**（最差 12.6%），区域均 9/9；`calib_lm11 ->
+  verify_lm4` 23.3%（3/9）→ **16.1%**（9/9）；LOTO 14.2% → 14.3%。完整 8 组矩阵上 v7
+  仍在 4/8 组变差（最差 +8.3%，仅 1/4 标定 LOTO 变好），未满足旧采纳规则；因此保留 v6
+  既有标定可用，新标定采用 v7 前建议先重新标定并在实景复核。v6 136 B 与 `OGST` v3/v2
+  兼容由单测覆盖。
+- **测试 / 门禁**：`cargo test --workspace` **199 通过**（core 78 + PnP 1、host lib 78 +
+  bin 4、demo 7、其余同前）；`cargo clippy --workspace --all-targets -- -D warnings` 0；
+  `eval_gaze.py --selftest` 通过；`scripts/check.sh` 全绿；宿主/演示/标定 release
+  `--selftest` 通过；打包与安装冒烟见 `RELEASE_NOTES.md`。
+
+### Not exercised
+
+- 本轮全部为离线任务：未开摄像头、未做真实 GUI 点击/重新标定，用户现有
+  `%LOCALAPPDATA%\OpticBus\calibration.bin` 未改动；v7 新标定的实景精度需用户在场时
+  重新标定后复核；第二物理显示器仍未验证；`drift.bin` 实时点击流触发写盘仍以离线
+  e2e/selftest 覆盖。
+
 ## v1.1.14 — 2027-01-01
 
 ### Fixed
